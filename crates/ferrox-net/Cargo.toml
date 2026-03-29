@@ -1,0 +1,15 @@
+[package]
+name    = "ferrox-net"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Async HTTP client with TLS baked in
+reqwest  = { version = "0.12", features = ["native-tls", "gzip", "brotli", "stream"] }
+tokio    = { workspace = true }
+anyhow   = { workspace = true }
+thiserror = { workspace = true }
+tracing  = { workspace = true }
+url      = "2"         # URL parsing and validation
+bytes    = "1"         # Zero-copy byte buffers
+mime     = "0.3"       # MIME type detection

@@ -1,0 +1,44 @@
+[workspace]
+members = [
+    "crates/ferrox-net",
+    "crates/ferrox-dom",
+    "crates/ferrox-style",
+    "crates/ferrox-layout",
+    "crates/ferrox-render",
+    "crates/ferrox-pdf",
+    "crates/ferrox-ai",
+    "crates/ferrox-store",
+    "crates/ferrox-config",
+    "crates/ferrox-shell",
+]
+resolver = "2"
+
+# Shared dependency versions across all crates
+[workspace.dependencies]
+tokio        = { version = "1",  features = ["full"] }
+anyhow       = "1"
+thiserror    = "1"
+serde        = { version = "1", features = ["derive"] }
+serde_json   = "1"
+tracing      = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[package]
+name    = "ferrox"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ferrox"
+path = "src/main.rs"
+
+[features]
+default = []
+gpu = ["ferrox-shell/gpu"]
+
+[dependencies]
+ferrox-shell = { path = "crates/ferrox-shell" }
+tokio        = { workspace = true }
+anyhow       = { workspace = true }
+tracing      = { workspace = true }
+tracing-subscriber = { workspace = true }

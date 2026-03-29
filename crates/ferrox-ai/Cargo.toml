@@ -1,0 +1,13 @@
+[package]
+name    = "ferrox-ai"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+reqwest    = { version = "0.12", features = ["rustls-tls", "json"] }
+tokio      = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+anyhow     = { workspace = true }
+thiserror  = { workspace = true }
+tracing    = { workspace = true }

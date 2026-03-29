@@ -1,0 +1,21 @@
+/target
+/dist
+Cargo.lock
+
+# Environment — never commit your API key
+.env
+.env.local
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Claude
+.claude/
+CLAUDE.md
+.claudeignore

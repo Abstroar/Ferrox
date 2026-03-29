@@ -1,0 +1,19 @@
+[package]
+name    = "ferrox-render"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# tiny-skia: pure-Rust 2D rasterizer (no C dependencies, no GPU required)
+# Perfect for Phase 1. Swap for wgpu later when you need GPU acceleration.
+tiny-skia  = "0.11"
+# fontdue: pure-Rust font rasterizer — no C deps, no system font requirement
+fontdue    = "0.9"
+# image: pure-Rust image decoder (JPEG, PNG, WebP, GIF, etc.)
+image      = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+anyhow     = { workspace = true }
+thiserror  = { workspace = true }
+tracing    = { workspace = true }
+
+ferrox-layout = { path = "../ferrox-layout" }
+ferrox-style  = { path = "../ferrox-style" }

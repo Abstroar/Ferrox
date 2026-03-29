@@ -1,0 +1,12 @@
+[package]
+name    = "ferrox-config"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde      = { workspace = true }
+anyhow     = { workspace = true }
+thiserror  = { workspace = true }
+tracing    = { workspace = true }
+toml       = "0.8"
+dirs       = "5"

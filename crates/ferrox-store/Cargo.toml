@@ -1,0 +1,14 @@
+[package]
+name    = "ferrox-store"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# rusqlite: SQLite bindings. SQLite is the right choice for local browser storage.
+# bundled feature compiles SQLite directly — no system library required.
+rusqlite   = { version = "0.31", features = ["bundled"] }
+anyhow     = { workspace = true }
+thiserror  = { workspace = true }
+tracing    = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }

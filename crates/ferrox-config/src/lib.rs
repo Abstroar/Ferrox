@@ -1,0 +1,419 @@
+//! ferrox-config — user profile management
+//!
+//! A profile is a fully isolated browsing context: its own history, bookmarks,
+//! cookies, cache, and UI theme. Profiles live at:
+//!
+//! ```text
+//! Windows:  %APPDATA%\ferrox\profiles\<name>\
+//! macOS:    ~/Library/Application Support/ferrox/profiles/<name>/
+//! Linux:    ~/.local/share/ferrox/profiles/<name>/
+//! ```
+//!
+//! Each profile directory contains:
+//! - `config.toml`  — profile settings (this crate reads/writes this)
+//! - `data.db`      — SQLite store: history, bookmarks, cache (ferrox-store)
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+// ── Error type ────────────────────────────────────────────────────────────────
+
+/// Errors specific to profile operations.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("profile '{0}' not found")]
+    NotFound(String),
+
+    #[error("profile '{0}' already exists")]
+    AlreadyExists(String),
+
+    #[error("invalid profile name '{0}': only letters, digits, hyphens, and underscores are allowed")]
+    InvalidName(String),
+}
+
+// ── Theme ──────────────────────────────────────────────────────────────────────
+
+/// Toolbar placement relative to the viewport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolbarPosition {
+    Top,
+    Bottom,
+    Left,
+}
+
+impl Default for ToolbarPosition {
+    fn default() -> Self {
+        Self::Top
+    }
+}
+
+/// Visual theme settings for the browser chrome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeConfig {
+    /// Accent color used for active tabs, buttons, and highlights. Hex `#rrggbb`.
+    #[serde(default = "default_primary_color")]
+    pub primary_color: String,
+
+    /// Background color for the chrome (toolbar, tab bar). Hex `#rrggbb`.
+    #[serde(default = "default_background")]
+    pub background: String,
+
+    /// Text color in the chrome. Hex `#rrggbb`.
+    #[serde(default = "default_text_color")]
+    pub text_color: String,
+
+    /// Where to place the navigation toolbar.
+    #[serde(default)]
+    pub toolbar_position: ToolbarPosition,
+}
+
+fn default_primary_color() -> String { "#1a73e8".to_string() }
+fn default_background()     -> String { "#f1f3f4".to_string() }
+fn default_text_color()     -> String { "#202124".to_string() }
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            primary_color:    default_primary_color(),
+            background:       default_background(),
+            text_color:       default_text_color(),
+            toolbar_position: ToolbarPosition::Top,
+        }
+    }
+}
+
+impl ThemeConfig {
+    /// Parse `primary_color` as an `[r, g, b]` triple (0–255). Returns blue on error.
+    pub fn primary_rgb(&self) -> [u8; 3] {
+        parse_hex_color(&self.primary_color).unwrap_or([0x1a, 0x73, 0xe8])
+    }
+
+    /// Parse `background` as an `[r, g, b]` triple (0–255). Returns light-gray on error.
+    pub fn background_rgb(&self) -> [u8; 3] {
+        parse_hex_color(&self.background).unwrap_or([0xf1, 0xf3, 0xf4])
+    }
+
+    /// Parse `text_color` as an `[r, g, b]` triple (0–255). Returns near-black on error.
+    pub fn text_rgb(&self) -> [u8; 3] {
+        parse_hex_color(&self.text_color).unwrap_or([0x20, 0x21, 0x24])
+    }
+}
+
+// ── Network ───────────────────────────────────────────────────────────────────
+
+/// Per-profile network settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    /// Optional HTTP/HTTPS proxy URL, e.g. `"http://proxy.corp:8080"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+// ── Startup ───────────────────────────────────────────────────────────────────
+
+/// Behaviour when the profile is first opened.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartupConfig {
+    /// URL to open when creating a new tab. Empty string means browser default.
+    #[serde(default = "default_homepage")]
+    pub homepage: String,
+
+    /// Restore the previous session's tabs on launch.
+    #[serde(default)]
+    pub restore_tabs: bool,
+}
+
+fn default_homepage() -> String { String::new() }
+
+impl Default for StartupConfig {
+    fn default() -> Self {
+        Self {
+            homepage:     default_homepage(),
+            restore_tabs: false,
+        }
+    }
+}
+
+// ── Profile config ────────────────────────────────────────────────────────────
+
+/// Top-level profile configuration, serialized as `config.toml` inside the
+/// profile directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// Human-readable display name (same as the directory name).
+    pub name: String,
+
+    /// Unix timestamp (seconds) when the profile was created.
+    #[serde(default)]
+    pub created_at: i64,
+
+    /// Visual theme for the browser chrome.
+    #[serde(default)]
+    pub theme: ThemeConfig,
+
+    /// Network / proxy settings.
+    #[serde(default)]
+    pub network: NetworkConfig,
+
+    /// Startup behaviour.
+    #[serde(default)]
+    pub startup: StartupConfig,
+}
+
+impl ProfileConfig {
+    /// Create a new profile config with sensible defaults.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name:       name.into(),
+            created_at: unix_now(),
+            theme:      ThemeConfig::default(),
+            network:    NetworkConfig::default(),
+            startup:    StartupConfig::default(),
+        }
+    }
+}
+
+// ── Filesystem helpers ────────────────────────────────────────────────────────
+
+/// Return the base directory that contains all ferrox profile directories.
+///
+/// | Platform | Path                                          |
+/// |----------|-----------------------------------------------|
+/// | Windows  | `%APPDATA%\ferrox\profiles`                   |
+/// | macOS    | `~/Library/Application Support/ferrox/profiles` |
+/// | Linux    | `~/.local/share/ferrox/profiles`              |
+pub fn profiles_base_dir() -> Result<PathBuf> {
+    let data_dir = dirs::data_dir()
+        .context("could not determine the platform data directory")?;
+    Ok(data_dir.join("ferrox").join("profiles"))
+}
+
+/// Return the directory for a specific named profile.
+pub fn profile_dir(name: &str) -> Result<PathBuf> {
+    Ok(profiles_base_dir()?.join(name))
+}
+
+/// Return the path to a profile's `config.toml`.
+pub fn config_path(name: &str) -> Result<PathBuf> {
+    Ok(profile_dir(name)?.join("config.toml"))
+}
+
+/// Return the path to a profile's `data.db` (for `ferrox-store`).
+pub fn db_path(name: &str) -> Result<PathBuf> {
+    Ok(profile_dir(name)?.join("data.db"))
+}
+
+// ── Profile CRUD ──────────────────────────────────────────────────────────────
+
+/// Return the names of all existing profiles (directory names under the base dir).
+/// Returns an empty vec if the base directory does not exist yet.
+pub fn list_profiles() -> Result<Vec<String>> {
+    let base = profiles_base_dir()?;
+    if !base.exists() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&base)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                // Only include directories that have a config.toml
+                if entry.path().join("config.toml").exists() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Load a profile's config from disk.
+///
+/// Returns [`ConfigError::NotFound`] if the profile directory or `config.toml`
+/// does not exist.
+pub fn load_profile(name: &str) -> Result<ProfileConfig> {
+    let path = config_path(name)?;
+    if !path.exists() {
+        return Err(ConfigError::NotFound(name.to_string()).into());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let cfg: ProfileConfig = toml::from_str(&text)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    Ok(cfg)
+}
+
+/// Create a new profile with default settings.
+///
+/// Returns [`ConfigError::AlreadyExists`] if the profile already exists.
+/// Returns [`ConfigError::InvalidName`] if the name contains disallowed characters.
+pub fn create_profile(name: &str) -> Result<ProfileConfig> {
+    validate_name(name)?;
+    let dir  = profile_dir(name)?;
+    if dir.exists() {
+        return Err(ConfigError::AlreadyExists(name.to_string()).into());
+    }
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating profile directory {}", dir.display()))?;
+    let cfg = ProfileConfig::new(name);
+    save_profile(&cfg)?;
+    tracing::info!("created profile '{name}' at {}", dir.display());
+    Ok(cfg)
+}
+
+/// Persist a profile's config to `config.toml`.
+pub fn save_profile(cfg: &ProfileConfig) -> Result<()> {
+    let path = config_path(&cfg.name)?;
+    let text = toml::to_string_pretty(cfg)
+        .context("serializing profile config")?;
+    std::fs::write(&path, text)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Delete a profile and all its data (config + database).
+///
+/// Returns [`ConfigError::NotFound`] if the profile does not exist.
+pub fn delete_profile(name: &str) -> Result<()> {
+    let dir = profile_dir(name)?;
+    if !dir.exists() {
+        return Err(ConfigError::NotFound(name.to_string()).into());
+    }
+    std::fs::remove_dir_all(&dir)
+        .with_context(|| format!("removing profile directory {}", dir.display()))?;
+    tracing::info!("deleted profile '{name}'");
+    Ok(())
+}
+
+/// Load an existing profile, or create it with defaults if it does not exist.
+pub fn load_or_create_profile(name: &str) -> Result<ProfileConfig> {
+    match load_profile(name) {
+        Ok(cfg) => Ok(cfg),
+        Err(_)  => create_profile(name),
+    }
+}
+
+// ── Internal helpers ──────────────────────────────────────────────────────────
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ConfigError::InvalidName(name.to_string()).into());
+    }
+    Ok(())
+}
+
+fn unix_now() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Parse a CSS-style hex color string (`#rrggbb` or `#rgb`) into `[r, g, b]`.
+fn parse_hex_color(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().trim_start_matches('#');
+    match s.len() {
+        6 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some([r, g, b])
+        }
+        3 => {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()? * 17;
+            Some([r, g, b])
+        }
+        _ => None,
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_profile_roundtrip() {
+        let cfg  = ProfileConfig::new("test-profile");
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: ProfileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.name, "test-profile");
+        assert_eq!(back.theme.primary_color, "#1a73e8");
+        assert_eq!(back.theme.toolbar_position, ToolbarPosition::Top);
+    }
+
+    #[test]
+    fn parse_hex_color_6digit() {
+        assert_eq!(parse_hex_color("#1a73e8"), Some([0x1a, 0x73, 0xe8]));
+        assert_eq!(parse_hex_color("ffffff"),  Some([255, 255, 255]));
+    }
+
+    #[test]
+    fn parse_hex_color_3digit() {
+        assert_eq!(parse_hex_color("#fff"), Some([255, 255, 255]));
+        assert_eq!(parse_hex_color("#000"), Some([0, 0, 0]));
+    }
+
+    #[test]
+    fn parse_hex_color_invalid() {
+        assert_eq!(parse_hex_color("nope"),  None);
+        assert_eq!(parse_hex_color("#gg0000"), None);
+    }
+
+    #[test]
+    fn validate_name_allows_valid() {
+        assert!(validate_name("Work").is_ok());
+        assert!(validate_name("my-profile").is_ok());
+        assert!(validate_name("profile_1").is_ok());
+    }
+
+    #[test]
+    fn validate_name_rejects_invalid() {
+        assert!(validate_name("").is_err());
+        assert!(validate_name("has space").is_err());
+        assert!(validate_name("has/slash").is_err());
+        assert!(validate_name("has.dot").is_err());
+    }
+
+    #[test]
+    fn theme_rgb_parsing() {
+        let mut theme = ThemeConfig::default();
+        theme.primary_color = "#ff0000".to_string();
+        assert_eq!(theme.primary_rgb(), [255, 0, 0]);
+    }
+
+    #[test]
+    fn toolbar_position_serde() {
+        let toml_str = r#"
+            name = "p"
+            [theme]
+            toolbar_position = "bottom"
+        "#;
+        let cfg: ProfileConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.theme.toolbar_position, ToolbarPosition::Bottom);
+    }
+
+    #[test]
+    fn network_config_optional_proxy() {
+        let toml_no_proxy = r#"name = "p""#;
+        let cfg: ProfileConfig = toml::from_str(toml_no_proxy).unwrap();
+        assert!(cfg.network.proxy.is_none());
+
+        let toml_proxy = r#"
+            name = "p"
+            [network]
+            proxy = "http://proxy:8080"
+        "#;
+        let cfg2: ProfileConfig = toml::from_str(toml_proxy).unwrap();
+        assert_eq!(cfg2.network.proxy.as_deref(), Some("http://proxy:8080"));
+    }
+}

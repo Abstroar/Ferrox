@@ -1,0 +1,14 @@
+[package]
+name    = "ferrox-style"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# cssparser: Mozilla's CSS tokenizer and parser primitives
+cssparser  = "0.31"
+anyhow     = { workspace = true }
+thiserror  = { workspace = true }
+tracing    = { workspace = true }
+
+# We need ferrox-dom to walk the tree and apply styles
+ferrox-dom = { path = "../ferrox-dom" }
