@@ -1,165 +1,194 @@
 //! ferrox-shell — window, event loop, and browser chrome
 //!
-//! This is the outermost layer of ferrox. It:
+//! This crate:
 //!   - Creates a winit window and runs the event loop
-//!   - Draws the egui browser chrome (address bar, AI sidebar)
-//!   - Blits the rendered frame to the screen via softbuffer
-//!   - Orchestrates navigation and AI queries via tokio tasks
+//!   - Draws the egui browser chrome (tabs, address bar, AI sidebar)
+//!   - Hosts one wry WebView2 child window per tab in the content area
+//!   - Isolates profiles via per-profile wry WebContexts (cookies/cache/localStorage)
 
 #[cfg(feature = "gpu")]
 mod gpu;
+mod mcp;
 
 use anyhow::Result;
+use ferrox_api::{BrowserCommand, BrowserResponse, CommandReceiver};
 #[cfg(not(feature = "gpu"))]
 use std::num::NonZeroU32;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use winit::{
-    event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
     keyboard::{Key, NamedKey},
-    window::{CursorIcon, WindowBuilder},
+};
+use wry::{
+    dpi::{LogicalPosition, LogicalSize},
+    PageLoadEvent, Rect, WebViewBuilder,
 };
 
-// ── Constants ────────────────────────────────────────────────────────────────
+// ── Layout constants ─────────────────────────────────────────────────────────
 
-const VIEWPORT_W: u32 = 1280;
-const VIEWPORT_H: u32 = 800;
-const TAB_H:      u32 = 28;  // height of the tab strip panel
-const CHROME_H:   u32 = 48 + TAB_H; // toolbar + tab strip
+const VIEWPORT_W:  u32 = 1280;
+const VIEWPORT_H:  u32 = 800;
+/// Height of the address-bar / toolbar egui panel.
+const TOOLBAR_H:   u32 = 48;
+/// Height of the tab-strip egui panel.
+const TABSTRIP_H:  u32 = 28;
+/// Height of the status-bar egui panel at the bottom.
+const STATUSBAR_H: u32 = 20;
+/// Y-coordinate where the wry content area begins (below top chrome panels).
+const TOP_CHROME:  u32 = TOOLBAR_H + TABSTRIP_H;
+/// Minimum AI sidebar width — WebView is narrowed by this when the sidebar is open.
+const SIDEBAR_W:   u32 = 300;
 
-// ── Nav result ───────────────────────────────────────────────────────────────
+// ── Sidebar tabs ──────────────────────────────────────────────────────────────
 
-/// A clickable link region in the rendered page.
-#[derive(Clone)]
-struct LinkRegion {
-    x:    f32,
-    y:    f32,
-    w:    f32,
-    h:    f32,
-    href: String,
-}
+#[derive(PartialEq, Clone, Copy)]
+enum SidebarTab { Ai, Bookmarks }
 
-/// An interactive form widget extracted from the page.
-#[derive(Clone)]
-struct FormWidget {
-    x:          f32,
-    y:          f32,
-    w:          f32,
-    h:          f32,
-    kind:       FormWidgetKind,
-    /// For <input>: the current text value (egui edits this live)
-    value:      String,
-    /// For <input type="search"/"text"> inside a <form>: the form's action URL
-    form_action: Option<String>,
-    /// name attribute (used to build query string)
-    name:       String,
-}
+// ── MCP JS transformer ────────────────────────────────────────────────────────
 
-#[derive(Clone, PartialEq)]
-enum FormWidgetKind {
-    TextInput,
-    SearchInput,
-    Button,
-    SubmitButton,
-    Select(Vec<(String, String)>), // (value, display_text) pairs
-    TextArea,
+/// Converts a raw JS callback string into the appropriate BrowserResponse variant.
+enum JsTransformer { Text, Html, Exec }
+
+impl JsTransformer {
+    fn apply(self, raw: String) -> BrowserResponse {
+        match self {
+            Self::Text => BrowserResponse::Text(raw),
+            Self::Html => BrowserResponse::Html(raw),
+            Self::Exec => {
+                let val = serde_json::from_str(&raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw));
+                BrowserResponse::JsResult(val)
+            }
+        }
+    }
 }
 
 // ── Tab groups ────────────────────────────────────────────────────────────────
 
-/// A named, coloured cluster of tabs within a profile session.
 struct TabGroup {
     id:        usize,
     name:      String,
-    /// Accent colour (RGB 0–255) shown on the group label in the tab strip.
     color:     [u8; 3],
     collapsed: bool,
 }
 
-/// Predefined palette — cycles when more groups are created than colours.
 const GROUP_COLORS: &[[u8; 3]] = &[
-    [0xe8, 0x3a, 0x3a],  // red
-    [0xe8, 0x85, 0x1a],  // orange
-    [0xe8, 0xd4, 0x1a],  // yellow
-    [0x1a, 0xe8, 0x5a],  // green
-    [0x1a, 0x8c, 0xe8],  // blue
-    [0x8c, 0x1a, 0xe8],  // purple
-    [0xe8, 0x1a, 0xa0],  // pink
+    [0xe8, 0x3a, 0x3a],
+    [0xe8, 0x85, 0x1a],
+    [0xe8, 0xd4, 0x1a],
+    [0x1a, 0xe8, 0x5a],
+    [0x1a, 0x8c, 0xe8],
+    [0x8c, 0x1a, 0xe8],
+    [0xe8, 0x1a, 0xa0],
 ];
 
-struct NavResult {
-    url:     String,
-    title:   String,
-    frame:   ferrox_render::Frame,
-    text:    String,
-    links:   Vec<LinkRegion>,
-    widgets: Vec<FormWidget>,
-    /// Cache metadata to store back on the main thread (url, etag, last_modified, body, content_type, max_age)
-    cache_entry: Option<(String, Option<String>, Option<String>, Vec<u8>, String, Option<u32>)>,
-    /// Decoded favicon RGBA pixels + dimensions, if found.
-    favicon: Option<(Vec<u8>, u32, u32)>,
+// ── Events relayed from wry callbacks → main thread ──────────────────────────
+
+enum PageEvent {
+    TitleChanged(String),
+    /// A navigation began (fires for link clicks and address-bar navigations).
+    NavStarted(String),
+    /// A page finished loading; String is the final URL.
+    NavFinished(String),
+}
+
+/// Incremental events from the AI streaming task, relayed to the main thread.
+enum AiStreamEvent {
+    /// A text delta arrived — append to the in-progress response.
+    Chunk(String),
+    /// The stream finished successfully.
+    Done,
+    /// The stream failed; the string replaces the response as an error message.
+    Error(String),
 }
 
 // ── Per-tab state ─────────────────────────────────────────────────────────────
 
 struct TabState {
-    url_input:    String,
-    current_url:  String,
-    page_title:   String,
-    page_text:    String,
-    frame:        Option<ferrox_render::Frame>,
+    /// The wry WebView2 child window for this tab's content area.
+    webview:   wry::WebView,
+    /// Receives `PageEvent`s from wry callbacks (title/nav changes).
+    event_rx:  mpsc::UnboundedReceiver<PageEvent>,
 
-    nav_tx: mpsc::UnboundedSender<NavResult>,
-    nav_rx: mpsc::UnboundedReceiver<NavResult>,
+    // AI pipeline — two stages:
+    //   Stage 1: ask_ai() calls evaluate_script_with_callback(innerText), result → page_text_rx
+    //   Stage 2: poll() spawns a tokio task; reply → ai_reply_rx
+    page_text_tx: mpsc::UnboundedSender<(String, String)>,   // (page_text, question)
+    page_text_rx: mpsc::UnboundedReceiver<(String, String)>,
+    ai_reply_tx:  mpsc::UnboundedSender<AiStreamEvent>,
+    ai_reply_rx:  mpsc::UnboundedReceiver<AiStreamEvent>,
 
-    ai_tx: mpsc::UnboundedSender<String>,
-    ai_rx: mpsc::UnboundedReceiver<String>,
+    url_input:         String,
+    current_url:       String,
+    page_title:        String,
 
-    ai_input:     String,
-    ai_response:  String,
-    ai_loading:   bool,
-    show_sidebar: bool,
+    ai_input:          String,
+    ai_response:       String,
+    ai_loading:        bool,
+    /// Buffer for the "enter your API key" field, shown when no key is configured.
+    api_key_input:     String,
+    show_sidebar:      bool,
+    sidebar_tab:       SidebarTab,
+    is_bookmarked:     bool,
 
-    scroll_y: f32,
-    links:    Vec<LinkRegion>,
-    widgets:  Vec<FormWidget>,
-
-    history:     Vec<String>,
-    history_pos: usize,
-    nav_loading: bool,
+    nav_loading:       bool,
     focus_address_bar: bool,
-    /// Decoded favicon RGBA + dimensions for setting the window icon.
-    favicon: Option<(Vec<u8>, u32, u32)>,
-    /// The group this tab belongs to, if any.
-    group_id: Option<usize>,
+    group_id:          Option<usize>,
+    tab_id:            String,
+
+    find_bar_open:     bool,
+    find_query:        String,
+    focus_find_bar:    bool,
+
+    /// Origin (scheme + host[:port]) the current favicon was fetched for —
+    /// avoids re-fetching on every navigation within the same site.
+    favicon_origin:  Option<String>,
+    /// Decoded favicon pixels, awaiting texture upload on the next redraw.
+    favicon_pixels:  Option<(Vec<u8>, u32, u32)>,
+    favicon_texture: Option<egui::TextureHandle>,
+    favicon_tx:      mpsc::UnboundedSender<(Vec<u8>, u32, u32)>,
+    favicon_rx:      mpsc::UnboundedReceiver<(Vec<u8>, u32, u32)>,
 }
 
 impl TabState {
-    fn new() -> Self {
-        let (nav_tx, nav_rx) = mpsc::unbounded_channel();
-        let (ai_tx,  ai_rx)  = mpsc::unbounded_channel();
+    fn new(webview: wry::WebView, event_rx: mpsc::UnboundedReceiver<PageEvent>, tab_id: String) -> Self {
+        let (page_text_tx, page_text_rx) = mpsc::unbounded_channel();
+        let (ai_reply_tx,  ai_reply_rx)  = mpsc::unbounded_channel();
+        let (favicon_tx,   favicon_rx)   = mpsc::unbounded_channel();
         Self {
-            url_input:    String::new(),
-            current_url:  String::new(),
-            page_title:   String::new(),
-            page_text:    String::new(),
-            frame:        None,
-            nav_tx, nav_rx,
-            ai_tx, ai_rx,
-            ai_input:     String::new(),
-            ai_response:  String::new(),
-            ai_loading:   false,
-            show_sidebar: false,
-            scroll_y:     0.0,
-            links:        Vec::new(),
-            widgets:      Vec::new(),
-            history:      Vec::new(),
-            history_pos:  0,
-            nav_loading:  false,
+            webview,
+            event_rx,
+            page_text_tx,
+            page_text_rx,
+            ai_reply_tx,
+            ai_reply_rx,
+            url_input:         String::new(),
+            current_url:       String::new(),
+            page_title:        String::new(),
+            ai_input:          String::new(),
+            ai_response:       String::new(),
+            ai_loading:        false,
+            api_key_input:     String::new(),
+            show_sidebar:      false,
+            sidebar_tab:       SidebarTab::Ai,
+            is_bookmarked:     false,
+            nav_loading:       false,
             focus_address_bar: false,
-            favicon:      None,
-            group_id:     None,
+            group_id:          None,
+            tab_id,
+
+            find_bar_open:     false,
+            find_query:        String::new(),
+            focus_find_bar:    false,
+
+            favicon_origin:  None,
+            favicon_pixels:  None,
+            favicon_texture: None,
+            favicon_tx,
+            favicon_rx,
         }
     }
 
@@ -171,161 +200,230 @@ impl TabState {
         }
     }
 
-    fn can_go_back(&self)    -> bool { self.history_pos > 0 }
-    fn can_go_forward(&self) -> bool { self.history_pos + 1 < self.history.len() }
-
-    fn navigate_push(
-        &mut self,
-        rt:    &tokio::runtime::Runtime,
-        url:   String,
-        cache: Option<ferrox_store::CachedResponse>,
-    ) {
-        self.history.truncate(self.history_pos + 1);
-        if self.history.last().map(|u| u == &url).unwrap_or(false) {
-            self.nav_loading = true;
-            self.spawn_navigate(rt, url, cache);
-            return;
-        }
-        self.history.push(url.clone());
-        self.history_pos = self.history.len() - 1;
+    fn navigate(&mut self, url: String) {
+        self.url_input   = url.clone();
         self.nav_loading = true;
-        self.spawn_navigate(rt, url, cache);
+        let _ = self.webview.load_url(&url);
     }
 
-    fn go_back(&mut self, rt: &tokio::runtime::Runtime, cache: Option<ferrox_store::CachedResponse>) {
-        if self.can_go_back() {
-            self.history_pos -= 1;
-            let url = self.history[self.history_pos].clone();
-            self.url_input   = url.clone();
-            self.nav_loading = true;
-            self.spawn_navigate(rt, url, cache);
-        }
+    fn go_back(&mut self) {
+        self.nav_loading = true;
+        let _ = self.webview.evaluate_script("history.back()");
     }
 
-    fn go_forward(&mut self, rt: &tokio::runtime::Runtime, cache: Option<ferrox_store::CachedResponse>) {
-        if self.can_go_forward() {
-            self.history_pos += 1;
-            let url = self.history[self.history_pos].clone();
-            self.url_input   = url.clone();
-            self.nav_loading = true;
-            self.spawn_navigate(rt, url, cache);
-        }
+    fn go_forward(&mut self) {
+        self.nav_loading = true;
+        let _ = self.webview.evaluate_script("history.forward()");
     }
 
-    fn reload(&mut self, rt: &tokio::runtime::Runtime) {
+    fn reload(&mut self) {
         if !self.current_url.is_empty() {
             self.nav_loading = true;
-            self.spawn_navigate(rt, self.current_url.clone(), None); // bypass cache on reload
+            let _ = self.webview.evaluate_script("location.reload()");
         }
     }
 
-    fn spawn_navigate(
-        &self,
-        rt:    &tokio::runtime::Runtime,
-        url:   String,
-        cache: Option<ferrox_store::CachedResponse>,
-    ) {
-        let tx = self.nav_tx.clone();
-        rt.spawn(async move {
-            match fetch_and_render(&url, cache).await {
-                Ok(result) => { let _ = tx.send(result); }
-                Err(e) => {
-                    tracing::error!("navigation failed: {e:#}");
-                    let html = format!("<html><body><h1>Error</h1><p>{e}</p></body></html>");
-                    if let Ok(net) = ferrox_net::NetClient::new() {
-                        if let Ok(mut r) = render_html(&html, &url, &net).await {
-                            r.cache_entry = None;
-                            let _ = tx.send(r);
+    /// Start an AI query: extract page text via JS, then forward to Claude.
+    fn ask_ai(&mut self, rt: &tokio::runtime::Runtime, question: String) {
+        self.ai_loading  = true;
+        self.ai_response = String::new();
+        let tx = self.page_text_tx.clone();
+        let q  = question.clone();
+        let _ = self.webview.evaluate_script_with_callback(
+            "JSON.stringify(document.body?.innerText ?? '')",
+            move |result| {
+                let text = serde_json::from_str::<String>(&result).unwrap_or(result);
+                let _ = tx.send((text, q.clone()));
+            },
+        );
+        let _ = rt; // runtime is consumed in poll()
+    }
+
+    /// Drain all pending channels. Called each frame from BrowserState::poll().
+    fn poll(&mut self, rt: &tokio::runtime::Runtime, store: &Option<ferrox_store::Store>) {
+        // Page lifecycle events from wry
+        while let Ok(evt) = self.event_rx.try_recv() {
+            match evt {
+                PageEvent::TitleChanged(title) => {
+                    self.page_title = title.clone();
+                    if let Some(s) = store {
+                        let _ = s.add_history(&self.current_url, Some(&title));
+                    }
+                }
+                PageEvent::NavStarted(url) => {
+                    self.nav_loading = true;
+                    self.url_input   = url;
+                }
+                PageEvent::NavFinished(url) => {
+                    self.nav_loading = false;
+                    self.current_url = url.clone();
+                    self.url_input   = url.clone();
+                    if let Some(s) = store {
+                        let title = if self.page_title.is_empty() { None }
+                                    else { Some(self.page_title.as_str()) };
+                        let _ = s.add_history(&url, title);
+                        self.is_bookmarked = s.is_bookmarked(&url).unwrap_or(false);
+                    }
+
+                    // Fetch the favicon once per origin — skip if we already have one.
+                    if let Some(origin) = page_origin(&url) {
+                        if self.favicon_origin.as_deref() != Some(origin.as_str()) {
+                            self.favicon_origin  = Some(origin.clone());
+                            self.favicon_pixels  = None;
+                            self.favicon_texture = None;
+                            let tx = self.favicon_tx.clone();
+                            rt.spawn(async move {
+                                let favicon_url = format!("{origin}/favicon.ico");
+                                let Ok(net)  = ferrox_net::NetClient::new() else { return; };
+                                let Ok(resp) = net.fetch(&favicon_url).await else { return; };
+                                if !resp.status.is_success() { return; }
+                                let Ok(img) = image::load_from_memory(&resp.body) else { return; };
+                                let rgba = img.to_rgba8();
+                                let (w, h) = rgba.dimensions();
+                                let _ = tx.send((rgba.into_raw(), w, h));
+                            });
                         }
                     }
                 }
             }
-        });
-    }
+        }
 
-    fn ask_ai(&mut self, rt: &tokio::runtime::Runtime, question: String) {
-        let tx      = self.ai_tx.clone();
-        let context = self.page_text.clone();
-        self.ai_loading = true;
-        rt.spawn(async move {
-            match ferrox_ai::AiClient::from_env() {
-                Ok(client) => match client.ask(&context, &question).await {
-                    Ok(reply) => { let _ = tx.send(reply); }
-                    Err(e)    => { let _ = tx.send(format!("Error: {e:#}")); }
-                },
-                Err(e) => { let _ = tx.send(format!("AI not available: {e:#}")); }
-            }
-        });
-    }
+        // Favicon: decoded pixels arrived — texture is (re)created lazily on redraw
+        while let Ok((rgba, w, h)) = self.favicon_rx.try_recv() {
+            self.favicon_pixels  = Some((rgba, w, h));
+            self.favicon_texture = None;
+        }
 
-    fn poll(&mut self, store: &Option<ferrox_store::Store>) {
-        while let Ok(result) = self.nav_rx.try_recv() {
-            if let Some(s) = store {
-                let _ = s.add_history(&result.url, Some(&result.title));
-                if let Some((url, etag, lm, body, ct, max_age)) = &result.cache_entry {
-                    let _ = s.cache_put(
-                        url,
-                        etag.as_deref(),
-                        lm.as_deref(),
-                        body,
-                        ct,
-                        *max_age,
-                    );
+        // Stage-1 AI: page text arrived → spawn a streaming Claude task
+        while let Ok((page_text, question)) = self.page_text_rx.try_recv() {
+            let reply_tx  = self.ai_reply_tx.clone();
+            let stored_key = store.as_ref().and_then(|s| s.get_api_key().ok().flatten());
+            rt.spawn(async move {
+                let client = match stored_key {
+                    Some(key) => ferrox_ai::AiClient::new(key),
+                    None      => ferrox_ai::AiClient::from_env(),
+                };
+                match client {
+                    Ok(client) => {
+                        let chunk_tx = reply_tx.clone();
+                        let result = client.ask_stream(&page_text, &question, |chunk| {
+                            let _ = chunk_tx.send(AiStreamEvent::Chunk(chunk.to_string()));
+                        }).await;
+                        match result {
+                            Ok(())  => { let _ = reply_tx.send(AiStreamEvent::Done); }
+                            Err(e)  => { let _ = reply_tx.send(AiStreamEvent::Error(format!("Error: {e:#}"))); }
+                        }
+                    }
+                    Err(e) => { let _ = reply_tx.send(AiStreamEvent::Error(format!("AI not available: {e:#}"))); }
                 }
-            }
-            self.current_url = result.url;
-            self.page_title  = result.title;
-            self.page_text   = result.text;
-            self.frame       = Some(result.frame);
-            self.scroll_y    = 0.0;
-            self.links       = result.links;
-            self.widgets     = result.widgets;
-            self.favicon     = result.favicon;
-            self.nav_loading = false;
+            });
         }
-        while let Ok(reply) = self.ai_rx.try_recv() {
-            self.ai_response = reply;
-            self.ai_loading  = false;
+
+        // Stage-2 AI: streamed chunks arrive progressively; Done/Error end the turn
+        while let Ok(evt) = self.ai_reply_rx.try_recv() {
+            match evt {
+                AiStreamEvent::Chunk(text) => self.ai_response.push_str(&text),
+                AiStreamEvent::Done        => self.ai_loading = false,
+                AiStreamEvent::Error(msg)  => { self.ai_response = msg; self.ai_loading = false; }
+            }
         }
     }
+}
+
+// ── wry WebView construction ──────────────────────────────────────────────────
+
+/// Build a child WebView with all lifecycle callbacks wired. Returns the WebView
+/// and a receiver that delivers `PageEvent`s on the main thread.
+fn build_webview(
+    window:  &Arc<winit::window::Window>,
+    web_ctx: &mut wry::WebContext,
+) -> Result<(wry::WebView, mpsc::UnboundedReceiver<PageEvent>)> {
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<PageEvent>();
+
+    let size      = window.inner_size().to_logical::<u32>(window.scale_factor());
+    let content_h = size.height.saturating_sub(TOP_CHROME + STATUSBAR_H);
+
+    let tx_title = event_tx.clone();
+    let tx_nav   = event_tx.clone();
+    let tx_load  = event_tx;
+
+    let webview = WebViewBuilder::new_as_child(&**window)
+        .with_bounds(Rect {
+            position: LogicalPosition::new(0u32, TOP_CHROME).into(),
+            size:     LogicalSize::new(size.width, content_h).into(),
+        })
+        .with_url("about:blank")
+        .with_web_context(web_ctx)
+        .with_document_title_changed_handler(move |title: String| {
+            let _ = tx_title.send(PageEvent::TitleChanged(title));
+        })
+        .with_navigation_handler(move |url: String| {
+            let _ = tx_nav.send(PageEvent::NavStarted(url));
+            true
+        })
+        .with_on_page_load_handler(move |event, url: String| {
+            if let PageLoadEvent::Finished = event {
+                let _ = tx_load.send(PageEvent::NavFinished(url));
+            }
+        })
+        .build()
+        .map_err(|e| anyhow::anyhow!("WebView build failed: {e}"))?;
+
+    Ok((webview, event_rx))
 }
 
 // ── Browser state ─────────────────────────────────────────────────────────────
 
 struct BrowserState {
-    rt:    tokio::runtime::Runtime,
-    store: Option<ferrox_store::Store>,
-
-    /// Active profile configuration. Controls theme, homepage, proxy, etc.
-    profile: ferrox_config::ProfileConfig,
+    rt:          tokio::runtime::Runtime,
+    store:       Option<ferrox_store::Store>,
+    profile:     ferrox_config::ProfileConfig,
+    /// One WebContext per profile — provides isolated cookies/cache/localStorage.
+    web_context: wry::WebContext,
+    /// Kept so new_tab() can create WebView children.
+    window:      Arc<winit::window::Window>,
 
     tabs:       Vec<TabState>,
     active_tab: usize,
 
-    /// Current mouse position in window coordinates
-    mouse_x: f32,
-    mouse_y: f32,
-
-    alt_held:   bool,
-    ctrl_held:  bool,
+    mouse_x:   f32,
+    mouse_y:   f32,
+    alt_held:  bool,
+    ctrl_held: bool,
     shift_held: bool,
 
-    /// Tab groups for this profile session.
     groups:        Vec<TabGroup>,
     next_group_id: usize,
-    /// When `Some`, the tab strip shows an inline text field for naming a new group.
-    group_input: Option<String>,
+    group_input:   Option<String>,
+
+    bookmarks_cache: Vec<ferrox_store::Bookmark>,
+    bookmarks_dirty: bool,
+
+    next_tab_id:      usize,
+    mcp_js_result_tx: mpsc::UnboundedSender<String>,
+    mcp_js_result_rx: mpsc::UnboundedReceiver<String>,
+    mcp_pending_js:   VecDeque<(JsTransformer, oneshot::Sender<BrowserResponse>)>,
 }
 
 impl BrowserState {
-    fn new(profile: ferrox_config::ProfileConfig) -> Result<Self> {
+    fn new(profile: ferrox_config::ProfileConfig, window: Arc<winit::window::Window>) -> Result<Self> {
         let rt    = tokio::runtime::Runtime::new()?;
         let store = open_store_for_profile(&profile.name);
+
+        let data_dir    = ferrox_config::profile_dir(&profile.name).ok();
+        let mut web_ctx = wry::WebContext::new(data_dir);
+
+        let (webview, event_rx) = build_webview(&window, &mut web_ctx)?;
+        let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<String>();
+        let initial_tab = TabState::new(webview, event_rx, "tab-0".to_string());
+
         Ok(Self {
             rt,
             store,
             profile,
-            tabs:          vec![TabState::new()],
+            web_context: web_ctx,
+            window,
+            tabs:          vec![initial_tab],
             active_tab:    0,
             mouse_x:       0.0,
             mouse_y:       0.0,
@@ -335,6 +433,12 @@ impl BrowserState {
             groups:        Vec::new(),
             next_group_id: 0,
             group_input:   None,
+            bookmarks_cache: Vec::new(),
+            bookmarks_dirty: true,
+            next_tab_id:      1,
+            mcp_js_result_tx: mcp_js_tx,
+            mcp_js_result_rx: mcp_js_rx,
+            mcp_pending_js:   VecDeque::new(),
         })
     }
 
@@ -342,74 +446,147 @@ impl BrowserState {
     fn tab_mut(&mut self) -> &mut TabState { &mut self.tabs[self.active_tab] }
 
     fn new_tab(&mut self) {
-        self.tabs.push(TabState::new());
+        let (webview, event_rx) = match build_webview(&self.window, &mut self.web_context) {
+            Ok(pair) => pair,
+            Err(e)   => { tracing::error!("new tab: WebView creation failed: {e:#}"); return; }
+        };
+        let tab_id = format!("tab-{}", self.next_tab_id);
+        self.next_tab_id += 1;
+        let _ = self.tabs[self.active_tab].webview.set_visible(false);
+        self.tabs.push(TabState::new(webview, event_rx, tab_id));
         self.active_tab = self.tabs.len() - 1;
     }
 
     fn close_tab(&mut self) {
         if self.tabs.len() == 1 {
-            self.tabs[0] = TabState::new();
+            let tab = &mut self.tabs[0];
+            let _ = tab.webview.load_url("about:blank");
+            tab.url_input.clear();
+            tab.current_url.clear();
+            tab.page_title.clear();
+            tab.nav_loading = false;
             return;
         }
+        let _ = self.tabs[self.active_tab].webview.set_visible(false);
         self.tabs.remove(self.active_tab);
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
+        }
+        let _ = self.tabs[self.active_tab].webview.set_visible(true);
+        let _ = self.tabs[self.active_tab].webview.focus();
+    }
+
+    fn switch_tab(&mut self, new_idx: usize) {
+        if new_idx == self.active_tab { return; }
+        let _ = self.tabs[self.active_tab].webview.set_visible(false);
+        self.active_tab = new_idx;
+        let sidebar_w = if self.tabs[new_idx].show_sidebar { SIDEBAR_W } else { 0 };
+        self.apply_webview_bounds(new_idx, sidebar_w);
+        let _ = self.tabs[self.active_tab].webview.set_visible(true);
+        let _ = self.tabs[self.active_tab].webview.focus();
+    }
+
+    /// Recompute and apply bounds to the active tab's WebView.
+    fn apply_webview_bounds(&self, tab_idx: usize, sidebar_w: u32) {
+        let size      = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
+        let content_h = size.height.saturating_sub(TOP_CHROME + STATUSBAR_H);
+        let content_w = size.width.saturating_sub(sidebar_w);
+        let _ = self.tabs[tab_idx].webview.set_bounds(Rect {
+            position: LogicalPosition::new(0u32, TOP_CHROME).into(),
+            size:     LogicalSize::new(content_w, content_h).into(),
+        });
+    }
+
+    /// Resize all tabs' WebViews on window resize (only active tab is visible).
+    fn resize_webviews(&self) {
+        let size      = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
+        let content_h = size.height.saturating_sub(TOP_CHROME + STATUSBAR_H);
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let sidebar_w = if i == self.active_tab && tab.show_sidebar { SIDEBAR_W } else { 0 };
+            let content_w = size.width.saturating_sub(sidebar_w);
+            let _ = tab.webview.set_bounds(Rect {
+                position: LogicalPosition::new(0u32, TOP_CHROME).into(),
+                size:     LogicalSize::new(content_w, content_h).into(),
+            });
         }
     }
 
     fn poll(&mut self) {
         let store = &self.store;
+        let rt    = &self.rt;
         for tab in &mut self.tabs {
-            tab.poll(store);
+            tab.poll(rt, store);
+        }
+        // Complete pending MCP JS-injection commands as callbacks arrive
+        while let Ok(raw) = self.mcp_js_result_rx.try_recv() {
+            if let Some((transformer, tx)) = self.mcp_pending_js.pop_front() {
+                let _ = tx.send(transformer.apply(raw));
+            }
         }
     }
 
-    // ── Proxy methods so call sites don't need .tab_mut() everywhere ──────────
-
-    fn can_go_back(&self)    -> bool { self.tab().can_go_back() }
-    fn can_go_forward(&self) -> bool { self.tab().can_go_forward() }
-
-    fn cache_get(&self, url: &str) -> Option<ferrox_store::CachedResponse> {
-        self.store.as_ref().and_then(|s| s.cache_get(url).ok().flatten())
-    }
+    // ── Navigation proxy methods ──────────────────────────────────────────────
 
     fn navigate_push(&mut self, url: String) {
-        let cache = self.cache_get(&url);
-        let i = self.active_tab;
-        self.tabs[i].navigate_push(&self.rt, url, cache);
+        self.tabs[self.active_tab].navigate(url);
     }
 
     fn go_back(&mut self) {
-        let back_url = self.tabs[self.active_tab].history
-            .get(self.tabs[self.active_tab].history_pos.saturating_sub(1))
-            .cloned();
-        let cache = back_url.as_deref().and_then(|u| self.cache_get(u));
-        let i = self.active_tab;
-        self.tabs[i].go_back(&self.rt, cache);
+        self.tabs[self.active_tab].go_back();
     }
 
     fn go_forward(&mut self) {
-        let fwd_url = self.tabs[self.active_tab].history
-            .get(self.tabs[self.active_tab].history_pos + 1)
-            .cloned();
-        let cache = fwd_url.as_deref().and_then(|u| self.cache_get(u));
-        let i = self.active_tab;
-        self.tabs[i].go_forward(&self.rt, cache);
+        self.tabs[self.active_tab].go_forward();
     }
 
     fn reload(&mut self) {
-        let i = self.active_tab;
-        self.tabs[i].reload(&self.rt);
+        self.tabs[self.active_tab].reload();
+    }
+
+    /// Find `query` in the active tab's page via `window.find()` JS injection.
+    fn find_in_page(&self, query: &str, backward: bool) {
+        if query.is_empty() { return; }
+        let escaped = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+        let js = format!("window.find({escaped}, false, {backward}, true)");
+        let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
     }
 
     fn ask_ai(&mut self, question: String) {
-        let i = self.active_tab;
-        self.tabs[i].ask_ai(&self.rt, question);
+        let i  = self.active_tab;
+        let rt = &self.rt;
+        self.tabs[i].ask_ai(rt, question);
+    }
+
+    // ── Session persistence ────────────────────────────────────────────────────
+
+    /// If `startup.restore_tabs` is enabled, load the profile's saved session
+    /// and open its URLs (the first tab reuses the initial blank tab).
+    fn restore_session(&mut self) {
+        if !self.profile.startup.restore_tabs { return; }
+        let urls = ferrox_config::load_session(&self.profile.name).unwrap_or_default();
+        for (i, url) in urls.into_iter().enumerate() {
+            if i == 0 {
+                self.navigate_push(url);
+            } else {
+                self.new_tab();
+                self.navigate_push(url);
+            }
+        }
+    }
+
+    /// If `startup.restore_tabs` is enabled, persist the currently open tab
+    /// URLs so they can be restored on the next launch.
+    fn save_session(&self) {
+        if !self.profile.startup.restore_tabs { return; }
+        let urls: Vec<String> = self.tabs.iter()
+            .map(|t| t.current_url.clone())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let _ = ferrox_config::save_session(&self.profile.name, &urls);
     }
 
     // ── Tab group management ──────────────────────────────────────────────────
 
-    /// Create a new tab group with an auto-assigned colour. Returns the new group's ID.
     fn create_group(&mut self, name: &str) -> usize {
         let id    = self.next_group_id;
         let color = GROUP_COLORS[id % GROUP_COLORS.len()];
@@ -418,758 +595,179 @@ impl BrowserState {
         id
     }
 
-    /// Move a tab into a group (or remove it from any group when `group_id` is `None`).
     fn assign_tab_to_group(&mut self, tab_idx: usize, group_id: Option<usize>) {
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             tab.group_id = group_id;
         }
     }
-}
 
-// ── Fetch + render pipeline ───────────────────────────────────────────────────
-
-async fn fetch_and_render(
-    raw_url: &str,
-    cached:  Option<ferrox_store::CachedResponse>,
-) -> Result<NavResult> {
-    let net = ferrox_net::NetClient::new()?;
-
-    // Check if cached response is still fresh (within max-age)
-    if let Some(ref c) = cached {
-        if ferrox_store::Store::cache_is_fresh(c) {
-            tracing::debug!("cache hit (fresh, max-age): {raw_url}");
-            let kind = content_kind_from_str(&c.content_type);
-            let body = ferrox_net::Bytes::from(c.body.clone());
-            let url = raw_url.to_string();
-
-            let mut result = match kind {
-                ferrox_net::ContentKind::Html | ferrox_net::ContentKind::PlainText =>
-                    render_html(&String::from_utf8_lossy(&body), &url, &net).await?,
-                ferrox_net::ContentKind::Pdf =>
-                    render_pdf(&body, &url, &net).await?,
-                _ => render_html(
-                    "<html><body><p>Cannot display this content type.</p></body></html>",
-                    &url, &net,
-                ).await?,
-            };
-            result.cache_entry = None; // already cached, no need to re-store
-            return Ok(result);
+    fn refresh_bookmarks(&mut self) {
+        if let Some(store) = &self.store {
+            self.bookmarks_cache = store.bookmarks().unwrap_or_default();
         }
+        self.bookmarks_dirty = false;
     }
 
-    // Conditional GET: send validators if we have a cached copy
-    let (etag_hint, lm_hint) = cached.as_ref()
-        .map(|c| (c.etag.as_deref(), c.last_modified.as_deref()))
-        .unwrap_or((None, None));
-
-    let resp = net.fetch_conditional(raw_url, etag_hint, lm_hint).await?;
-    let url  = resp.url.to_string();
-    let resp_max_age = resp.max_age;
-
-    // Download detection: Content-Disposition: attachment
-    if let Some(cd) = &resp.content_disposition {
-        if cd.trim_start().to_lowercase().starts_with("attachment") {
-            return handle_download(&url, cd, &resp.body, &net).await;
+    fn toggle_bookmark(&mut self) {
+        let url   = self.tab().current_url.clone();
+        let title = if self.tab().page_title.is_empty() { None }
+                    else { Some(self.tab().page_title.clone()) };
+        if let Some(store) = &self.store {
+            if self.tab().is_bookmarked {
+                let _ = store.remove_bookmark(&url);
+            } else {
+                let _ = store.add_bookmark(&url, title.as_deref());
+            }
+            let bookmarked = store.is_bookmarked(&url).unwrap_or(false);
+            self.tab_mut().is_bookmarked = bookmarked;
         }
+        self.bookmarks_dirty = true;
     }
 
-    // 304 Not Modified — use cached body
-    let (body, kind, etag_out, lm_out) = if resp.status == ferrox_net::StatusCode::NOT_MODIFIED {
-        if let Some(c) = cached {
-            tracing::debug!("cache hit (304): {url}");
-            let kind = content_kind_from_str(&c.content_type);
-            (ferrox_net::Bytes::from(c.body), kind, c.etag, c.last_modified)
-        } else {
-            let r2 = net.fetch(raw_url).await?;
-            (r2.body, r2.kind, r2.etag, r2.last_modified)
-        }
-    } else {
-        (resp.body, resp.kind, resp.etag, resp.last_modified)
-    };
-
-    // Build cache entry if the server sent validators or max-age
-    let cache_entry: Option<(String, Option<String>, Option<String>, Vec<u8>, String, Option<u32>)> =
-        if etag_out.is_some() || lm_out.is_some() || resp_max_age.is_some() {
-            let ct = kind_to_mime(&kind);
-            Some((url.clone(), etag_out, lm_out, body.to_vec(), ct, resp_max_age))
-        } else {
-            None
-        };
-
-    let mut result = match kind {
-        ferrox_net::ContentKind::Html | ferrox_net::ContentKind::PlainText =>
-            render_html(&String::from_utf8_lossy(&body), &url, &net).await?,
-        ferrox_net::ContentKind::Pdf =>
-            render_pdf(&body, &url, &net).await?,
-        _ => render_html(
-            "<html><body><p>Cannot display this content type.</p></body></html>",
-            &url,
-            &net,
-        ).await?,
-    };
-
-    result.cache_entry = cache_entry;
-    Ok(result)
-}
-
-/// Handle a download by saving the response body to the user's Downloads folder.
-async fn handle_download(
-    url: &str,
-    content_disposition: &str,
-    body: &ferrox_net::Bytes,
-    net: &ferrox_net::NetClient,
-) -> Result<NavResult> {
-    // Extract filename from Content-Disposition header or URL
-    let filename = extract_download_filename(content_disposition, url);
-
-    // Save to Downloads directory
-    let download_dir = download_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let path = download_dir.join(&filename);
-    tokio::fs::write(&path, body).await?;
-
-    tracing::info!("downloaded {} to {}", filename, path.display());
-
-    // Render a confirmation page
-    let html = format!(
-        "<html><body style='font-family: sans-serif; padding: 40px;'>\
-         <h2>Download complete</h2>\
-         <p>Saved <b>{}</b> ({} bytes) to:</p>\
-         <p><code>{}</code></p>\
-         </body></html>",
-        filename, body.len(), path.display()
-    );
-    render_html(&html, url, net).await
-}
-
-/// Extract a filename from Content-Disposition or fall back to the URL path.
-fn extract_download_filename(cd: &str, url: &str) -> String {
-    // Try filename="..." or filename=...
-    if let Some(pos) = cd.to_lowercase().find("filename=") {
-        let rest = &cd[pos + 9..];
-        let name = if rest.starts_with('"') {
-            rest[1..].split('"').next().unwrap_or("download")
-        } else {
-            rest.split(';').next().unwrap_or("download").trim()
-        };
-        if !name.is_empty() {
-            return name.to_string();
-        }
-    }
-    // Fall back to URL path
-    url::Url::parse(url).ok()
-        .and_then(|u| u.path_segments()?.last().map(|s| s.to_string()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "download".to_string())
-}
-
-fn content_kind_from_str(ct: &str) -> ferrox_net::ContentKind {
-    let lower = ct.to_lowercase();
-    if lower.contains("text/html")       { ferrox_net::ContentKind::Html }
-    else if lower.contains("application/pdf") { ferrox_net::ContentKind::Pdf }
-    else if lower.contains("text/plain") { ferrox_net::ContentKind::PlainText }
-    else if lower.contains("image/")     {
-        let sub = lower.split('/').nth(1).unwrap_or("png").to_string();
-        ferrox_net::ContentKind::Image(sub)
-    } else {
-        ferrox_net::ContentKind::Other(ct.to_string())
-    }
-}
-
-fn kind_to_mime(kind: &ferrox_net::ContentKind) -> String {
-    match kind {
-        ferrox_net::ContentKind::Html      => "text/html".into(),
-        ferrox_net::ContentKind::Pdf       => "application/pdf".into(),
-        ferrox_net::ContentKind::PlainText => "text/plain".into(),
-        ferrox_net::ContentKind::Image(s)  => format!("image/{s}"),
-        ferrox_net::ContentKind::Other(s)  => s.clone(),
-    }
-}
-
-async fn render_pdf(body: &[u8], url: &str, net: &ferrox_net::NetClient) -> Result<NavResult> {
-    let doc   = ferrox_pdf::PdfDocument::from_bytes(body)?;
-    let title = doc.title().unwrap_or_else(|| "PDF Document".into());
-
-    // Try pdfium pixel rendering first; fall back to lopdf text extraction.
-    let page_count = doc.page_count();
-    let mut rendered_pages: Vec<ferrox_pdf::RenderedPage> = Vec::new();
-    let mut pdfium_ok = false;
-
-    if page_count > 0 {
-        // Attempt to render the first page — if it succeeds, render all.
-        match doc.render_page(0, 1.5) {
-            Ok(first) => {
-                pdfium_ok = true;
-                rendered_pages.push(first);
-                for i in 1..page_count {
-                    match doc.render_page(i, 1.5) {
-                        Ok(p) => rendered_pages.push(p),
-                        Err(e) => { tracing::warn!("pdfium page {i} failed: {e}"); break; }
-                    }
+    /// Dispatch a single MCP command on the main thread.
+    /// Synchronous commands respond immediately via the oneshot sender.
+    /// JS-injection commands queue a callback and complete via `poll()`.
+    fn dispatch_command(&mut self, cmd: BrowserCommand, tx: oneshot::Sender<BrowserResponse>) {
+        match cmd {
+            BrowserCommand::Navigate { url } => {
+                self.navigate_push(url);
+                let _ = tx.send(BrowserResponse::Ok);
+            }
+            BrowserCommand::GetUrl => {
+                let _ = tx.send(BrowserResponse::Url(self.tab().current_url.clone()));
+            }
+            BrowserCommand::ListTabs => {
+                let tabs: Vec<ferrox_api::TabInfo> = self.tabs.iter().enumerate()
+                    .map(|(i, t)| ferrox_api::TabInfo {
+                        id:     t.tab_id.clone(),
+                        url:    t.current_url.clone(),
+                        title:  t.page_title.clone(),
+                        active: i == self.active_tab,
+                    })
+                    .collect();
+                let _ = tx.send(BrowserResponse::Tabs(tabs));
+            }
+            BrowserCommand::NewTab { url } => {
+                self.new_tab();
+                let new_id = self.tab().tab_id.clone();
+                if let Some(u) = url {
+                    self.navigate_push(u);
+                }
+                let _ = tx.send(BrowserResponse::TabId(new_id));
+            }
+            BrowserCommand::CloseTab { tab_id } => {
+                if let Some(i) = self.tabs.iter().position(|t| t.tab_id == tab_id) {
+                    self.active_tab = i;
+                    self.close_tab();
+                    let _ = tx.send(BrowserResponse::Ok);
+                } else {
+                    let _ = tx.send(BrowserResponse::Error(format!("tab not found: {tab_id}")));
                 }
             }
-            Err(e) => {
-                tracing::debug!("pdfium not available ({e}), falling back to lopdf text");
+            BrowserCommand::SwitchTab { tab_id } => {
+                if let Some(i) = self.tabs.iter().position(|t| t.tab_id == tab_id) {
+                    self.switch_tab(i);
+                    let _ = tx.send(BrowserResponse::Ok);
+                } else {
+                    let _ = tx.send(BrowserResponse::Error(format!("tab not found: {tab_id}")));
+                }
             }
-        }
-    }
-
-    let text = {
-        let pages = doc.extract_text()?;
-        pages.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n\n")
-    };
-
-    if pdfium_ok && !rendered_pages.is_empty() {
-        // Composite all pages vertically into one tall Frame
-        let page_w   = rendered_pages.iter().map(|p| p.width).max().unwrap_or(VIEWPORT_W);
-        let total_h  = rendered_pages.iter().map(|p| p.height + 8).sum::<u32>();
-        let frame_w  = page_w.max(VIEWPORT_W);
-        let frame_h  = total_h.max(VIEWPORT_H);
-
-        let mut pixels = vec![255u8; (frame_w * frame_h * 4) as usize];
-        let mut y_off: u32 = 0;
-        for page in &rendered_pages {
-            let src_stride = page.width * 4;
-            let dst_stride = frame_w  * 4;
-            let copy_w = page.width.min(frame_w);
-            for row in 0..page.height {
-                let src_start = (row * src_stride) as usize;
-                let dst_start = ((y_off + row) * dst_stride) as usize;
-                let len = (copy_w * 4) as usize;
-                pixels[dst_start..dst_start + len]
-                    .copy_from_slice(&page.pixels[src_start..src_start + len]);
+            BrowserCommand::GoBack => {
+                self.go_back();
+                let _ = tx.send(BrowserResponse::Ok);
             }
-            y_off += page.height + 8; // 8px gap between pages
-        }
-
-        let frame = ferrox_render::Frame { width: frame_w, height: frame_h, pixels };
-        return Ok(NavResult {
-            url:   url.to_string(),
-            title,
-            frame,
-            text,
-            links:       Vec::new(),
-            widgets:     Vec::new(),
-            cache_entry: None,
-            favicon:     None,
-        });
-    }
-
-    // Fallback: render extracted text as HTML
-    let safe_text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let html  = format!("<html><body><h1>{title}</h1><pre>{safe_text}</pre></body></html>");
-    let mut r = render_html(&html, url, net).await?;
-    r.title       = title;
-    r.text        = text;
-    r.cache_entry = None;
-    Ok(r)
-}
-
-async fn render_html(html: &str, url: &str, net: &ferrox_net::NetClient) -> Result<NavResult> {
-    let dom = ferrox_dom::parse(html)?;
-
-    // Collect CSS from all sources, in order (later rules override earlier ones):
-    //   1. Browser default styles
-    //   2. Inline <style> tags in the document
-    //   3. External <link rel="stylesheet"> files
-    let mut css = browser_default_css().to_string();
-
-    collect_inline_styles(&dom, &mut css);
-    collect_external_styles(&dom, url, net, &mut css).await;
-
-    let stylesheet  = ferrox_style::parse_css(&css)?;
-    let mut boxes   = ferrox_layout::layout(&dom, &stylesheet, VIEWPORT_W as f32);
-    fetch_images(&mut boxes, url, net).await;
-    let renderer    = ferrox_render::Renderer::new(VIEWPORT_W, VIEWPORT_H);
-    let frame       = renderer.paint(&boxes)?;
-    let text       = extract_text(&dom);
-    let title      = find_title(&dom).unwrap_or_else(|| url.to_string());
-
-    // Extract clickable link regions from layout boxes
-    let links = extract_links(&boxes, url);
-
-    // Extract interactive form widgets from the DOM + layout
-    let widgets = extract_form_widgets(&dom, &boxes, url);
-
-    // Fetch favicon if present
-    let favicon = fetch_favicon(&dom, url, net).await;
-
-    Ok(NavResult { url: url.to_string(), title, frame, text, links, widgets, cache_entry: None, favicon })
-}
-
-/// Fetch and decode all `<img>` boxes and background-image boxes in parallel, injecting RGBA pixels.
-async fn fetch_images(
-    boxes:    &mut Vec<ferrox_layout::LayoutBox>,
-    base_url: &str,
-    net:      &ferrox_net::NetClient,
-) {
-    // Collect (index, absolute_url, is_bg) for each box that has an image to fetch
-    let tasks: Vec<(usize, String, bool)> = boxes.iter().enumerate()
-        .filter_map(|(i, b)| {
-            if b.tag == "img" {
-                let src = b.image_src.as_ref()?;
-                let abs = resolve_url(base_url, src).unwrap_or_else(|| src.clone());
-                return Some((i, abs, false));
+            BrowserCommand::GoForward => {
+                self.go_forward();
+                let _ = tx.send(BrowserResponse::Ok);
             }
-            if let Some(src) = b.bg_image_src.as_ref() {
-                let abs = resolve_url(base_url, src).unwrap_or_else(|| src.clone());
-                return Some((i, abs, true));
+            BrowserCommand::Reload => {
+                self.reload();
+                let _ = tx.send(BrowserResponse::Ok);
             }
-            None
-        })
-        .collect();
-
-    if tasks.is_empty() { return; }
-
-    // Fetch all images concurrently
-    let fetches: Vec<_> = tasks.iter()
-        .map(|(_, abs_url, _)| net.fetch(abs_url))
-        .collect();
-
-    let results = futures::future::join_all(fetches).await;
-
-    for ((idx, _, is_bg), result) in tasks.iter().zip(results) {
-        let resp = match result {
-            Ok(r)  => r,
-            Err(e) => { tracing::warn!("image fetch failed: {e}"); continue; }
-        };
-
-        // Decode with the `image` crate
-        let decoded = match image::load_from_memory(&resp.body) {
-            Ok(img) => img,
-            Err(e)  => { tracing::warn!("image decode failed: {e}"); continue; }
-        };
-
-        let rgba   = decoded.to_rgba8();
-        let iw     = rgba.width();
-        let ih     = rgba.height();
-        let pixels = Arc::new(rgba.into_raw());
-
-        let b = &mut boxes[*idx];
-        if *is_bg {
-            b.bg_image_pixels = Some(pixels);
-            b.bg_image_w      = iw;
-            b.bg_image_h      = ih;
-        } else {
-            b.image_pixels = Some(pixels);
-            b.image_w      = iw;
-            b.image_h      = ih;
-        }
-    }
-}
-
-/// Build link regions from layout boxes that carry an href.
-fn extract_links(boxes: &[ferrox_layout::LayoutBox], base_url: &str) -> Vec<LinkRegion> {
-    boxes.iter()
-        .filter_map(|b| {
-            let href = b.href.as_ref()?;
-            let abs = resolve_url(base_url, href).unwrap_or_else(|| href.clone());
-            Some(LinkRegion { x: b.x, y: b.y, w: b.width, h: b.height, href: abs })
-        })
-        .collect()
-}
-
-/// Walk the DOM and collect form widgets with their approximate positions.
-/// We match each found input/button to a layout box by tag + occurrence order.
-fn extract_form_widgets(
-    dom:     &ferrox_dom::Node,
-    boxes:   &[ferrox_layout::LayoutBox],
-    base_url: &str,
-) -> Vec<FormWidget> {
-    let mut result = Vec::new();
-    // Collect form actions (action attr, or current URL as fallback)
-    let mut forms: Vec<Option<String>> = Vec::new();
-    collect_forms(dom, base_url, &mut forms);
-    let default_action = forms.first().and_then(|a| a.clone());
-
-    // Walk DOM for input/button, match to layout boxes
-    let mut input_idx  = 0usize; // how many inputs we've seen
-    let mut button_idx = 0usize;
-    collect_form_widgets_inner(
-        dom, boxes, &default_action,
-        &mut input_idx, &mut button_idx, &mut result,
-    );
-    result
-}
-
-fn collect_forms(node: &ferrox_dom::Node, base_url: &str, out: &mut Vec<Option<String>>) {
-    match node {
-        ferrox_dom::Node::Element { tag, attrs, children, .. } => {
-            if tag == "form" {
-                let action = attrs.iter().find(|(k, _)| k == "action")
-                    .map(|(_, v)| v.as_str())
-                    .filter(|v| !v.is_empty())
-                    .and_then(|v| resolve_url(base_url, v));
-                out.push(action);
-            }
-            for child in children { collect_forms(child, base_url, out); }
-        }
-        ferrox_dom::Node::Document(children) => {
-            for child in children { collect_forms(child, base_url, out); }
-        }
-        _ => {}
-    }
-}
-
-fn collect_form_widgets_inner(
-    node:       &ferrox_dom::Node,
-    boxes:      &[ferrox_layout::LayoutBox],
-    form_action: &Option<String>,
-    input_idx:  &mut usize,
-    button_idx: &mut usize,
-    out:        &mut Vec<FormWidget>,
-) {
-    match node {
-        ferrox_dom::Node::Element { tag, attrs, children, .. } => {
-            if tag == "input" {
-                let input_type = attrs.iter().find(|(k, _)| k == "type")
-                    .map(|(_, v)| v.to_lowercase())
-                    .unwrap_or_else(|| "text".into());
-                let name = attrs.iter().find(|(k, _)| k == "name")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-                let value = attrs.iter().find(|(k, _)| k == "value")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-
-                let kind = match input_type.as_str() {
-                    "search" => FormWidgetKind::SearchInput,
-                    "submit" => FormWidgetKind::SubmitButton,
-                    _        => FormWidgetKind::TextInput,
+            BrowserCommand::Scroll { direction, pixels } => {
+                let px = pixels.unwrap_or(200);
+                let js = match direction {
+                    ferrox_api::ScrollDirection::Up     => format!("window.scrollBy(0, -{})", px),
+                    ferrox_api::ScrollDirection::Down   => format!("window.scrollBy(0, {})", px),
+                    ferrox_api::ScrollDirection::Top    => "window.scrollTo(0, 0)".to_string(),
+                    ferrox_api::ScrollDirection::Bottom =>
+                        "window.scrollTo(0, document.body.scrollHeight)".to_string(),
                 };
-
-                // Find the nth input box in the layout
-                let box_pos = boxes.iter()
-                    .filter(|b| b.tag == "input")
-                    .nth(*input_idx);
-                *input_idx += 1;
-
-                let (x, y, w, h) = box_pos
-                    .map(|b| (b.x, b.y, b.width.max(200.0), b.height.max(28.0)))
-                    .unwrap_or((0.0, 0.0, 200.0, 28.0));
-
-                out.push(FormWidget { x, y, w, h, kind, value, form_action: form_action.clone(), name });
-            } else if tag == "button" {
-                let btn_type = attrs.iter().find(|(k, _)| k == "type")
-                    .map(|(_, v)| v.to_lowercase())
-                    .unwrap_or_else(|| "submit".into());
-                let kind = if btn_type == "submit" { FormWidgetKind::SubmitButton } else { FormWidgetKind::Button };
-                let name = attrs.iter().find(|(k, _)| k == "name")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-
-                let box_pos = boxes.iter()
-                    .filter(|b| b.tag == "button")
-                    .nth(*button_idx);
-                *button_idx += 1;
-
-                let (x, y, w, h) = box_pos
-                    .map(|b| (b.x, b.y, b.width.max(80.0), b.height.max(28.0)))
-                    .unwrap_or((0.0, 0.0, 80.0, 28.0));
-
-                out.push(FormWidget { x, y, w, h, kind, value: String::new(), form_action: form_action.clone(), name });
-            } else if tag == "select" {
-                let name = attrs.iter().find(|(k, _)| k == "name")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-
-                // Collect <option> children
-                let mut options: Vec<(String, String)> = Vec::new();
-                collect_select_options(children, &mut options);
-
-                let first_value = options.first().map(|(v, _)| v.clone()).unwrap_or_default();
-
-                let box_pos = boxes.iter()
-                    .filter(|b| b.tag == "select")
-                    .nth(*input_idx);
-
-                let (x, y, w, h) = box_pos
-                    .map(|b| (b.x, b.y, b.width.max(150.0), b.height.max(28.0)))
-                    .unwrap_or((0.0, 0.0, 150.0, 28.0));
-
-                out.push(FormWidget {
-                    x, y, w, h,
-                    kind: FormWidgetKind::Select(options),
-                    value: first_value,
-                    form_action: form_action.clone(),
-                    name,
-                });
-                return; // don't recurse into <option> children
-            } else if tag == "textarea" {
-                let name = attrs.iter().find(|(k, _)| k == "name")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-                let value = children.iter()
-                    .filter_map(|c| if let ferrox_dom::Node::Text(t) = c { Some(t.as_str()) } else { None })
-                    .collect::<Vec<_>>().join("");
-
-                let box_pos = boxes.iter()
-                    .filter(|b| b.tag == "textarea")
-                    .nth(*input_idx);
-
-                let (x, y, w, h) = box_pos
-                    .map(|b| (b.x, b.y, b.width.max(200.0), b.height.max(60.0)))
-                    .unwrap_or((0.0, 0.0, 200.0, 60.0));
-
-                out.push(FormWidget {
-                    x, y, w, h,
-                    kind: FormWidgetKind::TextArea,
-                    value,
-                    form_action: form_action.clone(),
-                    name,
-                });
-                return;
+                let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
+                let _ = tx.send(BrowserResponse::Ok);
             }
-            for child in children {
-                collect_form_widgets_inner(child, boxes, form_action, input_idx, button_idx, out);
+            BrowserCommand::FindText { query } => {
+                let escaped = serde_json::to_string(&query)
+                    .unwrap_or_else(|_| format!("\"{}\"", query));
+                let js = format!("window.find({})", escaped);
+                let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
+                let _ = tx.send(BrowserResponse::Ok);
             }
-        }
-        ferrox_dom::Node::Document(children) => {
-            for child in children {
-                collect_form_widgets_inner(child, boxes, form_action, input_idx, button_idx, out);
+            BrowserCommand::GetHistory { limit } => {
+                let n = limit.unwrap_or(50) as u32;
+                let entries = self.store.as_ref()
+                    .and_then(|s| s.recent_history(n).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| ferrox_api::HistoryEntry {
+                        url:        e.url,
+                        title:      e.title,
+                        visited_at: e.visited_at,
+                    })
+                    .collect();
+                let _ = tx.send(BrowserResponse::History(entries));
             }
-        }
-        _ => {}
-    }
-}
-
-/// Collect (value, display_text) pairs from <option> elements inside a <select>.
-fn collect_select_options(children: &[ferrox_dom::Node], out: &mut Vec<(String, String)>) {
-    for child in children {
-        if let ferrox_dom::Node::Element { tag, attrs, children: sub, .. } = child {
-            if tag == "option" {
-                let value = attrs.iter().find(|(k, _)| k == "value")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-                let display = sub.iter()
-                    .filter_map(|c| if let ferrox_dom::Node::Text(t) = c { Some(t.trim()) } else { None })
-                    .collect::<Vec<_>>().join("");
-                let display = if display.is_empty() { value.clone() } else { display };
-                out.push((value, display));
-            } else if tag == "optgroup" {
-                collect_select_options(sub, out);
+            BrowserCommand::GetBookmarks => {
+                let entries = self.store.as_ref()
+                    .and_then(|s| s.bookmarks().ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| ferrox_api::BookmarkEntry { url: b.url, title: b.title })
+                    .collect();
+                let _ = tx.send(BrowserResponse::Bookmarks(entries));
             }
-        }
-    }
-}
-
-/// Minimal browser default stylesheet — the styles every browser applies
-/// before any page CSS. Gives headings their size, paragraphs their margins, etc.
-fn browser_default_css() -> &'static str {
-    r#"
-    body    { display: block; margin-top: 8px; margin-right: 8px;
-              margin-bottom: 8px; margin-left: 8px; font-size: 16px; color: black; }
-    h1      { display: block; font-size: 32px; font-weight: 700;
-              margin-top: 21px; margin-bottom: 21px; line-height: 1.2; }
-    h2      { display: block; font-size: 24px; font-weight: 700;
-              margin-top: 19px; margin-bottom: 19px; line-height: 1.2; }
-    h3      { display: block; font-size: 18px; font-weight: 700;
-              margin-top: 16px; margin-bottom: 16px; line-height: 1.3; }
-    h4      { display: block; font-size: 16px; font-weight: 700;
-              margin-top: 14px; margin-bottom: 14px; line-height: 1.3; }
-    h5      { display: block; font-size: 13px; font-weight: 700;
-              margin-top: 12px; margin-bottom: 12px; line-height: 1.4; }
-    h6      { display: block; font-size: 10px; font-weight: 700;
-              margin-top: 10px; margin-bottom: 10px; line-height: 1.4; }
-    p       { display: block; margin-top: 16px; margin-bottom: 16px;
-              line-height: 1.5; }
-    div     { display: block; }
-    article { display: block; }
-    section { display: block; }
-    header  { display: block; }
-    footer  { display: block; }
-    main    { display: block; }
-    nav     { display: block; }
-    aside   { display: block; }
-    ul, ol  { display: block; margin-top: 16px; margin-bottom: 16px;
-              margin-left: 40px; }
-    ul      { list-style-type: disc; }
-    ol      { list-style-type: decimal; }
-    li      { display: block; }
-    pre     { display: block; font-size: 14px;
-              margin-top: 16px; margin-bottom: 16px; line-height: 1.5; }
-    a       { display: inline; color: blue; text-decoration: underline; cursor: pointer; }
-    strong, b { display: inline; font-weight: 700; }
-    em, i   { display: inline; }
-    span    { display: inline; }
-    code    { display: inline; font-size: 14px; }
-    small   { display: inline; font-size: 12px; }
-    table   { display: table; border-width: 1px; border-color: #cccccc;
-              margin-top: 8px; margin-bottom: 8px; }
-    tr      { display: table-row; }
-    td, th  { display: table-cell; padding-top: 4px; padding-right: 8px;
-              padding-bottom: 4px; padding-left: 8px; }
-    th      { font-weight: 700; }
-    caption { display: block; text-align: center; font-weight: 700;
-              margin-bottom: 4px; }
-    thead, tbody, tfoot { display: block; }
-    del, s  { display: inline; text-decoration: line-through; }
-    select  { display: inline-block; width: 150px; height: 28px; }
-    textarea { display: block; width: 300px; height: 80px; }
-    input   { display: inline-block; height: 28px; }
-    "#
-}
-
-/// Walk the DOM and append the text content of every `<style>` element to `css`.
-fn collect_inline_styles(node: &ferrox_dom::Node, css: &mut String) {
-    match node {
-        ferrox_dom::Node::Element { tag, children, .. } if tag == "style" => {
-            for child in children {
-                if let ferrox_dom::Node::Text(t) = child {
-                    css.push('\n');
-                    css.push_str(t);
+            BrowserCommand::AddBookmark { url, title } => {
+                if let Some(store) = &self.store {
+                    let _ = store.add_bookmark(&url, Some(&title));
+                    self.bookmarks_dirty = true;
                 }
+                let _ = tx.send(BrowserResponse::Ok);
+            }
+            BrowserCommand::GetPageText => {
+                let js_tx = self.mcp_js_result_tx.clone();
+                let _ = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
+                    "document.body?.innerText ?? ''",
+                    move |r| { let _ = js_tx.send(r); },
+                );
+                self.mcp_pending_js.push_back((JsTransformer::Text, tx));
+            }
+            BrowserCommand::GetPageHtml => {
+                let js_tx = self.mcp_js_result_tx.clone();
+                let _ = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
+                    "document.documentElement.outerHTML",
+                    move |r| { let _ = js_tx.send(r); },
+                );
+                self.mcp_pending_js.push_back((JsTransformer::Html, tx));
+            }
+            BrowserCommand::ExecuteJs { code } => {
+                let js_tx = self.mcp_js_result_tx.clone();
+                let _ = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
+                    &code,
+                    move |r| { let _ = js_tx.send(r); },
+                );
+                self.mcp_pending_js.push_back((JsTransformer::Exec, tx));
+            }
+            BrowserCommand::TakeScreenshot => {
+                let _ = tx.send(BrowserResponse::Error("Screenshot not yet implemented".into()));
             }
         }
-        ferrox_dom::Node::Document(children) |
-        ferrox_dom::Node::Element { children, .. } => {
-            for child in children {
-                collect_inline_styles(child, css);
-            }
-        }
-        _ => {}
     }
-}
-
-/// Walk the DOM, find `<link rel="stylesheet" href="...">` elements,
-/// fetch each one, and append the result to `css`.
-async fn collect_external_styles(
-    node:   &ferrox_dom::Node,
-    base:   &str,
-    net:    &ferrox_net::NetClient,
-    css:    &mut String,
-) {
-    let links = collect_stylesheet_urls(node, base);
-    for href in links {
-        match net.fetch(&href).await {
-            Ok(resp) => {
-                css.push('\n');
-                css.push_str(&resp.text());
-                tracing::debug!("loaded stylesheet: {href}");
-            }
-            Err(e) => {
-                tracing::warn!("failed to fetch stylesheet {href}: {e}");
-            }
-        }
-    }
-}
-
-/// Collect all `<link rel="stylesheet" href="...">` URLs, resolved to absolute.
-fn collect_stylesheet_urls(node: &ferrox_dom::Node, base: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    collect_stylesheet_urls_inner(node, base, &mut urls);
-    urls
-}
-
-fn collect_stylesheet_urls_inner(
-    node: &ferrox_dom::Node,
-    base: &str,
-    out:  &mut Vec<String>,
-) {
-    match node {
-        ferrox_dom::Node::Element { tag, attrs, children, .. } => {
-            if tag == "link" {
-                let rel  = attrs.iter().find(|(k,_)| k == "rel") .map(|(_,v)| v.as_str()).unwrap_or("");
-                let href = attrs.iter().find(|(k,_)| k == "href").map(|(_,v)| v.as_str()).unwrap_or("");
-                if rel.eq_ignore_ascii_case("stylesheet") && !href.is_empty() {
-                    if let Some(abs) = resolve_url(base, href) {
-                        out.push(abs);
-                    }
-                }
-            }
-            for child in children {
-                collect_stylesheet_urls_inner(child, base, out);
-            }
-        }
-        ferrox_dom::Node::Document(children) => {
-            for child in children {
-                collect_stylesheet_urls_inner(child, base, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Resolve a potentially relative URL against a base URL.
-fn resolve_url(base: &str, href: &str) -> Option<String> {
-    // Already absolute
-    if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("file://") {
-        return Some(href.to_string());
-    }
-    // Protocol-relative  //example.com/foo.css
-    if href.starts_with("//") {
-        let scheme = if base.starts_with("https") { "https:" } else { "http:" };
-        return Some(format!("{scheme}{href}"));
-    }
-    // Parse base URL for origin + path
-    let base_url = url::Url::parse(base).ok()?;
-    let resolved = base_url.join(href).ok()?;
-    Some(resolved.to_string())
-}
-
-fn extract_text(node: &ferrox_dom::Node) -> String {
-    match node {
-        ferrox_dom::Node::Document(children) |
-        ferrox_dom::Node::Element { children, .. } =>
-            children.iter().map(extract_text).collect::<Vec<_>>().join(" "),
-        ferrox_dom::Node::Text(t) => t.trim().to_string(),
-        _ => String::new(),
-    }
-}
-
-fn find_title(node: &ferrox_dom::Node) -> Option<String> {
-    match node {
-        ferrox_dom::Node::Element { tag, children, .. } if tag == "title" => {
-            let t = children.iter().map(extract_text).collect::<Vec<_>>().join("").trim().to_string();
-            if t.is_empty() { None } else { Some(t) }
-        }
-        ferrox_dom::Node::Document(children) |
-        ferrox_dom::Node::Element { children, .. } =>
-            children.iter().find_map(find_title),
-        _ => None,
-    }
-}
-
-/// Find a favicon href from `<link rel="icon" href="...">` or `<link rel="shortcut icon" ...>`.
-fn find_favicon_href(node: &ferrox_dom::Node) -> Option<String> {
-    match node {
-        ferrox_dom::Node::Element { tag, attrs, children, .. } => {
-            if tag == "link" {
-                let rel = attrs.iter().find(|(k, _)| k == "rel").map(|(_, v)| v.as_str()).unwrap_or("");
-                if rel.contains("icon") {
-                    if let Some((_, href)) = attrs.iter().find(|(k, _)| k == "href") {
-                        if !href.is_empty() {
-                            return Some(href.clone());
-                        }
-                    }
-                }
-            }
-            children.iter().find_map(find_favicon_href)
-        }
-        ferrox_dom::Node::Document(children) => children.iter().find_map(find_favicon_href),
-        _ => None,
-    }
-}
-
-/// Fetch and decode the favicon from the DOM, returning RGBA pixels + dimensions.
-async fn fetch_favicon(
-    dom:      &ferrox_dom::Node,
-    base_url: &str,
-    net:      &ferrox_net::NetClient,
-) -> Option<(Vec<u8>, u32, u32)> {
-    let href = find_favicon_href(dom)?;
-    let abs  = resolve_url(base_url, &href).unwrap_or(href);
-    let resp = net.fetch(&abs).await.ok()?;
-    let decoded = image::load_from_memory(&resp.body).ok()?;
-    let rgba = decoded.to_rgba8();
-    Some((rgba.clone().into_raw(), rgba.width(), rgba.height()))
 }
 
 // ── Storage helpers ───────────────────────────────────────────────────────────
 
 fn open_store_for_profile(profile_name: &str) -> Option<ferrox_store::Store> {
     let path = ferrox_config::db_path(profile_name).ok()?;
-    // Ensure the profile directory exists before opening the DB.
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
@@ -1179,39 +777,20 @@ fn open_store_for_profile(profile_name: &str) -> Option<ferrox_store::Store> {
     }
 }
 
-fn download_dir() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        // USERPROFILE\Downloads
-        std::env::var("USERPROFILE").ok().map(|d| std::path::PathBuf::from(d).join("Downloads"))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join("Downloads"))
-    }
-}
-
 // ── Theme engine ──────────────────────────────────────────────────────────────
 
-/// Translate a profile's `ThemeConfig` into egui `Visuals` so the chrome
-/// reflects the active profile's colors.
 fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
     let bg  = theme.background_rgb();
     let pri = theme.primary_rgb();
-
-    // Pick light or dark base from background luminance.
     let lum = 0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32;
     let mut vis = if lum > 128.0 { egui::Visuals::light() } else { egui::Visuals::dark() };
-
-    let bg_color  = egui::Color32::from_rgb(bg[0],  bg[1],  bg[2]);
-    let pri_color = egui::Color32::from_rgb(pri[0], pri[1], pri[2]);
-
-    vis.panel_fill  = bg_color;
-    vis.window_fill = bg_color;
-    vis.selection.bg_fill      = pri_color.linear_multiply(0.5);
-    vis.widgets.active.bg_fill  = pri_color;
-    vis.widgets.hovered.bg_fill = pri_color.linear_multiply(0.7);
-
+    let bg_c  = egui::Color32::from_rgb(bg[0],  bg[1],  bg[2]);
+    let pri_c = egui::Color32::from_rgb(pri[0], pri[1], pri[2]);
+    vis.panel_fill              = bg_c;
+    vis.window_fill             = bg_c;
+    vis.selection.bg_fill       = pri_c.linear_multiply(0.5);
+    vis.widgets.active.bg_fill  = pri_c;
+    vis.widgets.hovered.bg_fill = pri_c.linear_multiply(0.7);
     vis
 }
 
@@ -1220,20 +799,32 @@ fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
 fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
     ctx.set_visuals(build_visuals(&state.profile.theme));
 
-    egui::TopBottomPanel::top("toolbar").exact_height(CHROME_H as f32).show(ctx, |ui| {
+    // ── Toolbar ───────────────────────────────────────────────────────────────
+    let mut addr_has_focus = false;
+    egui::TopBottomPanel::top("toolbar").exact_height(TOOLBAR_H as f32).show(ctx, |ui| {
         ui.horizontal_centered(|ui| {
-            // Back / Forward
-            if ui.add_enabled(state.can_go_back(), egui::Button::new("◀")).clicked() {
-                state.go_back();
+            if ui.button("◀").clicked() { state.go_back(); }
+            if ui.button("▶").clicked() { state.go_forward(); }
+            ui.separator();
+
+            let was_open = state.tab().show_sidebar;
+            let label = if was_open { "AI ▶" } else { "AI ◀" };
+            if ui.button(label).clicked() {
+                state.tab_mut().show_sidebar = !was_open;
+                let new_sidebar_w = if !was_open { SIDEBAR_W } else { 0 };
+                state.apply_webview_bounds(state.active_tab, new_sidebar_w);
             }
-            if ui.add_enabled(state.can_go_forward(), egui::Button::new("▶")).clicked() {
-                state.go_forward();
+
+            let star = if state.tab().is_bookmarked { "★" } else { "☆" };
+            if ui.button(star)
+                .on_hover_text(if state.tab().is_bookmarked { "Remove bookmark  (Ctrl+D)" } else { "Bookmark this page  (Ctrl+D)" })
+                .clicked()
+                && !state.tab().current_url.is_empty()
+            {
+                state.toggle_bookmark();
             }
             ui.separator();
-            let label = if state.tab().show_sidebar { "AI ▶" } else { "AI ◀" };
-            if ui.button(label).clicked() { state.tab_mut().show_sidebar = !state.tab().show_sidebar; }
-            ui.separator();
-            // Address bar — request focus when Ctrl+L was pressed
+
             let tab = state.tab_mut();
             let mut addr_edit = egui::TextEdit::singleline(&mut tab.url_input)
                 .hint_text("Enter URL…")
@@ -1246,8 +837,8 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                 resp.request_focus();
                 tab.focus_address_bar = false;
             }
+            addr_has_focus = resp.has_focus();
 
-            // Go button or spinner
             if tab.nav_loading {
                 ui.spinner();
                 ctx.request_repaint();
@@ -1257,16 +848,7 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                 if go || enter {
                     let raw = state.tab().url_input.clone();
                     if !raw.is_empty() {
-                        let url = if raw.starts_with("http://")
-                            || raw.starts_with("https://")
-                            || raw.starts_with("file://")
-                        {
-                            raw
-                        } else if !raw.contains('.') {
-                            format!("https://{raw}.com")
-                        } else {
-                            format!("https://{raw}")
-                        };
+                        let url = normalise_url(&raw);
                         state.tab_mut().url_input = url.clone();
                         state.navigate_push(url);
                     }
@@ -1275,37 +857,71 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
         });
     });
 
-    // ── Tab strip ─────────────────────────────────────────────────────────────
-    egui::TopBottomPanel::top("tabstrip").exact_height(28.0).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            // Collect mutations to apply after rendering (avoids borrow conflicts).
-            let mut activate_idx:  Option<usize> = None;
-            let mut close_idx:     Option<usize> = None;
-            let mut toggle_group:  Option<usize> = None;
+    // ── Address bar history suggestions ──────────────────────────────────────
+    if addr_has_focus {
+        let query = state.tab().url_input.clone();
+        let suggestions: Vec<ferrox_store::HistoryEntry> = if query.is_empty() {
+            Vec::new()
+        } else {
+            state.store.as_ref()
+                .and_then(|s| s.search_history(&query, 8).ok())
+                .unwrap_or_default()
+        };
+        if !suggestions.is_empty() {
+            egui::Area::new(egui::Id::new("addr_suggestions"))
+                .fixed_pos(egui::pos2(70.0, TOOLBAR_H as f32))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(320.0);
+                        let mut chosen: Option<String> = None;
+                        for entry in &suggestions {
+                            let label = entry.title.as_deref().filter(|t| !t.is_empty())
+                                .unwrap_or(&entry.url);
+                            let text = format!("{label}  —  {}", entry.url);
+                            if ui.selectable_label(false, text).clicked() {
+                                chosen = Some(entry.url.clone());
+                            }
+                        }
+                        if let Some(url) = chosen {
+                            state.tab_mut().url_input = url.clone();
+                            state.navigate_push(url);
+                        }
+                    });
+                });
+        }
+    }
 
-            // Snapshot groups to avoid holding an immutable borrow while we mutate later.
-            let group_snapshots: Vec<(usize, String, [u8; 3], bool)> = state.groups.iter()
+    // ── Tab strip ─────────────────────────────────────────────────────────────
+    egui::TopBottomPanel::top("tabstrip").exact_height(TABSTRIP_H as f32).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            let mut activate_idx: Option<usize> = None;
+            let mut close_idx:    Option<usize> = None;
+            let mut toggle_group: Option<usize> = None;
+
+            let group_snap: Vec<(usize, String, [u8; 3], bool)> = state.groups.iter()
                 .map(|g| (g.id, g.name.clone(), g.color, g.collapsed))
                 .collect();
-
             let n = state.tabs.len();
 
-            // ── Grouped tabs ──────────────────────────────────────────────────
-            for (gid, gname, gcolor, gcollapsed) in &group_snapshots {
-                let [r, g_c, b] = *gcolor;
-                let col   = egui::Color32::from_rgb(r, g_c, b);
+            // Grouped tabs
+            for (gid, gname, gcolor, gcollapsed) in &group_snap {
+                let [r, gc, b] = *gcolor;
+                let col   = egui::Color32::from_rgb(r, gc, b);
                 let arrow = if *gcollapsed { "▶" } else { "▼" };
                 let lbl   = egui::RichText::new(format!("{arrow} {gname}")).color(col).small();
-                if ui.small_button(lbl).on_hover_text("Click to collapse/expand group").clicked() {
+                if ui.small_button(lbl).on_hover_text("Collapse/expand group").clicked() {
                     toggle_group = Some(*gid);
                 }
-
                 if !gcollapsed {
-                    let tab_indices: Vec<usize> = state.tabs.iter().enumerate()
+                    let indices: Vec<usize> = state.tabs.iter().enumerate()
                         .filter(|(_, t)| t.group_id == Some(*gid))
                         .map(|(i, _)| i)
                         .collect();
-                    for i in tab_indices {
+                    for i in indices {
+                        ensure_favicon_texture(ctx, &mut state.tabs[i]);
+                        if let Some(tex) = &state.tabs[i].favicon_texture {
+                            ui.image((tex.id(), egui::vec2(14.0, 14.0)));
+                        }
                         let title = state.tabs[i].title_short().chars().take(16).collect::<String>();
                         let label = if state.tabs[i].nav_loading { format!("⏳ {title}") } else { title };
                         if ui.selectable_label(i == state.active_tab, &label).clicked() {
@@ -1320,12 +936,16 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                 ui.separator();
             }
 
-            // ── Ungrouped tabs ────────────────────────────────────────────────
+            // Ungrouped tabs
             let ungrouped: Vec<usize> = state.tabs.iter().enumerate()
                 .filter(|(_, t)| t.group_id.is_none())
                 .map(|(i, _)| i)
                 .collect();
             for i in ungrouped {
+                ensure_favicon_texture(ctx, &mut state.tabs[i]);
+                if let Some(tex) = &state.tabs[i].favicon_texture {
+                    ui.image((tex.id(), egui::vec2(14.0, 14.0)));
+                }
                 let title = state.tabs[i].title_short().chars().take(20).collect::<String>();
                 let label = if state.tabs[i].nav_loading { format!("⏳ {title}") } else { title };
                 if ui.selectable_label(i == state.active_tab, &label).clicked() {
@@ -1341,7 +961,7 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                 state.new_tab();
             }
 
-            // ── Group creation button / inline input ──────────────────────────
+            // Inline group-name input
             if let Some(ref mut name) = state.group_input {
                 let resp = ui.add(
                     egui::TextEdit::singleline(name)
@@ -1362,15 +982,15 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                 } else if escape {
                     state.group_input = None;
                 }
-            } else {
-                let btn = ui.small_button("⊞").on_hover_text("Add current tab to a new group  (Ctrl+Shift+G)");
-                if btn.clicked() {
-                    state.group_input = Some(String::new());
-                }
+            } else if ui.small_button("⊞")
+                .on_hover_text("Add current tab to a new group  (Ctrl+Shift+G)")
+                .clicked()
+            {
+                state.group_input = Some(String::new());
             }
 
-            // ── Apply deferred mutations ──────────────────────────────────────
-            if let Some(i) = activate_idx { state.active_tab = i; }
+            // Apply deferred mutations (avoids mid-render borrow conflicts)
+            if let Some(i) = activate_idx { state.switch_tab(i); }
             if let Some(id) = toggle_group {
                 if let Some(g) = state.groups.iter_mut().find(|g| g.id == id) {
                     g.collapsed = !g.collapsed;
@@ -1384,205 +1004,216 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
         });
     });
 
+    // ── Find-in-page bar (Ctrl+F) ────────────────────────────────────────────
+    if state.tab().find_bar_open {
+        egui::Area::new(egui::Id::new("find_bar"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, TOP_CHROME as f32 + 6.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let tab = state.tab_mut();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut tab.find_query)
+                                .hint_text("Find in page…")
+                                .desired_width(160.0),
+                        );
+                        if tab.focus_find_bar {
+                            resp.request_focus();
+                            tab.focus_find_bar = false;
+                        }
+                        let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                        let find_next = ui.button("Find").clicked() || enter;
+                        let close     = ui.button("✕").clicked();
+
+                        if find_next {
+                            let query = state.tab().find_query.clone();
+                            state.find_in_page(&query, false);
+                        }
+                        if close {
+                            state.tab_mut().find_bar_open = false;
+                        }
+                    });
+                });
+            });
+    }
+
+    // ── Right sidebar (AI + Bookmarks) ───────────────────────────────────────
     if state.tab().show_sidebar {
-        egui::SidePanel::right("ai_sidebar").min_width(300.0).max_width(500.0).show(ctx, |ui| {
-            ui.heading("Claude AI");
+        if state.bookmarks_dirty && state.tab().sidebar_tab == SidebarTab::Bookmarks {
+            state.refresh_bookmarks();
+        }
+        egui::SidePanel::right("sidebar").min_width(SIDEBAR_W as f32).max_width(500.0).show(ctx, |ui| {
+            // Tab selector
+            ui.horizontal(|ui| {
+                let ai_sel = state.tab().sidebar_tab == SidebarTab::Ai;
+                if ui.selectable_label(ai_sel,      "AI").clicked()        { state.tab_mut().sidebar_tab = SidebarTab::Ai; }
+                if ui.selectable_label(!ai_sel,     "Bookmarks").clicked() {
+                    state.tab_mut().sidebar_tab = SidebarTab::Bookmarks;
+                    if state.bookmarks_dirty { state.refresh_bookmarks(); }
+                }
+            });
             ui.separator();
-            let page_title = state.tab().page_title.clone();
-            if !page_title.is_empty() {
-                ui.label(format!("Page: {page_title}"));
-                ui.separator();
-            }
-            let ir = ui.add(
-                egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
-                    .hint_text("Ask about this page…")
-                    .desired_width(ui.available_width()),
-            );
-            let ask   = ui.button("Ask").clicked();
-            let enter = ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-            let (ai_ready, q) = {
-                let t = state.tab();
-                (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
-            };
-            if (ask || enter) && ai_ready {
-                state.tab_mut().ai_input.clear();
-                state.ask_ai(q);
-            }
-            ui.separator();
-            let tab = state.tab();
-            if tab.ai_loading {
-                ui.spinner();
-                ui.label("Asking Claude…");
-            } else if !tab.ai_response.is_empty() {
-                let resp = tab.ai_response.clone();
-                egui::ScrollArea::vertical().show(ui, |ui| { ui.label(&resp); });
-            } else {
-                ui.label("No response yet.");
+
+            match state.tab().sidebar_tab {
+                SidebarTab::Ai => {
+                    ui.heading("Claude AI");
+                    ui.separator();
+
+                    let has_key = state.store.as_ref()
+                        .and_then(|s| s.get_api_key().ok().flatten())
+                        .is_some()
+                        || std::env::var("ANTHROPIC_API_KEY").is_ok();
+
+                    if !has_key {
+                        ui.label("No Claude API key configured for this profile.");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.tab_mut().api_key_input)
+                                    .password(true)
+                                    .hint_text("sk-ant-…")
+                                    .desired_width(ui.available_width() - 60.0),
+                            );
+                            if ui.button("Save").clicked() {
+                                let key = state.tab().api_key_input.trim().to_string();
+                                if !key.is_empty() {
+                                    if let Some(store) = &state.store {
+                                        let _ = store.set_api_key(&key);
+                                    }
+                                    state.tab_mut().api_key_input.clear();
+                                }
+                            }
+                        });
+                        ui.separator();
+                    }
+
+                    let page_title = state.tab().page_title.clone();
+                    if !page_title.is_empty() {
+                        ui.label(format!("Page: {page_title}"));
+                        ui.separator();
+                    }
+                    let ir = ui.add(
+                        egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
+                            .hint_text("Ask about this page…")
+                            .desired_width(ui.available_width()),
+                    );
+                    let ask   = ui.button("Ask").clicked();
+                    let enter = ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    let (ai_ready, q) = {
+                        let t = state.tab();
+                        (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
+                    };
+                    if (ask || enter) && ai_ready {
+                        state.tab_mut().ai_input.clear();
+                        state.ask_ai(q);
+                    }
+                    ui.separator();
+                    let tab = state.tab();
+                    if !tab.ai_response.is_empty() {
+                        let resp = tab.ai_response.clone();
+                        egui::ScrollArea::vertical().show(ui, |ui| { ui.label(&resp); });
+                        if tab.ai_loading { ui.spinner(); }
+                    } else if tab.ai_loading {
+                        ui.spinner();
+                        ui.label("Asking Claude…");
+                    } else {
+                        ui.label("No response yet.");
+                    }
+                }
+                SidebarTab::Bookmarks => {
+                    ui.heading("Bookmarks");
+                    ui.separator();
+                    let bookmarks = state.bookmarks_cache.clone();
+                    if bookmarks.is_empty() {
+                        ui.label("No bookmarks yet.  Press ★ or Ctrl+D to add one.");
+                    } else {
+                        let mut navigate_url: Option<String> = None;
+                        let mut remove_url:   Option<String> = None;
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for bm in &bookmarks {
+                                let label = bm.title.as_deref().unwrap_or(&bm.url);
+                                ui.horizontal(|ui| {
+                                    if ui.link(label).on_hover_text(&bm.url).clicked() {
+                                        navigate_url = Some(bm.url.clone());
+                                    }
+                                    if ui.small_button("✕").clicked() {
+                                        remove_url = Some(bm.url.clone());
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(url) = navigate_url {
+                            state.tab_mut().url_input = url.clone();
+                            state.navigate_push(url);
+                        }
+                        if let Some(url) = remove_url {
+                            if let Some(store) = &state.store {
+                                let _ = store.remove_bookmark(&url);
+                            }
+                            if state.tab().current_url == url {
+                                state.tab_mut().is_bookmarked = false;
+                            }
+                            state.bookmarks_dirty = true;
+                            state.refresh_bookmarks();
+                        }
+                    }
+                }
             }
         });
     }
 
-    egui::TopBottomPanel::bottom("statusbar").exact_height(20.0).show(ctx, |ui| {
+    // ── Status bar ────────────────────────────────────────────────────────────
+    egui::TopBottomPanel::bottom("statusbar").exact_height(STATUSBAR_H as f32).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let url = &state.tab().current_url;
-            if url.is_empty() { ui.label("Ready"); }
-            else { ui.label(url.as_str()); }
+            if url.is_empty() { ui.label("Ready"); } else { ui.label(url.as_str()); }
         });
     });
 }
 
-// ── Page widget overlay ───────────────────────────────────────────────────────
+/// Upload the tab's decoded favicon pixels to a GPU texture, if not done already.
+fn ensure_favicon_texture(ctx: &egui::Context, tab: &mut TabState) {
+    if tab.favicon_texture.is_some() { return; }
+    let Some((rgba, w, h)) = &tab.favicon_pixels else { return; };
+    let image = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+    let tex = ctx.load_texture(format!("favicon-{}", tab.tab_id), image, egui::TextureOptions::default());
+    tab.favicon_texture = Some(tex);
+}
 
-/// Renders interactive egui widgets (inputs, buttons) on top of the page frame
-/// at the pixel positions computed by the layout pass.
-///
-/// Each widget is placed using `egui::Area` with a fixed screen position.
-/// When the user submits a search form, the shell navigates to the action URL.
-fn draw_page_widgets(ctx: &egui::Context, state: &mut BrowserState) {
-    if state.tab().widgets.is_empty() { return; }
+/// Extract `scheme://host[:port]` from a page URL, for building a
+/// `/favicon.ico` request. Returns `None` for non-http(s) schemes.
+fn page_origin(url: &str) -> Option<String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) { return None; }
+    let scheme_end   = url.find("://")?;
+    let after_scheme = &url[scheme_end + 3..];
+    let host_end     = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    if host_end == 0 { return None; }
+    Some(format!("{}{}", &url[..scheme_end + 3], &after_scheme[..host_end]))
+}
 
-    let scroll = state.tab().scroll_y;
-    let chrome = CHROME_H as f32;
-
-    // We need to collect navigate actions outside the borrow of state.widgets
-    let mut nav_url: Option<String> = None;
-
-    for (i, widget) in state.tab_mut().widgets.iter_mut().enumerate() {
-        // Convert page coordinates to screen coordinates
-        let screen_x = widget.x;
-        let screen_y = widget.y - scroll + chrome;
-
-        // Don't render if off-screen
-        if screen_y + widget.h < chrome || screen_y > ctx.screen_rect().max.y { continue; }
-
-        let area_id = egui::Id::new(("page_widget", i));
-
-        match &widget.kind {
-            FormWidgetKind::TextInput | FormWidgetKind::SearchInput => {
-                egui::Area::new(area_id)
-                    .fixed_pos(egui::pos2(screen_x, screen_y))
-                    .show(ctx, |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut widget.value)
-                                .desired_width(widget.w)
-                                .hint_text("Search…"),
-                        );
-                        // Submit on Enter
-                        if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if let Some(action) = &widget.form_action {
-                                let sep = if action.contains('?') { "&" } else { "?" };
-                                let q = urlencoding_simple(&widget.value);
-                                let name = if widget.name.is_empty() { "q" } else { &widget.name };
-                                nav_url = Some(format!("{action}{sep}{name}={q}"));
-                            }
-                        }
-                    });
-            }
-            FormWidgetKind::Button | FormWidgetKind::SubmitButton => {
-                egui::Area::new(area_id)
-                    .fixed_pos(egui::pos2(screen_x, screen_y))
-                    .show(ctx, |ui| {
-                        let label = if widget.value.is_empty() { "Search" } else { &widget.value };
-                        if ui.button(label).clicked() {
-                            if let Some(action) = &widget.form_action {
-                                nav_url = Some(action.clone());
-                            }
-                        }
-                    });
-            }
-            FormWidgetKind::Select(ref options) => {
-                let options = options.clone();
-                egui::Area::new(area_id)
-                    .fixed_pos(egui::pos2(screen_x, screen_y))
-                    .show(ctx, |ui| {
-                        let current_display = options.iter()
-                            .find(|(v, _)| v == &widget.value)
-                            .map(|(_, d)| d.as_str())
-                            .unwrap_or(&widget.value);
-                        egui::ComboBox::from_id_source(("select_combo", i))
-                            .selected_text(current_display)
-                            .width(widget.w)
-                            .show_ui(ui, |ui| {
-                                for (val, display) in &options {
-                                    let selected = widget.value == *val;
-                                    if ui.selectable_label(selected, display).clicked() {
-                                        widget.value = val.clone();
-                                    }
-                                }
-                            });
-                    });
-            }
-            FormWidgetKind::TextArea => {
-                egui::Area::new(area_id)
-                    .fixed_pos(egui::pos2(screen_x, screen_y))
-                    .show(ctx, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut widget.value)
-                                .desired_width(widget.w)
-                                .desired_rows(3),
-                        );
-                    });
-            }
-        }
-    }
-
-    if let Some(url) = nav_url {
-        state.tab_mut().url_input = url.clone();
-        state.navigate_push(url);
+/// Turn a bare user input string into a full URL.
+fn normalise_url(raw: &str) -> String {
+    if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("file://") {
+        raw.to_string()
+    } else if !raw.contains('.') {
+        format!("https://{raw}.com")
+    } else {
+        format!("https://{raw}")
     }
 }
 
-/// Minimal percent-encoding for query string values.
-/// Only handles common characters; a full implementation would use the `url` crate.
-fn urlencoding_simple(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => out.push(ch),
-            ' ' => out.push('+'),
-            _ => {
-                let mut buf = [0u8; 4];
-                for byte in ch.encode_utf8(&mut buf).bytes() {
-                    out.push('%');
-                    out.push(char::from_digit((byte >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
-                    out.push(char::from_digit((byte & 0xF) as u32, 16).unwrap_or('0').to_ascii_uppercase());
-                }
-            }
-        }
-    }
-    out
-}
+// ── Software egui painter ─────────────────────────────────────────────────────
 
-// ── Software egui painter ────────────────────────────────────────────────────
-//
-// Egui tessellates its UI into triangles. Each triangle vertex has:
-//   - pos:   screen position (logical points)
-//   - uv:    texture coordinate in [0,1] (used for the font atlas)
-//   - color: tint multiplied with the texture sample
-//
-// The font atlas is a greyscale image egui manages internally. We receive
-// updates via `TexturesDelta` on each frame and store the atlas as an RGBA
-// CPU image so we can sample it during rasterization.
-//
-// Texture ID 0 is always the font atlas. Other IDs are user images (none in
-// Phase 1). When the mesh uses the font atlas we alpha-multiply the atlas
-// sample; otherwise we treat the triangle as a solid-colour shape.
-
-/// A simple CPU-side texture atlas (RGBA, premultiplied alpha).
 #[cfg(not(feature = "gpu"))]
 struct CpuTexture {
-    pixels: Vec<[u8; 4]>, // RGBA, row-major
+    pixels: Vec<[u8; 4]>,
     width:  usize,
     height: usize,
 }
 
 #[cfg(not(feature = "gpu"))]
 impl CpuTexture {
-    fn empty() -> Self {
-        Self { pixels: vec![[255, 255, 255, 255]], width: 1, height: 1 }
-    }
+    fn empty() -> Self { Self { pixels: vec![[255, 255, 255, 255]], width: 1, height: 1 } }
 
-    /// Nearest-neighbour sample in [0,1]×[0,1] UV space.
     #[inline]
     fn sample(&self, u: f32, v: f32) -> [u8; 4] {
         let x = (u * self.width  as f32).clamp(0.0, self.width  as f32 - 1.0) as usize;
@@ -1591,44 +1222,33 @@ impl CpuTexture {
     }
 }
 
-/// Apply egui `TexturesDelta` to our CPU texture store.
-/// We only track TextureId::Managed(0) — the font atlas.
 #[cfg(not(feature = "gpu"))]
 fn apply_texture_delta(atlas: &mut CpuTexture, delta: &egui::TexturesDelta) {
     for (id, image_delta) in &delta.set {
-        if *id != egui::TextureId::default() { continue; } // only font atlas
-
+        if *id != egui::TextureId::default() { continue; }
         let [w, h] = image_delta.image.size();
-
-        // Determine the write origin
         let (ox, oy) = if let Some(pos) = image_delta.pos {
             (pos[0], pos[1])
         } else {
-            // Full replace — resize the atlas
             atlas.pixels = vec![[0, 0, 0, 0]; w * h];
             atlas.width  = w;
             atlas.height = h;
             (0, 0)
         };
-
-        // Copy pixels into the atlas
         match &image_delta.image {
             egui::ImageData::Font(font_img) => {
                 for py in 0..h {
                     for px in 0..w {
-                        let coverage = font_img.pixels[py * w + px]; // f32 in [0,1]
-                        let a = (coverage * 255.0) as u8;
+                        let a   = (font_img.pixels[py * w + px] * 255.0) as u8;
                         let dst = (oy + py) * atlas.width + (ox + px);
-                        if dst < atlas.pixels.len() {
-                            atlas.pixels[dst] = [255, 255, 255, a];
-                        }
+                        if dst < atlas.pixels.len() { atlas.pixels[dst] = [255, 255, 255, a]; }
                     }
                 }
             }
             egui::ImageData::Color(color_img) => {
                 for py in 0..h {
                     for px in 0..w {
-                        let c = color_img.pixels[py * w + px];
+                        let c   = color_img.pixels[py * w + px];
                         let dst = (oy + py) * atlas.width + (ox + px);
                         if dst < atlas.pixels.len() {
                             atlas.pixels[dst] = [c.r(), c.g(), c.b(), c.a()];
@@ -1655,55 +1275,40 @@ fn paint_egui_software(
         let clip_y0 = (clip.min.y * pixels_per_pt) as i32;
         let clip_x1 = (clip.max.x * pixels_per_pt) as i32;
         let clip_y1 = (clip.max.y * pixels_per_pt) as i32;
-
         if let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive {
             let use_atlas = mesh.texture_id == egui::TextureId::default();
             let indices   = &mesh.indices;
             let verts     = &mesh.vertices;
-            let n = indices.len() / 3;
-
-            for tri in 0..n {
+            for tri in 0..indices.len() / 3 {
                 let i0 = indices[tri * 3]     as usize;
                 let i1 = indices[tri * 3 + 1] as usize;
                 let i2 = indices[tri * 3 + 2] as usize;
                 if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() { continue; }
-                let v0 = &verts[i0];
-                let v1 = &verts[i1];
-                let v2 = &verts[i2];
-
+                let v0 = &verts[i0]; let v1 = &verts[i1]; let v2 = &verts[i2];
                 let px = [v0.pos.x * pixels_per_pt, v1.pos.x * pixels_per_pt, v2.pos.x * pixels_per_pt];
                 let py = [v0.pos.y * pixels_per_pt, v1.pos.y * pixels_per_pt, v2.pos.y * pixels_per_pt];
-
                 let min_x = px.iter().cloned().fold(f32::INFINITY,     f32::min).floor() as i32;
                 let max_x = px.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil()  as i32;
                 let min_y = py.iter().cloned().fold(f32::INFINITY,     f32::min).floor() as i32;
                 let max_y = py.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil()  as i32;
-
                 let x0 = min_x.max(clip_x0).max(0);
                 let x1 = max_x.min(clip_x1).min(win_w as i32 - 1);
                 let y0 = min_y.max(clip_y0).max(0);
                 let y1 = max_y.min(clip_y1).min(win_h as i32 - 1);
-
                 for iy in y0..=y1 {
                     for ix in x0..=x1 {
                         let fx = ix as f32 + 0.5;
                         let fy = iy as f32 + 0.5;
                         if !point_in_triangle(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]) { continue; }
-
                         let (bx, by, bz) = barycentric(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]);
-
-                        // Vertex tint colour
                         let vr = blend_u8(v0.color.r(), v1.color.r(), v2.color.r(), bx, by, bz);
                         let vg = blend_u8(v0.color.g(), v1.color.g(), v2.color.g(), bx, by, bz);
                         let vb = blend_u8(v0.color.b(), v1.color.b(), v2.color.b(), bx, by, bz);
                         let va = blend_u8(v0.color.a(), v1.color.a(), v2.color.a(), bx, by, bz);
-
-                        // Sample the font atlas if this mesh uses it
                         let (r, g, b, a) = if use_atlas {
-                            let u = bx * v0.uv.x + by * v1.uv.x + bz * v2.uv.x;
-                            let v = bx * v0.uv.y + by * v1.uv.y + bz * v2.uv.y;
+                            let u   = bx * v0.uv.x + by * v1.uv.x + bz * v2.uv.x;
+                            let v   = bx * v0.uv.y + by * v1.uv.y + bz * v2.uv.y;
                             let tex = atlas.sample(u, v);
-                            // Multiply vertex colour by atlas sample (standard egui blending)
                             (
                                 (vr as u32 * tex[0] as u32 / 255) as u8,
                                 (vg as u32 * tex[1] as u32 / 255) as u8,
@@ -1713,12 +1318,9 @@ fn paint_egui_software(
                         } else {
                             (vr, vg, vb, va)
                         };
-
                         if a == 0 { continue; }
-
                         let idx = iy as usize * win_w as usize + ix as usize;
                         if idx >= buf.len() { continue; }
-
                         let existing = buf[idx];
                         let dst_r = ((existing >> 16) & 0xFF) as u8;
                         let dst_g = ((existing >>  8) & 0xFF) as u8;
@@ -1727,7 +1329,7 @@ fn paint_egui_software(
                         let out_r = (r as f32 * af + dst_r as f32 * (1.0 - af)) as u8;
                         let out_g = (g as f32 * af + dst_g as f32 * (1.0 - af)) as u8;
                         let out_b = (b as f32 * af + dst_b as f32 * (1.0 - af)) as u8;
-                        buf[idx]  = (0xFF << 24) | ((out_r as u32) << 16) | ((out_g as u32) << 8) | out_b as u32;
+                        buf[idx] = (0xFF << 24) | ((out_r as u32) << 16) | ((out_g as u32) << 8) | out_b as u32;
                     }
                 }
             }
@@ -1766,37 +1368,29 @@ fn blend_u8(a: u8, b: u8, c: u8, wa: f32, wb: f32, wc: f32) -> u8 {
     (a as f32 * wa + b as f32 * wb + c as f32 * wc).clamp(0.0, 255.0) as u8
 }
 
-// ── Public entry point ────────────────────────────────────────────────────────
+// ── Profile picker ────────────────────────────────────────────────────────────
 
-/// State for the profile-picker shown when no `--profile` flag was given and
-/// multiple profiles already exist.
 #[cfg(not(feature = "gpu"))]
 struct ProfilePickerState {
     profiles:          Vec<String>,
     new_name:          String,
     error:             Option<String>,
-    /// Set by `draw_profile_picker`; consumed by the event loop to trigger the transition.
     pending_selection: Option<String>,
 }
 
-/// Decide whether to go straight to the browser or show the profile picker.
-///
-/// Returns `(Some(profile), None)` when a profile is already chosen, or
-/// `(None, Some(profile_names))` when the picker should be displayed.
 #[cfg(not(feature = "gpu"))]
 fn resolve_startup_profile(
     profile_name: Option<String>,
 ) -> (Option<ferrox_config::ProfileConfig>, Option<Vec<String>>) {
     if let Some(name) = profile_name {
-        let profile = ferrox_config::load_or_create_profile(&name).unwrap_or_else(|e| {
+        let p = ferrox_config::load_or_create_profile(&name).unwrap_or_else(|e| {
             tracing::warn!("could not load profile '{name}': {e} — using defaults");
             ferrox_config::ProfileConfig::new(&name)
         });
-        return (Some(profile), None);
+        return (Some(p), None);
     }
     let profiles = ferrox_config::list_profiles().unwrap_or_default();
     match profiles.len() {
-        // No profiles yet: silently create "default" and go straight to the browser.
         0 => {
             let p = ferrox_config::load_or_create_profile("default").unwrap_or_else(|e| {
                 tracing::warn!("could not create default profile: {e}");
@@ -1804,7 +1398,6 @@ fn resolve_startup_profile(
             });
             (Some(p), None)
         }
-        // Exactly one profile: use it without bothering the user.
         1 => {
             let p = ferrox_config::load_or_create_profile(&profiles[0]).unwrap_or_else(|e| {
                 tracing::warn!("could not load profile '{}': {e}", profiles[0]);
@@ -1812,13 +1405,10 @@ fn resolve_startup_profile(
             });
             (Some(p), None)
         }
-        // Two or more profiles: show the picker.
         _ => (None, Some(profiles)),
     }
 }
 
-/// Render the profile-picker inside an egui `CentralPanel`.
-/// Sets `picker.pending_selection` when the user picks or creates a profile.
 #[cfg(not(feature = "gpu"))]
 fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
     egui::CentralPanel::default().show(ctx, |ui| {
@@ -1826,37 +1416,28 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
             ui.add_space(40.0);
             ui.heading("Choose a Profile");
             ui.add_space(24.0);
-
-            // Profile cards — up to 3 per row
             egui::Grid::new("profile_grid")
                 .num_columns(3)
                 .spacing([16.0, 16.0])
                 .show(ui, |ui| {
                     for (i, name) in picker.profiles.iter().enumerate() {
-                        if i > 0 && i % 3 == 0 {
-                            ui.end_row();
-                        }
-                        let btn = egui::Button::new(
-                            egui::RichText::new(name).size(16.0),
-                        )
-                        .min_size(egui::vec2(140.0, 70.0));
+                        if i > 0 && i % 3 == 0 { ui.end_row(); }
+                        let btn = egui::Button::new(egui::RichText::new(name).size(16.0))
+                            .min_size(egui::vec2(140.0, 70.0));
                         if ui.add(btn).clicked() {
                             picker.pending_selection = Some(name.clone());
                         }
                     }
                 });
-
             ui.add_space(32.0);
             ui.separator();
             ui.add_space(16.0);
-
             ui.label(egui::RichText::new("New profile").strong());
             ui.horizontal(|ui| {
                 let response = ui.text_edit_singleline(&mut picker.new_name);
-                let create = ui.button("Create");
+                let create   = ui.button("Create");
                 if create.clicked()
-                    || (response.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
                     let n = picker.new_name.trim().to_string();
                     if n.is_empty() {
@@ -1867,7 +1448,6 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
                     }
                 }
             });
-
             if let Some(err) = &picker.error {
                 ui.colored_label(egui::Color32::RED, err);
             }
@@ -1875,22 +1455,35 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
     });
 }
 
-/// Called from `main.rs`. Opens the window and runs until the user closes it.
-///
-/// `profile_name` — if `Some`, load (or create) that profile; if `None`, use
-/// the "default" profile so there is always a valid isolated browsing context.
-pub fn run(profile_name: Option<String>) -> Result<()> {
+// ── Public entry point ────────────────────────────────────────────────────────
+
+pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
     #[cfg(feature = "gpu")]
-    {
-        return gpu::run_gpu();
-    }
+    { return gpu::run_gpu(); }
     #[cfg(not(feature = "gpu"))]
-    run_softbuffer(profile_name)
+    run_softbuffer(profile_name, mcp)
 }
 
-/// CPU softbuffer rendering path (default).
 #[cfg(not(feature = "gpu"))]
-fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
+fn run_softbuffer(profile_name: Option<String>, mcp: bool) -> Result<()> {
+    // Create the MCP command bus and launch the server thread if requested.
+    // The bus is created here (inside the shell) so MCP is not a separate layer.
+    let mut cmd_rx: Option<CommandReceiver> = if mcp {
+        let (sender, receiver) = ferrox_api::command_bus();
+        std::thread::Builder::new()
+            .name("ferrox-mcp".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("MCP thread runtime");
+                rt.block_on(mcp::serve(sender));
+            })
+            .expect("MCP thread spawn");
+        Some(receiver)
+    } else {
+        None
+    };
     let (initial_profile, picker_profiles) = resolve_startup_profile(profile_name);
     let window_title = match &initial_profile {
         Some(p) => format!("ferrox — {}", p.name),
@@ -1900,28 +1493,33 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
     let event_loop = EventLoop::new()?;
 
     let window = Arc::new(
-        WindowBuilder::new()
-            .with_title(window_title)
-            .with_inner_size(winit::dpi::LogicalSize::new(VIEWPORT_W, VIEWPORT_H))
-            .build(&event_loop)?,
+        event_loop.create_window(
+            winit::window::Window::default_attributes()
+                .with_title(window_title)
+                .with_inner_size(winit::dpi::LogicalSize::new(VIEWPORT_W, VIEWPORT_H))
+        )?,
     );
 
     let sb_context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let mut surface = softbuffer::Surface::new(&sb_context, window.clone())
         .expect("softbuffer surface");
 
-    let egui_ctx = egui::Context::default();
+    let egui_ctx       = egui::Context::default();
     let mut egui_state = egui_winit::State::new(
         egui_ctx.clone(),
         egui::ViewportId::ROOT,
         &*window,
         None,
         None,
+        None,
     );
 
     let mut browser_state: Option<BrowserState> = initial_profile
-        .map(BrowserState::new)
+        .map(|p| BrowserState::new(p, window.clone()))
         .transpose()?;
+    if let Some(st) = &mut browser_state {
+        st.restore_session();
+    }
     let mut picker: Option<ProfilePickerState> = picker_profiles.map(|profiles| {
         ProfilePickerState { profiles, new_name: String::new(), error: None, pending_selection: None }
     });
@@ -1936,7 +1534,13 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
                 if resp.repaint { window.request_redraw(); }
 
                 match wev {
-                    WindowEvent::CloseRequested => { elwt.exit(); }
+                    WindowEvent::CloseRequested => {
+                        if let Some(st) = &browser_state {
+                            st.save_session();
+                        }
+                        elwt.exit();
+                    }
+
                     WindowEvent::ModifiersChanged(mods) => {
                         if let Some(st) = &mut browser_state {
                             st.alt_held   = mods.state().alt_key();
@@ -1944,10 +1548,21 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
                             st.shift_held = mods.state().shift_key();
                         }
                     }
+
                     WindowEvent::KeyboardInput { event: key_event, .. } => {
                         if key_event.state == ElementState::Pressed {
                             if let Key::Named(NamedKey::Escape) = &key_event.logical_key {
-                                elwt.exit();
+                                let find_open = browser_state.as_ref()
+                                    .map(|st| st.tab().find_bar_open)
+                                    .unwrap_or(false);
+                                if find_open {
+                                    if let Some(st) = &mut browser_state {
+                                        st.tab_mut().find_bar_open = false;
+                                    }
+                                    window.request_redraw();
+                                } else {
+                                    elwt.exit();
+                                }
                             }
                             if let Some(st) = &mut browser_state {
                                 match &key_event.logical_key {
@@ -1977,8 +1592,18 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
                                                 st.close_tab();
                                                 window.request_redraw();
                                             }
+                                            "d" | "D" if !st.shift_held => {
+                                                if !st.tab().current_url.is_empty() {
+                                                    st.toggle_bookmark();
+                                                    window.request_redraw();
+                                                }
+                                            }
+                                            "f" | "F" if !st.shift_held => {
+                                                st.tab_mut().find_bar_open  = true;
+                                                st.tab_mut().focus_find_bar = true;
+                                                window.request_redraw();
+                                            }
                                             "g" | "G" if st.shift_held => {
-                                                // Open inline group-name input in the tab strip
                                                 st.group_input = Some(String::new());
                                                 window.request_redraw();
                                             }
@@ -1990,69 +1615,19 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
                             }
                         }
                     }
-                    WindowEvent::Resized(_) => { window.request_redraw(); }
-                    WindowEvent::CursorMoved { position, .. } => {
-                        if let Some(st) = &mut browser_state {
-                            st.mouse_x = position.x as f32;
-                            st.mouse_y = position.y as f32;
-                            let page_y = st.mouse_y - CHROME_H as f32 + st.tab().scroll_y;
-                            let mx = st.mouse_x;
-                            let hovering_link = st.tab().links.iter().any(|lr| {
-                                mx >= lr.x && mx <= lr.x + lr.w
-                                    && page_y >= lr.y && page_y <= lr.y + lr.h
-                            });
-                            let hovering_widget = st.tab().widgets.iter().any(|w| {
-                                let wy = w.y - st.tab().scroll_y + CHROME_H as f32;
-                                mx >= w.x && mx <= w.x + w.w
-                                    && st.mouse_y >= wy && st.mouse_y <= wy + w.h
-                                    && (w.kind == FormWidgetKind::Button || w.kind == FormWidgetKind::SubmitButton)
-                            });
-                            window.set_cursor_icon(
-                                if hovering_link || hovering_widget { CursorIcon::Pointer }
-                                else { CursorIcon::Default }
-                            );
+
+                    WindowEvent::Resized(_) => {
+                        if let Some(st) = &browser_state {
+                            st.resize_webviews();
                         }
+                        window.request_redraw();
                     }
-                    WindowEvent::MouseInput { state: btn_state, button, .. } => {
-                        if *btn_state == ElementState::Released && *button == MouseButton::Left && !resp.consumed {
-                            if let Some(st) = &mut browser_state {
-                                let page_y = st.mouse_y - CHROME_H as f32 + st.tab().scroll_y;
-                                let mx = st.mouse_x;
-                                let target = st.tab().links.iter().find(|lr| {
-                                    mx >= lr.x && mx <= lr.x + lr.w
-                                        && page_y >= lr.y && page_y <= lr.y + lr.h
-                                }).map(|lr| lr.href.clone());
-                                if let Some(url) = target {
-                                    st.tab_mut().url_input = url.clone();
-                                    st.navigate_push(url);
-                                    window.request_redraw();
-                                }
-                            }
-                        }
-                    }
-                    WindowEvent::MouseWheel { delta, .. } => {
-                        if !resp.consumed {
-                            if let Some(st) = &mut browser_state {
-                                let lines = match delta {
-                                    MouseScrollDelta::LineDelta(_, y)  => *y * 40.0,
-                                    MouseScrollDelta::PixelDelta(pos)  => pos.y as f32,
-                                };
-                                let max_scroll = st.tab().frame.as_ref()
-                                    .map(|f| (f.height as f32 - (window.inner_size().height as f32 - CHROME_H as f32)).max(0.0))
-                                    .unwrap_or(0.0);
-                                let cur = st.tab().scroll_y;
-                                st.tab_mut().scroll_y = (cur - lines).clamp(0.0, max_scroll);
-                                window.request_redraw();
-                            }
-                        }
-                    }
+
                     WindowEvent::RedrawRequested => {
-                        // Poll for completed async navigation results (browser mode only)
                         if let Some(st) = &mut browser_state {
                             st.poll();
                         }
 
-                        // Update window title / favicon (browser mode only)
                         if let Some(st) = &browser_state {
                             let title = &st.tab().page_title;
                             if title.is_empty() {
@@ -2060,42 +1635,33 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
                             } else {
                                 window.set_title(&format!("{title} — ferrox"));
                             }
-                            if let Some((data, w, h)) = &st.tab().favicon {
-                                if let Ok(icon) = winit::window::Icon::from_rgba(data.clone(), *w, *h) {
-                                    window.set_window_icon(Some(icon));
-                                }
-                            } else {
-                                window.set_window_icon(None);
-                            }
                         }
 
                         let size  = window.inner_size();
                         let win_w = size.width.max(1);
                         let win_h = size.height.max(1);
 
-                        // egui pass — dispatch to picker or browser chrome
                         let raw_input   = egui_state.take_egui_input(&window);
                         let full_output = egui_ctx.run(raw_input, |ctx| {
                             if let Some(p) = &mut picker {
                                 draw_profile_picker(ctx, p);
                             } else if let Some(st) = &mut browser_state {
                                 draw_chrome(ctx, st);
-                                draw_page_widgets(ctx, st);
                             }
                         });
                         egui_state.handle_platform_output(&window, full_output.platform_output);
                         apply_texture_delta(&mut atlas, &full_output.textures_delta);
 
-                        // Handle picker → browser transition (must happen after egui run)
-                        if let Some(chosen) = picker
-                            .as_mut()
-                            .and_then(|p| p.pending_selection.take())
+                        // Profile picker → browser transition
+                        if let Some(chosen) =
+                            picker.as_mut().and_then(|p| p.pending_selection.take())
                         {
                             match ferrox_config::load_or_create_profile(&chosen)
-                                .and_then(BrowserState::new)
+                                .and_then(|p| BrowserState::new(p, window.clone()))
                             {
-                                Ok(bs) => {
+                                Ok(mut bs) => {
                                     window.set_title(&format!("ferrox — {}", bs.profile.name));
+                                    bs.restore_session();
                                     browser_state = Some(bs);
                                     picker        = None;
                                     window.request_redraw();
@@ -2109,7 +1675,7 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
                             }
                         }
 
-                        // softbuffer
+                        // softbuffer — paints only the egui chrome; wry child window covers content
                         surface
                             .resize(
                                 NonZeroU32::new(win_w).unwrap(),
@@ -2120,46 +1686,32 @@ fn run_softbuffer(profile_name: Option<String>) -> Result<()> {
                         let mut buf = surface.buffer_mut().expect("softbuffer buffer");
                         buf.fill(0xFF_F8_F8_F8_u32);
 
-                        // Blit page frame below chrome, offset by scroll_y (browser mode only)
-                        if let Some(st) = &browser_state {
-                            if let Some(frame) = &st.tab().frame {
-                                let fw    = frame.width  as usize;
-                                let fh    = frame.height as usize;
-                                let off_y = CHROME_H as usize;
-                                let scroll = st.tab().scroll_y as usize;
-                                for row in 0..fh {
-                                    let src_row = row + scroll;
-                                    if src_row >= fh { break; }
-                                    let dst_y = row + off_y;
-                                    if dst_y >= win_h as usize { break; }
-                                    for col in 0..fw {
-                                        if col >= win_w as usize { break; }
-                                        let src = (src_row * fw + col) * 4;
-                                        if src + 3 >= frame.pixels.len() { break; }
-                                        let r = frame.pixels[src]     as u32;
-                                        let g = frame.pixels[src + 1] as u32;
-                                        let b = frame.pixels[src + 2] as u32;
-                                        buf[dst_y * win_w as usize + col] =
-                                            (0xFF << 24) | (r << 16) | (g << 8) | b;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Paint egui chrome on top
                         let clipped = egui_ctx.tessellate(
                             full_output.shapes,
                             full_output.pixels_per_point,
                         );
-                        paint_egui_software(&clipped, &atlas, &mut buf, win_w, win_h, full_output.pixels_per_point);
-
+                        paint_egui_software(
+                            &clipped, &atlas, &mut buf,
+                            win_w, win_h, full_output.pixels_per_point,
+                        );
                         buf.present().expect("softbuffer present");
                     }
+
                     _ => {}
                 }
             }
 
             Event::AboutToWait => {
+                // Poll the MCP command bus (non-blocking — never stalls the event loop)
+                if let Some(rx) = &mut cmd_rx {
+                    while let Some((cmd, tx)) = rx.try_recv() {
+                        if let Some(st) = &mut browser_state {
+                            st.dispatch_command(cmd, tx);
+                        } else {
+                            let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
+                        }
+                    }
+                }
                 window.request_redraw();
             }
 

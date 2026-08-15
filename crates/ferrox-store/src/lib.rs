@@ -63,8 +63,40 @@ impl Store {
                 cached_at     INTEGER NOT NULL,  -- Unix timestamp
                 max_age       INTEGER             -- Cache-Control max-age in seconds
             );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
         ")?;
         Ok(())
+    }
+
+    // ── Settings ──────────────────────────────────────────────────────────────
+
+    fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut rows = stmt.query_map(params![key], |row| row.get(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Return this profile's stored Claude API key, if one has been set.
+    pub fn get_api_key(&self) -> Result<Option<String>> {
+        self.get_setting("anthropic_api_key")
+    }
+
+    /// Store a Claude API key for this profile, overwriting any existing key.
+    pub fn set_api_key(&self, key: &str) -> Result<()> {
+        self.set_setting("anthropic_api_key", key)
     }
 
     // ── History ───────────────────────────────────────────────────────────────
@@ -87,6 +119,30 @@ impl Store {
         )?;
 
         let rows = stmt.query_map(params![limit], |row| {
+            Ok(HistoryEntry {
+                url:        row.get(0)?,
+                title:      row.get(1)?,
+                visited_at: row.get(2)?,
+            })
+        })?;
+
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Fuzzy-match recent history by URL or title substring, most recent first.
+    /// Deduplicates by URL (keeping the most recent visit).
+    pub fn search_history(&self, query: &str, limit: u32) -> Result<Vec<HistoryEntry>> {
+        let pattern = format!("%{}%", query.replace('%', "").replace('_', ""));
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, MAX(visited_at) AS visited_at
+             FROM history
+             WHERE url LIKE ?1 OR title LIKE ?1
+             GROUP BY url
+             ORDER BY visited_at DESC
+             LIMIT ?2"
+        )?;
+
+        let rows = stmt.query_map(params![pattern, limit], |row| {
             Ok(HistoryEntry {
                 url:        row.get(0)?,
                 title:      row.get(1)?,
@@ -164,6 +220,16 @@ impl Store {
         } else {
             false
         }
+    }
+
+    /// Check whether a URL is currently bookmarked.
+    pub fn is_bookmarked(&self, url: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE url = ?1",
+            params![url],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     /// Return all bookmarks, newest first.

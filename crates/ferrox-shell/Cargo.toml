@@ -9,34 +9,32 @@ gpu = ["wgpu", "egui-wgpu", "pollster", "bytemuck"]
 
 [dependencies]
 # winit: cross-platform window creation and event loop
-winit      = "0.29"
+winit      = "0.30"
 # egui: immediate-mode GUI — address bar, tabs, sidebar
-egui       = "0.27"
+egui       = "0.29"
 # egui-winit: connects egui to a winit window
-egui-winit = "0.27"
+egui-winit = "0.29"
 # softbuffer: CPU pixel buffer blitting to a winit window (no GPU required)
 softbuffer = "0.4"
 # wgpu: GPU-accelerated rendering (optional, behind "gpu" feature)
 wgpu       = { version = "0.19", optional = true }
-egui-wgpu  = { version = "0.27", optional = true }
+egui-wgpu  = { version = "0.29", optional = true }
 pollster   = { version = "0.4", optional = true }
 bytemuck   = { version = "1", features = ["derive"], optional = true }
 
 tokio      = { workspace = true }
 anyhow     = { workspace = true }
+serde_json = { workspace = true }
 tracing    = { workspace = true }
-url        = "2"
-# image: decode fetched image bytes (JPEG, PNG, WebP, GIF)
-image      = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-# futures: join_all for concurrent image fetches
-futures    = "0.3"
 
-ferrox-net    = { path = "../ferrox-net" }
-ferrox-dom    = { path = "../ferrox-dom" }
-ferrox-style  = { path = "../ferrox-style" }
-ferrox-layout = { path = "../ferrox-layout" }
-ferrox-render = { path = "../ferrox-render" }
-ferrox-pdf    = { path = "../ferrox-pdf" }
+# wry: OS-native WebView (WebView2 on Windows) for content rendering
+wry        = "0.40"
+
 ferrox-ai     = { path = "../ferrox-ai" }
 ferrox-store  = { path = "../ferrox-store" }
 ferrox-config = { path = "../ferrox-config" }
+ferrox-api    = { path = "../ferrox-api" }
+ferrox-net    = { path = "../ferrox-net" }
+
+# image: decode fetched favicons (ico/png) into RGBA pixels for the tab strip
+image         = { version = "0.25", default-features = false, features = ["ico", "png"] }

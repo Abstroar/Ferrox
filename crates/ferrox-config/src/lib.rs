@@ -205,6 +205,45 @@ pub fn db_path(name: &str) -> Result<PathBuf> {
     Ok(profile_dir(name)?.join("data.db"))
 }
 
+// ── Session persistence ───────────────────────────────────────────────────────
+
+/// A saved set of tab URLs from the previous session, restored on next launch
+/// when [`StartupConfig::restore_tabs`] is enabled.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionFile {
+    #[serde(default)]
+    urls: Vec<String>,
+}
+
+/// Return the path to a profile's saved session file.
+pub fn session_path(name: &str) -> Result<PathBuf> {
+    Ok(profile_dir(name)?.join("session.toml"))
+}
+
+/// Persist the given tab URLs as the profile's session, overwriting any previous save.
+pub fn save_session(name: &str, urls: &[String]) -> Result<()> {
+    let path = session_path(name)?;
+    let text = toml::to_string_pretty(&SessionFile { urls: urls.to_vec() })
+        .context("serializing session")?;
+    std::fs::write(&path, text)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Load the profile's saved session URLs, if any. Returns an empty vec if no
+/// session was ever saved.
+pub fn load_session(name: &str) -> Result<Vec<String>> {
+    let path = session_path(name)?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let session: SessionFile = toml::from_str(&text)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    Ok(session.urls)
+}
+
 // ── Profile CRUD ──────────────────────────────────────────────────────────────
 
 /// Return the names of all existing profiles (directory names under the base dir).
