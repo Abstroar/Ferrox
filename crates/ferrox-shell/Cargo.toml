@@ -3,10 +3,6 @@ name    = "ferrox-shell"
 version = "0.1.0"
 edition = "2021"
 
-[features]
-default = []
-gpu = ["wgpu", "egui-wgpu", "pollster", "bytemuck"]
-
 [dependencies]
 # winit: cross-platform window creation and event loop
 winit      = "0.30"
@@ -14,13 +10,9 @@ winit      = "0.30"
 egui       = "0.29"
 # egui-winit: connects egui to a winit window
 egui-winit = "0.29"
-# softbuffer: CPU pixel buffer blitting to a winit window (no GPU required)
+# softbuffer: blits the CPU-rasterised egui chrome to the window.
+# The page content is drawn by the wry child window, not by us.
 softbuffer = "0.4"
-# wgpu: GPU-accelerated rendering (optional, behind "gpu" feature)
-wgpu       = { version = "0.19", optional = true }
-egui-wgpu  = { version = "0.29", optional = true }
-pollster   = { version = "0.4", optional = true }
-bytemuck   = { version = "1", features = ["derive"], optional = true }
 
 tokio      = { workspace = true }
 anyhow     = { workspace = true }

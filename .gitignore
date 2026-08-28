@@ -19,3 +19,6 @@ Thumbs.db
 .claude/
 CLAUDE.md
 .claudeignore
+
+# Working notes — docs/ itself IS published, only _internal/ is not.
+docs/_internal/

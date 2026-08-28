@@ -1,11 +1,14 @@
-//! ferrox-pdf — PDF viewer
+//! ferrox-pdf — PDF text extraction
+//!
+//! **Dormant: nothing in the workspace depends on this crate today.** WebView2
+//! renders PDFs natively, so ferrox no longer needs its own viewer. The crate is
+//! kept because text extraction is still the cheapest way to get PDF content
+//! into an AI prompt — see `docs/modules/ferrox-pdf.md` for the decision to
+//! either wire it back up or drop it.
 //!
 //! Text extraction via lopdf (always available).
-//! Pixel-perfect rendering via pdfium-render (requires `pdfium` feature +
-//! the pdfium shared library at runtime).
-//!
-//! Enable with: `ferrox-pdf = { path = "...", features = ["pdfium"] }`
-//! Then place pdfium.dll / libpdfium.so next to the binary.
+//! Pixel-perfect rendering via pdfium-render (requires the `pdfium` feature and
+//! the pdfium shared library next to the binary at runtime).
 
 use anyhow::Result;
 

@@ -1,10 +1,17 @@
-//! ferrox-store — persistent storage
+//! ferrox-store — per-profile persistent storage
 //!
-//! Stores history, bookmarks, and cached responses using SQLite.
-//! SQLite is the right choice here: it's what Chrome and Firefox use too.
+//! One SQLite database per profile, holding history, bookmarks, and a settings
+//! key/value table (currently just the profile's Claude API key).
 //!
-//! The database file lives at: ~/.local/share/ferrox/data.db  (Linux)
-//!                              ~/Library/Application Support/ferrox/data.db (macOS)
+//! This crate does not decide *where* the database lives — it opens whatever
+//! path it is handed. `ferrox-config::db_path()` resolves the per-profile
+//! location, and `ferrox-shell` wires the two together at startup.
+//!
+//! # Security
+//!
+//! The API key in the `settings` table is stored in plaintext. Anything that
+//! can read the profile directory can read the key. See
+//! `docs/_internal/known-issues.md`.
 
 use anyhow::Result;
 use rusqlite::{Connection, params};

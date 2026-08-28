@@ -5,14 +5,24 @@
 //!   - Draws the egui browser chrome (tabs, address bar, AI sidebar)
 //!   - Hosts one wry WebView2 child window per tab in the content area
 //!   - Isolates profiles via per-profile wry WebContexts (cookies/cache/localStorage)
+//!   - Hosts the MCP server thread and applies its commands on the main thread
+//!
+//! # Threading
+//!
+//! Everything that touches a `wry::WebView` runs on the main thread — this is a
+//! hard WebView2 requirement, not a preference. Background work (Claude
+//! requests, favicon fetches) happens on the tokio runtime owned by
+//! [`BrowserState`], and results come back over mpsc channels that `poll()`
+//! drains once per frame. The MCP server runs on its own OS thread and reaches
+//! the browser only through `ferrox-api`'s command bus, which the event loop
+//! services in `AboutToWait`.
+//!
+//! See `docs/modules/ferrox-shell.md` for the full map.
 
-#[cfg(feature = "gpu")]
-mod gpu;
 mod mcp;
 
 use anyhow::Result;
 use ferrox_api::{BrowserCommand, BrowserResponse, CommandReceiver};
-#[cfg(not(feature = "gpu"))]
 use std::num::NonZeroU32;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -223,8 +233,10 @@ impl TabState {
         }
     }
 
-    /// Start an AI query: extract page text via JS, then forward to Claude.
-    fn ask_ai(&mut self, rt: &tokio::runtime::Runtime, question: String) {
+    /// Stage 1 of an AI query: ask the page for its text via JS. The callback
+    /// pushes `(page_text, question)` onto `page_text_rx`, which `poll()` drains
+    /// to spawn the actual Claude request.
+    fn ask_ai(&mut self, question: String) {
         self.ai_loading  = true;
         self.ai_response = String::new();
         let tx = self.page_text_tx.clone();
@@ -236,7 +248,6 @@ impl TabState {
                 let _ = tx.send((text, q.clone()));
             },
         );
-        let _ = rt; // runtime is consumed in poll()
     }
 
     /// Drain all pending channels. Called each frame from BrowserState::poll().
@@ -386,8 +397,6 @@ struct BrowserState {
     tabs:       Vec<TabState>,
     active_tab: usize,
 
-    mouse_x:   f32,
-    mouse_y:   f32,
     alt_held:  bool,
     ctrl_held: bool,
     shift_held: bool,
@@ -425,8 +434,6 @@ impl BrowserState {
             window,
             tabs:          vec![initial_tab],
             active_tab:    0,
-            mouse_x:       0.0,
-            mouse_y:       0.0,
             alt_held:      false,
             ctrl_held:     false,
             shift_held:    false,
@@ -552,9 +559,7 @@ impl BrowserState {
     }
 
     fn ask_ai(&mut self, question: String) {
-        let i  = self.active_tab;
-        let rt = &self.rt;
-        self.tabs[i].ask_ai(rt, question);
+        self.tabs[self.active_tab].ask_ai(question);
     }
 
     // ── Session persistence ────────────────────────────────────────────────────
@@ -1203,14 +1208,12 @@ fn normalise_url(raw: &str) -> String {
 
 // ── Software egui painter ─────────────────────────────────────────────────────
 
-#[cfg(not(feature = "gpu"))]
 struct CpuTexture {
     pixels: Vec<[u8; 4]>,
     width:  usize,
     height: usize,
 }
 
-#[cfg(not(feature = "gpu"))]
 impl CpuTexture {
     fn empty() -> Self { Self { pixels: vec![[255, 255, 255, 255]], width: 1, height: 1 } }
 
@@ -1222,7 +1225,6 @@ impl CpuTexture {
     }
 }
 
-#[cfg(not(feature = "gpu"))]
 fn apply_texture_delta(atlas: &mut CpuTexture, delta: &egui::TexturesDelta) {
     for (id, image_delta) in &delta.set {
         if *id != egui::TextureId::default() { continue; }
@@ -1260,7 +1262,6 @@ fn apply_texture_delta(atlas: &mut CpuTexture, delta: &egui::TexturesDelta) {
     }
 }
 
-#[cfg(not(feature = "gpu"))]
 fn paint_egui_software(
     prims:         &[egui::ClippedPrimitive],
     atlas:         &CpuTexture,
@@ -1337,7 +1338,6 @@ fn paint_egui_software(
     }
 }
 
-#[cfg(not(feature = "gpu"))]
 #[inline]
 fn point_in_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
     let d1 = sign(px, py, ax, ay, bx, by);
@@ -1346,13 +1346,11 @@ fn point_in_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f
     !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
 }
 
-#[cfg(not(feature = "gpu"))]
 #[inline]
 fn sign(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (px - bx) * (ay - by) - (ax - bx) * (py - by)
 }
 
-#[cfg(not(feature = "gpu"))]
 #[inline]
 fn barycentric(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> (f32, f32, f32) {
     let denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
@@ -1362,7 +1360,6 @@ fn barycentric(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy
     (u, v, 1.0 - u - v)
 }
 
-#[cfg(not(feature = "gpu"))]
 #[inline]
 fn blend_u8(a: u8, b: u8, c: u8, wa: f32, wb: f32, wc: f32) -> u8 {
     (a as f32 * wa + b as f32 * wb + c as f32 * wc).clamp(0.0, 255.0) as u8
@@ -1370,7 +1367,6 @@ fn blend_u8(a: u8, b: u8, c: u8, wa: f32, wb: f32, wc: f32) -> u8 {
 
 // ── Profile picker ────────────────────────────────────────────────────────────
 
-#[cfg(not(feature = "gpu"))]
 struct ProfilePickerState {
     profiles:          Vec<String>,
     new_name:          String,
@@ -1378,7 +1374,6 @@ struct ProfilePickerState {
     pending_selection: Option<String>,
 }
 
-#[cfg(not(feature = "gpu"))]
 fn resolve_startup_profile(
     profile_name: Option<String>,
 ) -> (Option<ferrox_config::ProfileConfig>, Option<Vec<String>>) {
@@ -1409,7 +1404,6 @@ fn resolve_startup_profile(
     }
 }
 
-#[cfg(not(feature = "gpu"))]
 fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.vertical_centered(|ui| {
@@ -1457,15 +1451,12 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
+/// Open the browser window and run until it closes.
+///
+/// `profile_name` selects a profile directly; `None` shows the profile picker
+/// (or auto-selects when zero or one profile exists). `mcp` additionally starts
+/// the MCP stdio server on a dedicated thread.
 pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
-    #[cfg(feature = "gpu")]
-    { return gpu::run_gpu(); }
-    #[cfg(not(feature = "gpu"))]
-    run_softbuffer(profile_name, mcp)
-}
-
-#[cfg(not(feature = "gpu"))]
-fn run_softbuffer(profile_name: Option<String>, mcp: bool) -> Result<()> {
     // Create the MCP command bus and launch the server thread if requested.
     // The bus is created here (inside the shell) so MCP is not a separate layer.
     let mut cmd_rx: Option<CommandReceiver> = if mcp {

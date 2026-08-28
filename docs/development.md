@@ -1,0 +1,139 @@
+# Development
+
+## Requirements
+
+- Rust stable, 2021 edition ([rustup.rs](https://rustup.rs))
+- **Windows with WebView2** — shipped with Windows 11 and current Windows 10
+
+ferrox is Windows-only in practice today. `wry` supports WebKitGTK on Linux and
+WKWebView on macOS, and nothing in the codebase is deliberately Windows-specific
+except `--mcp-install`, but no other platform has been built or tested. Treat
+non-Windows as unverified rather than unsupported.
+
+No system SQLite is needed — `rusqlite`'s `bundled` feature compiles it in.
+
+## Commands
+
+```bash
+cargo build                        # debug build
+cargo run                          # run, profile picker or single profile
+cargo run -- --profile work        # a named profile
+cargo run -- --mcp                 # browser + MCP server on stdio
+
+cargo test --workspace             # 31 tests, all offline
+cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
+
+cargo check --workspace --all-targets
+cargo clippy --workspace -- -D warnings
+
+RUST_LOG=ferrox=debug cargo run    # verbose; logs go to stderr
+```
+
+The first build takes a while — `rusqlite` compiles SQLite from C and `wry`
+pulls the WebView2 bindings.
+
+## Environment
+
+| Variable | Purpose |
+|---|---|
+| `ANTHROPIC_API_KEY` | Fallback Claude key. The profile's stored key wins if set. |
+| `RUST_LOG` | Log filter. Default `ferrox=info`. |
+
+## Where a profile lives
+
+```
+%APPDATA%\ferrox\profiles\<name>\
+```
+
+Delete that directory to reset a profile completely — config, history,
+bookmarks, cookies, and the stored API key.
+
+## Conventions
+
+These are the rules the code actually follows. Where it does not, it is noted.
+
+- **Async is tokio, everywhere.** One runtime, owned by `BrowserState`. No other
+  executor.
+- **Errors: `anyhow` for applications, `thiserror` for libraries.** `ConfigError`
+  is the only typed error enum; everything else uses `anyhow::Result` with
+  `.context()`.
+- **Logging is `tracing`. No `println!`** — except in `--mcp-install`, which
+  prints user-facing installer output before any server starts. Logs go to
+  stderr; see [modules/ferrox-bin.md](modules/ferrox-bin.md) for why that matters.
+- **No `unwrap()` outside tests.** Mostly held. The exceptions are the winit /
+  softbuffer setup path in `ferrox-shell::run`, where `expect()` is used for
+  unrecoverable startup failures, and `NetClient::default()`, which is never
+  called. Worth cleaning up.
+- **Unit tests live beside the code** in `#[cfg(test)] mod tests`. No
+  `tests/` directory yet.
+- **Never touch a `wry::WebView` off the main thread.** The hard one. WebView2
+  requires it. Work goes out to tokio and comes back over a channel that `poll()`
+  drains each frame.
+- **Never block the winit event loop.** `try_recv()`, never `recv()`, in
+  `AboutToWait`.
+- **`ferrox-api` stays a leaf.** It must never import `ferrox-shell`.
+
+## Adding an MCP tool
+
+Four edits, in order — see
+[modules/ferrox-api.md](modules/ferrox-api.md#extending-it) for detail:
+
+1. `ferrox-api` — a `BrowserCommand` variant
+2. `ferrox-shell/src/mcp.rs` — a `catalogue()` entry with its JSON schema
+3. `ferrox-shell/src/mcp.rs` — a `parse_command` arm
+4. `ferrox-shell/src/lib.rs` — a `dispatch_command` arm
+
+If the tool needs a value out of the page, it must go through the JS-injection
+path (queue on `mcp_pending_js`, complete from `poll()`), not a direct return.
+
+## Testing reality
+
+31 offline tests, unevenly distributed:
+
+| Crate | Tests | |
+|---|---:|---|
+| `ferrox-api` | 14 | Good |
+| `ferrox-config` | 9 | Good for pure logic; no filesystem tests |
+| `ferrox-ai` | 5 | Truncation and prompt building; SSE parser untested |
+| `ferrox-store` | 2 | Thin |
+| `ferrox-pdf` | 1 | Rejects invalid input; no fixture PDF |
+| `ferrox-net` | 0 | One `#[ignore]`d network test |
+| **`ferrox-shell`** | **0** | **1,700 lines, none** |
+
+The shell is hard to test because most of it needs a window, but not all of it
+does: `normalise_url`, `page_origin`, `build_visuals`, `JsTransformer::apply`,
+and `resolve_startup_profile` are pure functions sitting in an untested file.
+That is the place to start.
+
+## Debugging
+
+**MCP.** Run `cargo run -- --mcp` in a terminal and type JSON-RPC by hand, or
+watch `RUST_LOG=ferrox=debug` — every message is logged in both directions.
+Remember stdout is the transport; read the logs on stderr.
+
+**WebView.** ferrox does not expose devtools. Reach the page through
+`browser_execute_js` over MCP, or add `.with_devtools(true)` to the builder in
+`build_webview` while debugging.
+
+**Chrome layout.** The WebView is a native child window sitting in a hole in the
+egui layout. If the page overlaps the chrome or leaves a gap, the bug is in
+`apply_webview_bounds` / `resize_webviews` and the layout constants at the top of
+`lib.rs` — not in egui.
+
+## Repository layout
+
+```
+ferrox/
+├── Cargo.toml            workspace + binary
+├── src/main.rs           entry point
+├── crates/               the seven library crates
+├── docs/                 published documentation (this directory)
+│   ├── modules/          one document per crate
+│   └── _internal/        git-ignored working notes
+├── CLAUDE.md             agent context (git-ignored)
+└── README.md
+```
+
+`Cargo.lock` is currently git-ignored. For a binary crate it should be
+committed — that is what makes a build reproducible. See
+[roadmap.md](roadmap.md).

@@ -4,7 +4,12 @@
 use anyhow::{Context, Result};
 
 fn main() -> Result<()> {
+    // Logs go to stderr, never stdout. With `--mcp`, stdout carries the
+    // JSON-RPC transport: a single log line written there corrupts the framing
+    // and the MCP client drops the connection. stderr is also simply the right
+    // place for diagnostics, so this holds in every mode.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "ferrox=info".into()),

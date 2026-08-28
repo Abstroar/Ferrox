@@ -1,14 +1,14 @@
-//! ferrox-ai — Claude integration
+//! ferrox-ai — Claude integration for the AI sidebar
 //!
-//! Responsible for:
-//!   - Sending page text or user questions to the Anthropic API
-//!   - Streaming the response back to the sidebar UI
+//! Sends the current page's text plus a user question to the Anthropic Messages
+//! API and streams the reply back. This is the *outbound* half of ferrox's LLM
+//! story — the browser asking Claude about a page. The inbound half, Claude
+//! driving the browser, lives in `ferrox-shell::mcp`.
 //!
-//! API reference: https://docs.anthropic.com/en/api/messages
+//! The key comes from the profile's store, falling back to `ANTHROPIC_API_KEY`;
+//! `ferrox-shell` decides which and hands it to [`AiClient::new`].
 //!
-//! Usage:
-//!   Set the ANTHROPIC_API_KEY environment variable before running ferrox.
-//!   The sidebar calls AiClient::ask() with the page content + a user question.
+//! API reference: <https://docs.anthropic.com/en/api/messages>
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -188,6 +188,10 @@ impl AiClient {
     }
 }
 
+/// Maximum page text sent as context, in bytes. Keeps requests inside token
+/// limits and bounds cost; see `docs/modules/ferrox-ai.md`.
+const MAX_CONTEXT_BYTES: usize = 8000;
+
 /// Build the system prompt, optionally injecting truncated page context.
 fn system_prompt(page_context: &str) -> String {
     if page_context.is_empty() {
@@ -197,9 +201,24 @@ fn system_prompt(page_context: &str) -> String {
             "You are a helpful browser assistant. The user is reading a web page.\n\
              Here is the page content:\n\n{}\n\n\
              Answer the user's questions about this page clearly and concisely.",
-            &page_context[..page_context.len().min(8000)] // truncate to ~8k chars
+            truncate_on_char_boundary(page_context, MAX_CONTEXT_BYTES)
         )
     }
+}
+
+/// Truncate to at most `max_bytes`, stepping back to the nearest character
+/// boundary. Slicing a `&str` at an arbitrary byte index panics, and page text
+/// containing emoji or non-Latin scripts routinely puts a multi-byte character
+/// across the limit.
+fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -207,6 +226,40 @@ fn system_prompt(page_context: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_leaves_short_text_alone() {
+        assert_eq!(truncate_on_char_boundary("hello", 8000), "hello");
+    }
+
+    #[test]
+    fn truncate_splits_ascii_exactly() {
+        assert_eq!(truncate_on_char_boundary("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn truncate_never_splits_a_character() {
+        // "é" is two bytes: cutting at 1 must step back to 0.
+        assert_eq!(truncate_on_char_boundary("é", 1), "");
+        // Four-byte emoji straddling the limit.
+        let s = format!("{}🦀", "a".repeat(10));
+        let cut = truncate_on_char_boundary(&s, 12);
+        assert_eq!(cut, "a".repeat(10));
+        assert!(s.is_char_boundary(cut.len()));
+    }
+
+    #[test]
+    fn system_prompt_survives_multibyte_page_text() {
+        // Would panic on a raw byte slice at MAX_CONTEXT_BYTES.
+        let page = "🦀".repeat(MAX_CONTEXT_BYTES);
+        let prompt = system_prompt(&page);
+        assert!(prompt.contains("browser assistant"));
+    }
+
+    #[test]
+    fn system_prompt_without_context_omits_page_section() {
+        assert!(!system_prompt("").contains("page content"));
+    }
 
     // Hits the real API — requires ANTHROPIC_API_KEY to be set.
     // Run with: cargo test -- --ignored

@@ -1,0 +1,194 @@
+# Architecture
+
+## The one decision everything follows from
+
+ferrox does not implement HTML, CSS, or JavaScript. `wry` wraps the OS WebView
+(WebView2 — Chromium — on Windows) and that renders every page. This was not the
+original plan: phases 1 and 2 built a real DOM/style/layout/paint pipeline
+(`ferrox-dom`, `ferrox-style`, `ferrox-layout`, `ferrox-render`) and it worked on
+toy pages and broke on real ones. Those four crates were deleted.
+
+The consequence is that ferrox's entire surface area is *around* the page. That
+is also what makes it a good browser for a model to drive: the model gets a real
+Chromium page with real cookies and a real login session, and ferrox provides the
+control surface over it.
+
+## Crates
+
+```
+ferrox (bin)                     src/main.rs — CLI, logging, MCP installer
+└── ferrox-shell                 window, event loop, chrome, WebViews, MCP server
+    ├── ferrox-api               typed command bus  (leaf)
+    ├── ferrox-ai ── ferrox-net  Claude Messages API
+    ├── ferrox-config            profiles, TOML, sessions
+    ├── ferrox-store             per-profile SQLite   (leaf)
+    └── ferrox-net               HTTP for favicons    (leaf)
+
+ferrox-pdf                       dormant — in the workspace, depended on by nothing
+```
+
+**The dependency rule: a crate may only depend on crates below it in that list,
+and `ferrox-api` must stay a leaf.** `ferrox-api` defines the vocabulary the MCP
+server and the event loop share; if it ever imported `ferrox-shell` the two would
+be welded together and the MCP layer could no longer be tested on its own. It is
+the one architectural invariant worth being strict about.
+
+## What a running ferrox looks like
+
+```
+┌─ winit window ─────────────────────────────────────────────┐
+│  egui chrome, rasterised on the CPU, blitted by softbuffer │
+│  ┌──────────────────────────────────────────────────────┐  │
+│  │ toolbar  48px   back · fwd · AI · ★ · address bar    │  │
+│  ├──────────────────────────────────────────────────────┤  │
+│  │ tabstrip 28px   groups, tabs, favicons, +            │  │
+│  ├───────────────────────────────────┬──────────────────┤  │
+│  │                                   │                  │  │
+│  │   wry WebView2 child HWND         │  AI sidebar      │  │
+│  │   — a real Chromium page —        │  300px, egui     │  │
+│  │   one per tab, only the           │  (AI/Bookmarks)  │  │
+│  │   active one is visible           │                  │  │
+│  │                                   │                  │  │
+│  ├───────────────────────────────────┴──────────────────┤  │
+│  │ statusbar 20px  current URL                          │  │
+│  └──────────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────────┘
+```
+
+The chrome and the page are **not composited together**. egui paints only the
+strips above, below, and beside the content area; the WebView is a native child
+window that Windows draws over that region. `apply_webview_bounds()` and
+`resize_webviews()` (`crates/ferrox-shell/src/lib.rs:497`, `:508`) keep the
+child window's rectangle in sync with the egui layout. This is why opening the
+sidebar physically narrows the WebView rather than drawing on top of it — there
+is no "on top of" available.
+
+Layout constants live at `crates/ferrox-shell/src/lib.rs:42-53`.
+
+## Threads
+
+Three, and the boundaries between them matter more than anything else in the
+codebase.
+
+| Thread | Runs | Owns |
+|---|---|---|
+| **Main** | winit event loop | Every `wry::WebView`, all egui state, `BrowserState` |
+| **tokio runtime** | multi-threaded, owned by `BrowserState` | Claude requests, favicon fetches |
+| **`ferrox-mcp`** | single-threaded tokio, spawned only with `--mcp` | stdin/stdout JSON-RPC framing |
+
+**A `wry::WebView` may only be touched from the main thread.** This is a
+WebView2 requirement, not a style preference, and it is the constraint that
+shapes the async design. Nothing may reach into a WebView from a task; work is
+handed *to* the main thread and results are handed back over channels.
+
+So every asynchronous path in ferrox has the same shape:
+
+```
+main thread            channel              worker
+    │                                          │
+    ├─ start work ──── mpsc/oneshot ─────────► │
+    │                                          ├─ do the slow thing
+    │  ◄─────────────── mpsc ──────────────────┤
+    ├─ poll() drains the channel each frame
+    └─ apply result to state
+```
+
+`BrowserState::poll()` (`lib.rs:521`) is called once per redraw and drains every
+channel with `try_recv()` — it never blocks. `Event::AboutToWait` requests a
+redraw unconditionally, so ferrox renders continuously rather than on demand.
+That costs idle CPU (see [`_internal/known-issues.md`](_internal/known-issues.md))
+but means a result is never left sitting in a channel.
+
+## The four data flows
+
+### 1. Navigation
+
+```
+address bar / link click
+  └─► TabState::navigate()            lib.rs:213
+        └─► wry webview.load_url()
+              └─► WebView2 fetches and renders — ferrox is not involved
+                    └─► with_navigation_handler   ─► PageEvent::NavStarted
+                    └─► with_on_page_load_handler ─► PageEvent::NavFinished
+                          └─► poll() ─► update URL, write history, check
+                                        bookmark, fetch favicon once per origin
+```
+
+ferrox never sees page bytes. The callbacks registered in `build_webview()`
+(`lib.rs:348`) are its only window into what the page is doing, which is why
+`PageEvent` has exactly three variants.
+
+### 2. AI sidebar — browser asks the model
+
+Two stages, because extracting page text is itself asynchronous:
+
+```
+user types a question
+  └─► TabState::ask_ai()                        lib.rs:239
+        └─► evaluate_script_with_callback("document.body.innerText")
+              └─► callback ─► page_text_tx ─► (page_text, question)
+
+poll() drains page_text_rx                      lib.rs:309
+  └─► rt.spawn(AiClient::ask_stream(...))
+        └─► SSE deltas ─► AiStreamEvent::Chunk ─► ai_reply_tx
+poll() drains ai_reply_rx ─► append to ai_response, redraw
+```
+
+The response appears token by token because each `Chunk` lands in the channel and
+the next frame renders whatever has accumulated.
+
+### 3. MCP — model drives the browser
+
+```
+Claude Desktop
+  │  JSON-RPC over stdio, Content-Length framed
+  ▼
+ferrox-mcp thread          mcp.rs — parse, map tool name to BrowserCommand
+  │  CommandSender::send().await
+  ▼
+ferrox-api command bus     tokio mpsc, capacity 64
+  │
+  ▼
+main thread, AboutToWait   lib.rs — rx.try_recv() in a loop
+  └─► BrowserState::dispatch_command()          lib.rs:635
+        ├─ synchronous commands  ─► oneshot reply immediately
+        └─ JS-injection commands ─► queue on mcp_pending_js, reply from poll()
+```
+
+This is the path that makes ferrox interesting, and it is documented in full in
+[llm-integration.md](llm-integration.md).
+
+### 4. Profiles and storage
+
+```
+--profile work  ─or─  profile picker
+  └─► ferrox_config::load_or_create_profile()
+        └─► %APPDATA%\ferrox\profiles\work\
+              ├── config.toml    theme, startup, network   (ferrox-config)
+              ├── session.toml   restored tab URLs         (ferrox-config)
+              ├── data.db        history, bookmarks, key   (ferrox-store)
+              └── WebView2 data  cookies, cache, storage   (wry WebContext)
+```
+
+Isolation is a filesystem guarantee, not a runtime flag. Each profile gets its
+own `wry::WebContext` (`lib.rs:418`), so two profiles can hold two different
+logins to the same site simultaneously.
+
+## Where the seams are
+
+Worth knowing before changing anything:
+
+- **`draw_chrome()` is 375 lines** (`lib.rs:804`) and does layout, input
+  handling, and state mutation together. Deferred-mutation patterns
+  (`activate_idx`, `close_idx`, `toggle_group`) appear throughout because egui's
+  borrow of `state` conflicts with mutating it mid-render. This is the first
+  thing to split up.
+- **The software rasteriser** (`lib.rs:1265-1368`) draws egui by walking
+  triangles in scalar Rust. It is correct and slow, and it exists because the
+  GPU path was tied to the deleted render pipeline. See
+  [roadmap.md](roadmap.md).
+- **`ferrox-shell` has no tests.** 1,700 lines, zero. The tested crates are
+  `ferrox-api` (14), `ferrox-config` (9), `ferrox-store` (2), `ferrox-pdf` (1).
+- **Back/forward/reload go through JavaScript** (`history.back()`), not wry's
+  native navigation. It works and it is fragile — see
+  [`modules/ferrox-shell.md`](modules/ferrox-shell.md).

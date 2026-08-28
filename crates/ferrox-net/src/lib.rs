@@ -1,9 +1,12 @@
-//! ferrox-net — networking layer
+//! ferrox-net — HTTP client for requests the browser makes *itself*
 //!
-//! Responsible for:
-//!   - Fetching URLs over HTTP/1.1 and HTTP/2
-//!   - TLS (via rustls — pure Rust, no OpenSSL dependency)
-//!   - Returning typed responses (HTML, PDF, binary, etc.)
+//! This is **not** the page-loading path. wry/WebView2 fetches every page,
+//! subresource, and cookie on its own; ferrox-net exists for the requests the
+//! chrome makes outside the WebView — today that is favicon fetching, and in
+//! future any REST call the shell needs (feed polling, update checks).
+//!
+//! TLS uses the OS certificate store via `native-tls`, so ferrox trusts exactly
+//! the CAs the rest of the machine does.
 //!
 //! Everything here is async. The caller drives the tokio runtime.
 
