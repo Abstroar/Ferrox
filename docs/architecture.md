@@ -144,7 +144,7 @@ the next frame renders whatever has accumulated.
 
 ```
 Claude Desktop
-  │  JSON-RPC over stdio, Content-Length framed
+  │  JSON-RPC over stdio, one message per line
   ▼
 ferrox-mcp thread          mcp.rs — parse, map tool name to BrowserCommand
   │  CommandSender::send().await

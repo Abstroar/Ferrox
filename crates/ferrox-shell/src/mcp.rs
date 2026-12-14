@@ -1,7 +1,9 @@
 //! MCP stdio server — lives inside ferrox-shell, runs on its own OS thread.
 //!
-//! Implements JSON-RPC 2.0 with Content-Length framing (LSP-style), which is
-//! what Claude Desktop expects from an MCP stdio server.
+//! Implements JSON-RPC 2.0 over stdio. The MCP stdio transport is one JSON
+//! message per line, which is what Claude Desktop and Claude Code send; the
+//! `Content-Length` header framing of LSP is accepted too, and each reply goes
+//! out in the framing its request came in. See [`Framing`].
 //!
 //! Flow per request:
 //!   stdin → read_message() → handle_message() → CommandSender::send().await
@@ -20,15 +22,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 /// Run the MCP server on the current thread until stdin closes.
 /// Call from a dedicated OS thread: `rt.block_on(serve(sender))`.
 pub async fn serve(sender: CommandSender) {
-    tracing::info!("MCP server started (stdio, Content-Length framing)");
+    tracing::info!("MCP server started (stdio)");
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
 
     loop {
         match read_message(&mut reader).await {
-            Ok(Some(msg)) => {
+            Ok(Some((msg, framing))) => {
                 if let Some(reply) = handle_message(msg, &sender).await {
-                    if let Err(e) = write_message(&mut stdout, &reply).await {
+                    if let Err(e) = write_message(&mut stdout, &reply, framing).await {
                         tracing::warn!("MCP write error: {e}");
                         break;
                     }
@@ -48,23 +50,62 @@ pub async fn serve(sender: CommandSender) {
 
 // ── Framing ───────────────────────────────────────────────────────────────────
 
-async fn read_message<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<Value>>
+/// How a message was delimited on stdin, so its reply can be delimited the same
+/// way.
+///
+/// The MCP stdio transport is newline-delimited JSON: one message per line, no
+/// headers. That is what every MCP client sends. ferrox was first written with
+/// LSP's `Content-Length` header framing, which a line-delimited client cannot
+/// talk to — the reader waited for a blank line that never came. Both are read,
+/// told apart by the first non-blank line: a JSON message starts with `{` (or
+/// `[`), a header never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// One JSON message per line — the MCP stdio transport.
+    Line,
+    /// `Content-Length: N`, a blank line, then N bytes of JSON — LSP style.
+    Headers,
+}
+
+async fn read_message<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<(Value, Framing)>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    // Read headers until blank line
-    let mut content_length: Option<usize> = None;
+    // Skip blank lines between messages; the first line with content decides
+    // the framing.
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         if reader.read_line(&mut line).await? == 0 {
             return Ok(None); // EOF
         }
+        if !line.trim().is_empty() {
+            break;
+        }
+    }
+
+    let first = line.trim();
+    if first.starts_with('{') || first.starts_with('[') {
+        let val: Value = serde_json::from_str(first)?;
+        tracing::debug!("MCP ← {first}");
+        return Ok(Some((val, Framing::Line)));
+    }
+
+    // Headers until a blank line; the first one is already in `line`.
+    let mut content_length: Option<usize> = None;
+    loop {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break; // blank line = end of headers
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length: ") {
-            content_length = rest.trim().parse().ok();
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().ok();
+            }
+        }
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 {
+            return Ok(None); // EOF inside the headers
         }
     }
 
@@ -74,16 +115,22 @@ where
 
     let val: Value = serde_json::from_slice(&body)?;
     tracing::debug!("MCP ← {}", serde_json::to_string(&val).unwrap_or_default());
-    Ok(Some(val))
+    Ok(Some((val, Framing::Headers)))
 }
 
 async fn write_message<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     msg: &Value,
+    framing: Framing,
 ) -> anyhow::Result<()> {
+    // `to_string` escapes every newline inside strings, so the body is always
+    // one line — which line framing requires.
     let body = serde_json::to_string(msg)?;
     tracing::debug!("MCP → {body}");
-    let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+    let frame = match framing {
+        Framing::Line => format!("{body}\n"),
+        Framing::Headers => format!("Content-Length: {}\r\n\r\n{}", body.len(), body),
+    };
     writer.write_all(frame.as_bytes()).await?;
     writer.flush().await?;
     Ok(())
@@ -1449,5 +1496,82 @@ mod tests {
         let err = parse_command("browser_teleport", &json!({})).expect_err("should reject");
         assert_eq!(err.0, -32602);
         assert!(err.1.contains("browser_teleport"));
+    }
+
+    // ── Framing ───────────────────────────────────────────────────────────────
+
+    fn read_all(input: &str) -> Vec<(Value, Framing)> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let mut reader = BufReader::new(input.as_bytes());
+            let mut out = Vec::new();
+            while let Some(msg) = read_message(&mut reader).await.expect("read") {
+                out.push(msg);
+            }
+            out
+        })
+    }
+
+    /// What Claude Desktop and Claude Code actually send.
+    #[test]
+    fn reads_newline_delimited_messages() {
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\
+                     {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\r\n";
+        let msgs = read_all(input);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].0["method"], "ping");
+        assert_eq!(msgs[1].0["method"], "notifications/initialized");
+        assert!(msgs.iter().all(|(_, f)| *f == Framing::Line));
+    }
+
+    #[test]
+    fn reads_content_length_framed_messages() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let input = format!(
+            "Content-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}\
+             content-length: {}\r\n\r\n{body}",
+            body.len(),
+            body.len()
+        );
+        let msgs = read_all(&input);
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs
+            .iter()
+            .all(|(m, f)| m["id"] == 1 && *f == Framing::Headers));
+    }
+
+    #[test]
+    fn skips_blank_lines_between_messages() {
+        let msgs = read_all("\n\r\n{\"id\":7}\n\n");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0["id"], 7);
+    }
+
+    #[test]
+    fn replies_in_the_framing_the_request_used() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let msg = json!({ "id": 1, "result": { "text": "two\nlines" } });
+
+        let mut line = Vec::new();
+        rt.block_on(write_message(&mut line, &msg, Framing::Line))
+            .expect("write");
+        let line = String::from_utf8(line).expect("utf8");
+        assert!(line.ends_with('\n'));
+        assert_eq!(
+            line.matches('\n').count(),
+            1,
+            "one message, one line: {line:?}"
+        );
+
+        let mut framed = Vec::new();
+        rt.block_on(write_message(&mut framed, &msg, Framing::Headers))
+            .expect("write");
+        let framed = String::from_utf8(framed).expect("utf8");
+        assert!(framed.starts_with("Content-Length: "));
+        assert!(!framed.ends_with('\n'));
     }
 }

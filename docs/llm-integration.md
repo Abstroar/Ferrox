@@ -49,8 +49,16 @@ window is not optional and not headless. You watch the model browse.
 
 ### Protocol
 
-JSON-RPC 2.0 with `Content-Length` framing (LSP-style), implemented by hand in
-`mcp.rs`. There is no `rmcp` dependency: the protocol surface ferrox needs is
+JSON-RPC 2.0 over stdio, implemented by hand in `mcp.rs`. Messages are
+**newline-delimited JSON**, one per line — the MCP stdio transport, and what
+Claude Desktop and Claude Code send. LSP-style `Content-Length` header framing
+is read too, and every reply goes out in the framing its request used
+(`Framing` in `mcp.rs`). The first non-blank line tells them apart: a JSON
+message starts with `{`, a header never does.
+
+Until December 2026 ferrox read *only* `Content-Length` frames. A
+line-delimited client's first message never ended in the blank line the reader
+was waiting for, so `initialize` hung and no real MCP client could connect. There is no `rmcp` dependency: the protocol surface ferrox needs is
 small, `serde_json` was already a dependency, and hand-rolling kept the
 dependency tree honest. The trade is that capability negotiation and schema
 validation are ours to maintain.

@@ -81,7 +81,7 @@ logged in both directions (`mcp.rs:73`, `:82`).
 
 **Logs go to stderr, deliberately.** Under `--mcp`, stdout *is* the JSON-RPC
 transport — `tracing_subscriber::fmt()` defaults to stdout, and a single log line
-written there lands between `Content-Length` frames and corrupts the stream. The
+written there lands between two messages and corrupts the stream. The
 subscriber is pinned to stderr so this cannot happen in any mode. Keep it that
 way, and keep `println!` out of everything except `--mcp-install`, which runs
 before any server starts.
