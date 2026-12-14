@@ -121,8 +121,6 @@ Not urgent, but it compounds.
   — so the buttons are always enabled whether or not they do anything.
 - **Schema versioning in `ferrox-store`.** No `user_version`, so nothing can be
   renamed or dropped without hand-written upgrade logic.
-- **Storage errors are swallowed.** Every call site is `let _ = store…`; a failed
-  write is indistinguishable from a successful one.
 - **Real CLI parsing.** Hand-rolled scanning silently ignores unknown flags and
   offers no `--help`.
 
@@ -194,6 +192,9 @@ For context on how the current shape came about.
 - **Dead HTTP cache deleted.** `ferrox-store`'s `http_cache` table and
   `cache_*` functions, and `ferrox-net`'s conditional GET and `file://` path —
   two halves of a cache WebView2 made unnecessary.
+- **Storage failures are visible.** Logged, shown in the status bar until
+  dismissed, and returned to the model as errors by the MCP history and
+  bookmark tools instead of `OK` or an empty list.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

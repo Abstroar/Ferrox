@@ -66,11 +66,19 @@ Credential Manager / DPAPI is a roadmap item.
 ## Failure behaviour
 
 `ferrox-shell` holds `Option<Store>` and carries on when the database cannot be
-opened, logging a warning. History, bookmarks, and the stored key silently do
-nothing in that state — a corrupt profile database degrades the browser rather
-than stopping it. Every call site uses `let _ = store.…` or
-`.unwrap_or_default()`, so **storage errors are swallowed, not surfaced**: a
-failing write looks exactly like a successful one from the UI.
+opened — a corrupt profile database degrades the browser rather than stopping
+it.
+
+Failures are not hidden. Every store call goes through the shell's
+`StorageHealth::check`, which logs the error and keeps the latest one; the
+status bar shows it, in the warning colour, until the user dismisses it. That
+includes failing to open the database at all, so a profile whose history is not
+being saved says so. MCP commands reply with an error — `browser_add_bookmark`
+no longer answers OK for a bookmark it did not save, and `browser_get_history`
+/ `browser_get_bookmarks` no longer answer a failed read with an empty list.
+
+The one exception is address-bar suggestions: they are read every frame while
+typing, so a failure there means no suggestions and is not recorded.
 
 ## Testing
 

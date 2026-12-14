@@ -1129,6 +1129,7 @@ impl TabState {
         store: &Option<ferrox_store::Store>,
         proxy: Option<&str>,
         model: &str,
+        storage: &mut StorageHealth,
     ) {
         // Page lifecycle events from wry
         while let Ok(evt) = self.event_rx.try_recv() {
@@ -1136,7 +1137,10 @@ impl TabState {
                 PageEvent::TitleChanged(title) => {
                     self.page_title = title.clone();
                     if let Some(s) = store {
-                        let _ = s.add_history(&self.current_url, Some(&title));
+                        storage.check(
+                            "save history",
+                            s.add_history(&self.current_url, Some(&title)),
+                        );
                     }
                 }
                 PageEvent::NavStarted(url) => {
@@ -1153,8 +1157,10 @@ impl TabState {
                         } else {
                             Some(self.page_title.as_str())
                         };
-                        let _ = s.add_history(&url, title);
-                        self.is_bookmarked = s.is_bookmarked(&url).unwrap_or(false);
+                        storage.check("save history", s.add_history(&url, title));
+                        self.is_bookmarked = storage
+                            .check("read bookmarks", s.is_bookmarked(&url))
+                            .unwrap_or(false);
                     }
 
                     // Fetch the favicon once per origin — skip if we already have one.
@@ -1206,7 +1212,10 @@ impl TabState {
         // Stage-1 AI: page text arrived → spawn a streaming Claude task
         while let Ok((page, question)) = self.page_text_rx.try_recv() {
             let reply_tx = self.ai_reply_tx.clone();
-            let stored_key = store.as_ref().and_then(|s| s.get_api_key().ok().flatten());
+            let stored_key = store
+                .as_ref()
+                .and_then(|s| storage.check("read the API key", s.get_api_key()))
+                .flatten();
             let proxy = proxy.map(str::to_owned);
             let model = model.to_owned();
             let history = chat_history(&self.ai_chat);
@@ -1332,6 +1341,8 @@ struct BrowserState {
 
     bookmarks_cache: Vec<ferrox_store::Bookmark>,
     bookmarks_dirty: bool,
+    /// Storage failures, shown in the status bar.
+    storage: StorageHealth,
 
     next_tab_id: usize,
     /// `(request id, raw JS result)` — the id is carried by the callback
@@ -1375,7 +1386,11 @@ impl BrowserState {
         window: Arc<winit::window::Window>,
     ) -> Result<Self> {
         let rt = tokio::runtime::Runtime::new()?;
-        let store = open_store_for_profile(&profile.name);
+        let mut storage = StorageHealth::default();
+        let store = storage.check(
+            "open this profile's history and bookmarks; they will not be saved",
+            open_store_for_profile(&profile.name),
+        );
 
         let data_dir = ferrox_config::profile_dir(&profile.name).ok();
         let mut web_ctx = wry::WebContext::new(data_dir);
@@ -1404,6 +1419,7 @@ impl BrowserState {
             group_input: None,
             bookmarks_cache: Vec::new(),
             bookmarks_dirty: true,
+            storage,
             next_tab_id: 1,
             mcp_js_result_tx: mcp_js_tx,
             mcp_js_result_rx: mcp_js_rx,
@@ -1566,7 +1582,7 @@ impl BrowserState {
         let proxy = self.profile.network.proxy.as_deref();
         let model = ai_model(&self.profile);
         for tab in &mut self.tabs {
-            tab.poll(rt, store, proxy, model);
+            tab.poll(rt, store, proxy, model, &mut self.storage);
         }
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
@@ -1693,7 +1709,10 @@ impl BrowserState {
 
     fn refresh_bookmarks(&mut self) {
         if let Some(store) = &self.store {
-            self.bookmarks_cache = store.bookmarks().unwrap_or_default();
+            self.bookmarks_cache = self
+                .storage
+                .check("read bookmarks", store.bookmarks())
+                .unwrap_or_default();
         }
         self.bookmarks_dirty = false;
     }
@@ -1706,13 +1725,20 @@ impl BrowserState {
             Some(self.tab().page_title.clone())
         };
         if let Some(store) = &self.store {
-            if self.tab().is_bookmarked {
-                let _ = store.remove_bookmark(&url);
+            if self.tabs[self.active_tab].is_bookmarked {
+                self.storage
+                    .check("remove the bookmark", store.remove_bookmark(&url));
             } else {
-                let _ = store.add_bookmark(&url, title.as_deref());
+                self.storage.check(
+                    "save the bookmark",
+                    store.add_bookmark(&url, title.as_deref()),
+                );
             }
-            let bookmarked = store.is_bookmarked(&url).unwrap_or(false);
-            self.tab_mut().is_bookmarked = bookmarked;
+            let bookmarked = self
+                .storage
+                .check("read bookmarks", store.is_bookmarked(&url))
+                .unwrap_or(false);
+            self.tabs[self.active_tab].is_bookmarked = bookmarked;
         }
         self.bookmarks_dirty = true;
     }
@@ -1796,42 +1822,69 @@ impl BrowserState {
                 let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
                 let _ = tx.send(BrowserResponse::Ok);
             }
+            // A read that fails is an error to the model, not an empty list it
+            // would take for "no history".
             BrowserCommand::GetHistory { limit } => {
                 let n = limit.unwrap_or(50) as u32;
-                let entries = self
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.recent_history(n).ok())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|e| ferrox_api::HistoryEntry {
-                        url: e.url,
-                        title: e.title,
-                        visited_at: e.visited_at,
-                    })
-                    .collect();
-                let _ = tx.send(BrowserResponse::History(entries));
+                let reply = match &self.store {
+                    None => BrowserResponse::Error(STORE_UNAVAILABLE.into()),
+                    Some(store) => {
+                        match self.storage.check("read history", store.recent_history(n)) {
+                            None => BrowserResponse::Error(
+                                self.storage.error.clone().unwrap_or_default(),
+                            ),
+                            Some(entries) => BrowserResponse::History(
+                                entries
+                                    .into_iter()
+                                    .map(|e| ferrox_api::HistoryEntry {
+                                        url: e.url,
+                                        title: e.title,
+                                        visited_at: e.visited_at,
+                                    })
+                                    .collect(),
+                            ),
+                        }
+                    }
+                };
+                let _ = tx.send(reply);
             }
             BrowserCommand::GetBookmarks => {
-                let entries = self
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.bookmarks().ok())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|b| ferrox_api::BookmarkEntry {
-                        url: b.url,
-                        title: b.title,
-                    })
-                    .collect();
-                let _ = tx.send(BrowserResponse::Bookmarks(entries));
+                let reply = match &self.store {
+                    None => BrowserResponse::Error(STORE_UNAVAILABLE.into()),
+                    Some(store) => match self.storage.check("read bookmarks", store.bookmarks()) {
+                        None => {
+                            BrowserResponse::Error(self.storage.error.clone().unwrap_or_default())
+                        }
+                        Some(bookmarks) => BrowserResponse::Bookmarks(
+                            bookmarks
+                                .into_iter()
+                                .map(|b| ferrox_api::BookmarkEntry {
+                                    url: b.url,
+                                    title: b.title,
+                                })
+                                .collect(),
+                        ),
+                    },
+                };
+                let _ = tx.send(reply);
             }
             BrowserCommand::AddBookmark { url, title } => {
-                if let Some(store) = &self.store {
-                    let _ = store.add_bookmark(&url, Some(&title));
-                    self.bookmarks_dirty = true;
-                }
-                let _ = tx.send(BrowserResponse::Ok);
+                let reply = match &self.store {
+                    None => BrowserResponse::Error(STORE_UNAVAILABLE.into()),
+                    Some(store) => {
+                        self.bookmarks_dirty = true;
+                        match self
+                            .storage
+                            .check("save the bookmark", store.add_bookmark(&url, Some(&title)))
+                        {
+                            Some(()) => BrowserResponse::Ok,
+                            None => BrowserResponse::Error(
+                                self.storage.error.clone().unwrap_or_default(),
+                            ),
+                        }
+                    }
+                };
+                let _ = tx.send(reply);
             }
             BrowserCommand::GetPageText { scope } => {
                 self.inject_js(&content_script(scope), JsTransformer::Content(scope), tx);
@@ -2440,21 +2493,46 @@ impl BrowserState {
 
 // ── Storage helpers ───────────────────────────────────────────────────────────
 
-fn open_store_for_profile(profile_name: &str) -> Option<ferrox_store::Store> {
-    let path = ferrox_config::db_path(profile_name).ok()?;
+/// The profile's storage failures, so a failed write is not mistaken for a
+/// successful one. Each failure is logged; the latest is kept and shown in the
+/// status bar until the user dismisses it.
+#[derive(Debug, Default)]
+struct StorageHealth {
+    error: Option<String>,
+}
+
+impl StorageHealth {
+    /// `result`'s value, or `None` after logging and recording the failure.
+    /// `what` completes "Could not …", e.g. "save history".
+    fn check<T>(&mut self, what: &str, result: anyhow::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                tracing::warn!("storage: could not {what}: {e:#}");
+                self.error = Some(format!("Could not {what}: {e:#}"));
+                None
+            }
+        }
+    }
+}
+
+/// The MCP reply to a history or bookmark command when the profile's database
+/// could not be opened.
+const STORE_UNAVAILABLE: &str =
+    "this profile's storage could not be opened, so history and bookmarks are unavailable";
+
+/// Open the profile's database, creating its directory if need be.
+fn open_store_for_profile(profile_name: &str) -> anyhow::Result<ferrox_store::Store> {
+    use anyhow::Context as _;
+    let path = ferrox_config::db_path(profile_name)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok()?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    match ferrox_store::Store::open(&path) {
-        Ok(s) => {
-            tracing::info!("store opened at {}", path.display());
-            Some(s)
-        }
-        Err(e) => {
-            tracing::warn!("could not open store: {e}");
-            None
-        }
-    }
+    let store = ferrox_store::Store::open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    tracing::info!("store opened at {}", path.display());
+    Ok(store)
 }
 
 // ── Theme engine ──────────────────────────────────────────────────────────────
@@ -2580,6 +2658,8 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
         let suggestions: Vec<ferrox_store::HistoryEntry> = if query.is_empty() {
             Vec::new()
         } else {
+            // Best effort, and run every frame while typing: a failure here
+            // only means no suggestions, and recording it would log each frame.
             state
                 .store
                 .as_ref()
@@ -2845,7 +2925,9 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                                     let key = state.tab().api_key_input.trim().to_string();
                                     if !key.is_empty() {
                                         if let Some(store) = &state.store {
-                                            let _ = store.set_api_key(&key);
+                                            state
+                                                .storage
+                                                .check("save the API key", store.set_api_key(&key));
                                         }
                                         state.tab_mut().api_key_input.clear();
                                     }
@@ -2967,7 +3049,9 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                             }
                             if let Some(url) = remove_url {
                                 if let Some(store) = &state.store {
-                                    let _ = store.remove_bookmark(&url);
+                                    state
+                                        .storage
+                                        .check("remove the bookmark", store.remove_bookmark(&url));
                                 }
                                 if state.tab().current_url == url {
                                     state.tab_mut().is_bookmarked = false;
@@ -2986,6 +3070,15 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
         .exact_height(STATUSBAR_H as f32)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                // A storage failure takes the bar until dismissed: nothing else
+                // tells the user their history or bookmarks are not being saved.
+                if let Some(error) = state.storage.error.clone() {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {error}"));
+                    if ui.small_button("Dismiss").clicked() {
+                        state.storage.error = None;
+                    }
+                    return;
+                }
                 let url = &state.tab().current_url;
                 if url.is_empty() {
                     ui.label("Ready");
@@ -3761,6 +3854,26 @@ mod tests {
     }
 
     // ── JsTransformer ─────────────────────────────────────────────────────────
+
+    // ── Storage health ────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_storage_failure_is_kept_for_the_status_bar() {
+        let mut health = StorageHealth::default();
+        assert_eq!(health.check("save history", Ok(3)), Some(3));
+        assert!(health.error.is_none());
+
+        let failed: anyhow::Result<()> = Err(anyhow::anyhow!("disk full"));
+        assert_eq!(health.check("save history", failed), None);
+        assert_eq!(
+            health.error.as_deref(),
+            Some("Could not save history: disk full")
+        );
+
+        // A later success does not hide the failure; only dismissing does.
+        assert_eq!(health.check("read bookmarks", Ok(())), Some(()));
+        assert!(health.error.is_some());
+    }
 
     // ── Sidebar conversation ──────────────────────────────────────────────────
 
