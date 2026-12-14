@@ -1869,7 +1869,10 @@ impl BrowserState {
     fn session_snapshot(&self) -> ferrox_config::Session {
         let mut session = ferrox_config::Session::default();
         for (i, tab) in self.tabs.iter().enumerate() {
-            let url = tab.pending_url.clone().unwrap_or_else(|| tab.current_url.clone());
+            let url = tab
+                .pending_url
+                .clone()
+                .unwrap_or_else(|| tab.current_url.clone());
             if url.is_empty() || url == "about:blank" {
                 continue;
             }
