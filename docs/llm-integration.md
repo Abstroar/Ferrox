@@ -81,7 +81,7 @@ requires (`mcp.rs:95`).
 |---|---|---|
 | `browser_navigate` | `url` | OK |
 | `browser_get_url` | — | Current URL |
-| `browser_get_page_text` | — | `document.body.innerText` |
+| `browser_get_page_text` | `scope?` (`page` / `main`) | Readable text: `#` headings, `- ` list items, blank lines between blocks. `main` keeps only the main content — see [Page text](#page-text) |
 | `browser_get_page_html` | — | `documentElement.outerHTML` |
 | `browser_list_tabs` | — | JSON array of `{id, url, title, active}` |
 | `browser_new_tab` | `url?` | The new tab's id (no `url` opens the profile homepage) |
@@ -462,6 +462,34 @@ Settling is measured by a `MutationObserver` the first probe installs in each
 document. Attribute changes count, so a page with a running animation or a
 ticking clock never settles; wait for an element or text there instead.
 
+## Page text
+
+`browser_get_page_text` and the sidebar share one page-side script,
+`crates/ferrox-shell/src/content.js`. It walks the rendered DOM rather than
+reading `innerText`, so the result keeps a little structure: `#` to `######`
+headings, `- ` list items, `| `-separated table cells, `[image: alt]` for
+images with alt text, and `<pre>` kept verbatim. Hidden elements, scripts,
+styles, SVG, canvas and frames are skipped.
+
+`scope: "page"` (the default) is everything rendered in the body.
+`scope: "main"` first picks the element holding the main content:
+
+1. A `<main>` or `[role=main]`, or the page's only `<article>`, if it holds a
+   fair share of the text.
+2. Otherwise a Readability-style score: each paragraph-like element's text is
+   credited to its parent and, at half weight, its grandparent; the best
+   container wins once link-heavy ones are discounted.
+
+Within it, navigation, headers, footers, asides, forms and elements whose id
+or class says *nav*, *sidebar*, *cookie* and the like are dropped. When nothing
+stands out — a link aggregator, a landing page — the whole body is used with
+that chrome removed, and the result's first line says so, so the model is never
+told it has an article's text when it does not.
+
+Measured on 2026-12-15: a Rust book chapter goes from 30k to 26k characters
+with the table of contents gone; on Wikipedia `<main>` is already the article,
+so `main` saves little; Hacker News and example.com fall back to the page.
+
 ## Browser → model: the AI sidebar
 
 Toggled with the **AI** toolbar button, per tab. Two panes, AI and Bookmarks.
@@ -471,11 +499,13 @@ The flow is two-stage because page text extraction is itself async — see
 model is `claude-sonnet-4-5`, hardcoded at `crates/ferrox-ai/src/lib.rs:18`,
 with `max_tokens: 1024`.
 
-Page text is truncated to **8,000 bytes** before being sent, stepping back to the
-nearest character boundary (`truncate_on_char_boundary`). It is a crude limit —
-a fixed byte cap rather than token counting — so a long page is cut off mid-
-sentence and the model answers from a partial view without being told. Token-
-aware truncation is on [roadmap.md](roadmap.md).
+The sidebar sends the page's **main content** (`content.js` with
+`scope: "main"` — see [Page text](#page-text)) with its title and URL. It is cut
+to **8,000 estimated tokens** (`MAX_CONTEXT_TOKENS`), at the last paragraph
+break, sentence end or space near the limit, and the system prompt tells the
+model when the page was cut and roughly how much it is missing. Tokens are
+estimated, not counted: about four ASCII characters a token, two for accented
+Latin, Greek or Cyrillic, one for CJK — deliberately on the high side.
 
 Each question is a **fresh, single-turn request**. There is no conversation
 history — asking a follow-up gives the model no memory of the previous answer.
@@ -502,7 +532,7 @@ Stated plainly so it can be reasoned about:
 | Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox, no allowlist. |
 | No confirmation prompts | Every tool executes on arrival. Nothing asks the user. |
 | API key at rest | Plaintext in SQLite. |
-| Page text to Anthropic | Only on explicit sidebar use, but the whole visible page goes. |
+| Page text to Anthropic | Only on explicit sidebar use; the page's main content, up to ~8,000 tokens, with its title and URL. |
 | Cross-profile leakage | None found — isolation is per-directory and per-`WebContext`. |
 
 The practical guidance: **give a model its own profile.** Profile isolation is

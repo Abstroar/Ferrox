@@ -128,8 +128,8 @@ Two stages, because extracting page text is itself asynchronous:
 ```
 user types a question
   └─► TabState::ask_ai()                        lib.rs:321
-        └─► evaluate_script_with_callback("document.body.innerText")
-              └─► callback ─► page_text_tx ─► (page_text, question)
+        └─► evaluate_script_with_callback(content_script(TextScope::Main))
+              └─► callback ─► page_text_tx ─► (PageContext, question)
 
 poll() drains page_text_rx                      lib.rs:403
   └─► rt.spawn(AiClient::ask_stream(...))

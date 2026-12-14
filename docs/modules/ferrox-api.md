@@ -3,7 +3,7 @@
 **The typed vocabulary the MCP server and the browser event loop share.**
 
 A leaf crate: it depends on `tokio`, `serde`, and `serde_json`, and on nothing in
-ferrox. That is the point. It is the smallest crate and the best tested — 34
+ferrox. That is the point. It is the smallest crate and the best tested — 35
 tests, 980 lines.
 
 ## Why it exists
@@ -25,14 +25,16 @@ in isolation. This is the workspace's one hard architectural rule.
 ### Data types
 
 `TabInfo { id, url, title, active }`, `HistoryEntry { url, title, visited_at }`,
-`BookmarkEntry { url, title }`, `ScrollDirection { Up, Down, Top, Bottom }`.
+`BookmarkEntry { url, title }`, `ScrollDirection { Up, Down, Top, Bottom }`,
+`TextScope { Page, Main }` (how much of a page `browser_get_page_text` returns,
+with its wire spelling in `parse()`).
 
 All derive `Serialize`/`Deserialize`/`PartialEq` — they cross the JSON boundary
 to the model and are compared in tests.
 
 ### `BrowserCommand`
 
-Twenty-one variants: `Navigate`, `GetUrl`, `GetPageText`, `GetPageHtml`,
+Twenty-one variants: `Navigate`, `GetUrl`, `GetPageText { scope }`, `GetPageHtml`,
 `ListTabs`, `NewTab`, `CloseTab`, `SwitchTab`, `GoBack`, `GoForward`, `Reload`,
 `ExecuteJs`, `Scroll`, `FindText`, `GetHistory`, `GetBookmarks`, `AddBookmark`,
 `Screenshot { options }`, `Snapshot { limit }`, `Click { target }`,
@@ -142,7 +144,7 @@ the model as MCP errors.
 
 ## Testing
 
-34 tests, all offline, covering send/receive round trips per command shape,
+35 tests, all offline, covering send/receive round trips per command shape,
 `Send + Clone` bounds on the sender, serde round trips for every data type, the
 sender-after-receiver-drop error path, every wording `CapturedImage::describe`
 can produce, snapshot parsing and rendering — including a name that tries to

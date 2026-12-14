@@ -25,7 +25,7 @@ mod mcp;
 use anyhow::Result;
 use ferrox_api::{
     BrowserCommand, BrowserResponse, CaptureOptions, CaptureScope, CommandReceiver, ElementTarget,
-    WaitCondition,
+    TextScope, WaitCondition,
 };
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -75,17 +75,18 @@ enum SidebarTab {
 /// and `action.js` promise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JsTransformer {
-    Text,
     Html,
     Exec,
     Snapshot,
     Action,
+    /// `content.js`'s `{ title, url, scope, text }`, rendered for the model,
+    /// with the scope that was asked for.
+    Content(TextScope),
 }
 
 impl JsTransformer {
     fn apply(self, raw: String) -> BrowserResponse {
         match self {
-            Self::Text => BrowserResponse::Text(decode_js_string(raw)),
             Self::Html => BrowserResponse::Html(decode_js_string(raw)),
             Self::Exec => {
                 let val =
@@ -99,6 +100,13 @@ impl JsTransformer {
                 Ok(snapshot) => BrowserResponse::Snapshot(snapshot),
                 Err(e) => BrowserResponse::Error(format!(
                     "the page did not return a usable snapshot ({e}); it answered: {}",
+                    raw.chars().take(200).collect::<String>(),
+                )),
+            },
+            Self::Content(asked) => match serde_json::from_str::<PageText>(&raw) {
+                Ok(page) => BrowserResponse::Text(page.render(asked)),
+                Err(e) => BrowserResponse::Error(format!(
+                    "the page did not return its text ({e}); it answered: {}",
                     raw.chars().take(200).collect::<String>(),
                 )),
             },
@@ -136,6 +144,72 @@ const ACTION_JS: &str = include_str!("action.js");
 /// literals, and wrapping them here keeps their names out of the page's scope.
 fn page_script(param: &str, arg: &str, body: &str) -> String {
     format!("(function ({param}) {{\n\"use strict\";\n{PAGE_JS}\n{body}\n}})({arg})")
+}
+
+/// The body of the page-text script: readable text, the whole body or only
+/// the main content. Used by `browser_get_page_text` and the AI sidebar.
+const CONTENT_JS: &str = include_str!("content.js");
+
+/// The page-text script for `scope`.
+fn content_script(scope: TextScope) -> String {
+    let scope = match scope {
+        TextScope::Page => "page",
+        TextScope::Main => "main",
+    };
+    page_script(
+        "args",
+        &serde_json::json!({ "scope": scope }).to_string(),
+        CONTENT_JS,
+    )
+}
+
+/// What `content.js` returns. `scope` is what was actually serialised, which
+/// is `"page"` when `"main"` was asked for and nothing stood out as the main
+/// content.
+#[derive(Debug, Default, serde::Deserialize)]
+struct PageText {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    text: String,
+}
+
+impl PageText {
+    /// Whether the text is the main content alone.
+    fn main_only(&self) -> bool {
+        self.scope == "main"
+    }
+
+    /// The tool result. The whole page is the text alone, as it always was;
+    /// asking for the main content gets a first line saying what was left out,
+    /// or that nothing stood out and this is the page with its chrome removed.
+    fn render(&self, asked: TextScope) -> String {
+        match (asked, self.main_only()) {
+            (TextScope::Page, _) => self.text.clone(),
+            (TextScope::Main, true) => format!(
+                "[Main content only: navigation, headers, footers and sidebars left out.]\n\n{}",
+                self.text
+            ),
+            (TextScope::Main, false) => format!(
+                "[No element stood out as the main content, so this is the whole page \
+                 with navigation, headers, footers and sidebars left out.]\n\n{}",
+                self.text
+            ),
+        }
+    }
+
+    fn into_context(self) -> ferrox_ai::PageContext {
+        ferrox_ai::PageContext {
+            main_only: self.main_only(),
+            title: self.title,
+            url: self.url,
+            text: self.text,
+        }
+    }
 }
 
 /// The snapshot script, called with `limit`.
@@ -821,8 +895,8 @@ struct TabState {
     // AI pipeline — two stages:
     //   Stage 1: ask_ai() calls evaluate_script_with_callback(innerText), result → page_text_rx
     //   Stage 2: poll() spawns a tokio task; reply → ai_reply_rx
-    page_text_tx: mpsc::UnboundedSender<(String, String)>, // (page_text, question)
-    page_text_rx: mpsc::UnboundedReceiver<(String, String)>,
+    page_text_tx: mpsc::UnboundedSender<(ferrox_ai::PageContext, String)>, // (page, question)
+    page_text_rx: mpsc::UnboundedReceiver<(ferrox_ai::PageContext, String)>,
     ai_reply_tx: mpsc::UnboundedSender<AiStreamEvent>,
     ai_reply_rx: mpsc::UnboundedReceiver<AiStreamEvent>,
 
@@ -957,9 +1031,14 @@ impl TabState {
         let tx = self.page_text_tx.clone();
         let q = question.clone();
         let _ = self.webview.evaluate_script_with_callback(
-            "document.body?.innerText ?? ''",
+            &content_script(TextScope::Main),
             move |result| {
-                let _ = tx.send((decode_js_string(result), q.clone()));
+                // A page whose script failed still gets its question answered,
+                // just without the page.
+                let page = serde_json::from_str::<PageText>(&result)
+                    .map(PageText::into_context)
+                    .unwrap_or_default();
+                let _ = tx.send((page, q.clone()));
             },
         );
     }
@@ -1048,7 +1127,7 @@ impl TabState {
         }
 
         // Stage-1 AI: page text arrived → spawn a streaming Claude task
-        while let Ok((page_text, question)) = self.page_text_rx.try_recv() {
+        while let Ok((page, question)) = self.page_text_rx.try_recv() {
             let reply_tx = self.ai_reply_tx.clone();
             let stored_key = store.as_ref().and_then(|s| s.get_api_key().ok().flatten());
             let proxy = proxy.map(str::to_owned);
@@ -1061,7 +1140,7 @@ impl TabState {
                     Ok(client) => {
                         let chunk_tx = reply_tx.clone();
                         let result = client
-                            .ask_stream(&page_text, &question, |chunk| {
+                            .ask_stream(Some(&page), &question, |chunk| {
                                 let _ = chunk_tx.send(AiStreamEvent::Chunk(chunk.to_string()));
                             })
                             .await;
@@ -1645,8 +1724,8 @@ impl BrowserState {
                 }
                 let _ = tx.send(BrowserResponse::Ok);
             }
-            BrowserCommand::GetPageText => {
-                self.inject_js("document.body?.innerText ?? ''", JsTransformer::Text, tx);
+            BrowserCommand::GetPageText { scope } => {
+                self.inject_js(&content_script(scope), JsTransformer::Content(scope), tx);
             }
             BrowserCommand::GetPageHtml => {
                 self.inject_js(
@@ -3527,14 +3606,68 @@ mod tests {
 
     // ── JsTransformer ─────────────────────────────────────────────────────────
 
+    /// What `content.js` returns, as WebView2 hands it back: JSON.
+    fn page_text_raw(scope: &str, text: &str) -> String {
+        serde_json::json!({ "title": "T", "url": "https://x.test/", "scope": scope, "text": text })
+            .to_string()
+    }
+
     #[test]
-    fn js_text_is_decoded_from_its_json_encoding() {
-        // WebView2 hands back the JSON encoding of the script result.
-        let raw = serde_json::to_string("line one\nline two").expect("encode");
-        match JsTransformer::Text.apply(raw) {
-            BrowserResponse::Text(t) => assert_eq!(t, "line one\nline two"),
+    fn page_text_for_the_whole_page_is_the_text_alone() {
+        match JsTransformer::Content(TextScope::Page).apply(page_text_raw("page", "# A\n\nb")) {
+            BrowserResponse::Text(t) => assert_eq!(t, "# A\n\nb"),
             other => panic!("expected Text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn page_text_for_the_main_content_says_what_it_left_out() {
+        match JsTransformer::Content(TextScope::Main).apply(page_text_raw("main", "body")) {
+            BrowserResponse::Text(t) => {
+                assert!(t.starts_with("[Main content only"), "got {t:?}");
+                assert!(t.ends_with("\n\nbody"));
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    /// Asked for the main content, the page found none and sent the whole
+    /// body; the model must not be told it got the main content.
+    #[test]
+    fn page_text_says_when_no_main_content_stood_out() {
+        match JsTransformer::Content(TextScope::Main).apply(page_text_raw("page", "body")) {
+            BrowserResponse::Text(t) => {
+                assert!(t.starts_with("[No element stood out"), "got {t:?}")
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn page_text_that_failed_in_the_page_is_an_error() {
+        match JsTransformer::Content(TextScope::Page).apply("null".to_string()) {
+            BrowserResponse::Error(e) => assert!(e.contains("null"), "got {e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn page_text_becomes_sidebar_context_with_its_scope() {
+        let page: PageText = serde_json::from_str(&page_text_raw("main", "body")).expect("parse");
+        let ctx = page.into_context();
+        assert!(ctx.main_only);
+        assert_eq!(
+            (ctx.title.as_str(), ctx.url.as_str(), ctx.text.as_str()),
+            ("T", "https://x.test/", "body")
+        );
+    }
+
+    #[test]
+    fn content_script_carries_its_scope_as_a_json_literal() {
+        let js = content_script(TextScope::Main);
+        assert!(js.starts_with("(function (args) {"), "got {:?}", &js[..30]);
+        assert!(js.ends_with(r#"})({"scope":"main"})"#));
+        assert!(js.contains(CONTENT_JS));
     }
 
     #[test]
@@ -3547,10 +3680,10 @@ mod tests {
     }
 
     #[test]
-    fn js_text_passes_through_a_non_string_result() {
-        match JsTransformer::Text.apply("null".to_string()) {
-            BrowserResponse::Text(t) => assert_eq!(t, "null"),
-            other => panic!("expected Text, got {other:?}"),
+    fn js_html_passes_through_a_non_string_result() {
+        match JsTransformer::Html.apply("null".to_string()) {
+            BrowserResponse::Html(h) => assert_eq!(h, "null"),
+            other => panic!("expected Html, got {other:?}"),
         }
     }
 
@@ -3607,6 +3740,7 @@ mod tests {
             ("action.js", ACTION_JS),
             ("wait.js", WAIT_JS),
             ("element.js", ELEMENT_JS),
+            ("content.js", CONTENT_JS),
         ] {
             let lines = code_lines(src);
             assert!(
@@ -3623,6 +3757,7 @@ mod tests {
             ("action.js", ACTION_JS),
             ("wait.js", WAIT_JS),
             ("element.js", ELEMENT_JS),
+            ("content.js", CONTENT_JS),
         ] {
             let last = code_lines(src).last().copied().unwrap_or_default();
             assert!(
@@ -3905,7 +4040,7 @@ mod tests {
         let (tx_a, rx_a) = oneshot::channel();
         let (tx_b, rx_b) = oneshot::channel();
 
-        let id_a = pending.register(JsTransformer::Text, tx_a);
+        let id_a = pending.register(JsTransformer::Html, tx_a);
         let id_b = pending.register(JsTransformer::Exec, tx_b);
         assert_ne!(id_a, id_b);
 
@@ -3914,7 +4049,7 @@ mod tests {
         pending.complete(id_b, "42".to_string());
         pending.complete(id_a, serde_json::to_string("page text").expect("encode"));
 
-        assert!(matches!(rx_a.blocking_recv(), Ok(BrowserResponse::Text(t)) if t == "page text"));
+        assert!(matches!(rx_a.blocking_recv(), Ok(BrowserResponse::Html(t)) if t == "page text"));
         assert!(
             matches!(rx_b.blocking_recv(), Ok(BrowserResponse::JsResult(v)) if v == serde_json::json!(42))
         );
@@ -3924,7 +4059,7 @@ mod tests {
     fn pending_js_drops_a_result_for_an_unknown_id() {
         let mut pending = PendingJsMap::default();
         let (tx, rx) = oneshot::channel();
-        let id = pending.register(JsTransformer::Text, tx);
+        let id = pending.register(JsTransformer::Html, tx);
 
         pending.complete(id + 999, "\"stray\"".to_string());
 
@@ -3938,12 +4073,12 @@ mod tests {
     fn pending_js_completes_each_id_only_once() {
         let mut pending = PendingJsMap::default();
         let (tx, rx) = oneshot::channel();
-        let id = pending.register(JsTransformer::Text, tx);
+        let id = pending.register(JsTransformer::Html, tx);
 
         pending.complete(id, "\"first\"".to_string());
         pending.complete(id, "\"second\"".to_string()); // duplicate callback
 
-        assert!(matches!(rx.blocking_recv(), Ok(BrowserResponse::Text(t)) if t == "first"));
+        assert!(matches!(rx.blocking_recv(), Ok(BrowserResponse::Html(t)) if t == "first"));
         assert!(pending.entries.is_empty());
     }
 
@@ -3951,7 +4086,7 @@ mod tests {
     fn pending_js_reports_an_injection_failure() {
         let mut pending = PendingJsMap::default();
         let (tx, rx) = oneshot::channel();
-        let id = pending.register(JsTransformer::Text, tx);
+        let id = pending.register(JsTransformer::Html, tx);
 
         pending.fail(id, "script evaluation failed".to_string());
 
@@ -3964,7 +4099,7 @@ mod tests {
     fn pending_js_expiry_releases_a_callback_that_never_fired() {
         let mut pending = PendingJsMap::default();
         let (tx, rx) = oneshot::channel();
-        pending.register(JsTransformer::Text, tx);
+        pending.register(JsTransformer::Html, tx);
 
         pending.expire(Duration::from_secs(30)); // still young
         assert_eq!(pending.entries.len(), 1);

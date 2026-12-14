@@ -101,14 +101,11 @@ impl AiClient {
         Self::new(api_key, proxy)
     }
 
-    /// Ask Claude a question, optionally with page context.
-    ///
-    /// `page_context` — the text content of the current page (can be empty).
-    /// `question`     — the user's question typed in the sidebar.
+    /// Ask Claude a question, optionally about a page.
     ///
     /// Returns the assistant's reply as a plain string.
-    pub async fn ask(&self, page_context: &str, question: &str) -> Result<String> {
-        let system = system_prompt(page_context);
+    pub async fn ask(&self, page: Option<&PageContext>, question: &str) -> Result<String> {
+        let system = system_prompt(page);
         let body = Request {
             model: MODEL,
             max_tokens: 1024,
@@ -155,11 +152,11 @@ impl AiClient {
     /// incremental text delta as it arrives from the API.
     pub async fn ask_stream(
         &self,
-        page_context: &str,
+        page: Option<&PageContext>,
         question: &str,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<()> {
-        let system = system_prompt(page_context);
+        let system = system_prompt(page);
         let body = Request {
             model: MODEL,
             max_tokens: 1024,
@@ -278,38 +275,112 @@ fn parse_event(data: &str) -> Option<SseEvent> {
     }
 }
 
-/// Maximum page text sent as context, in bytes. Keeps requests inside token
-/// limits and bounds cost; see `docs/modules/ferrox-ai.md`.
-const MAX_CONTEXT_BYTES: usize = 8000;
+// ── Page context ──────────────────────────────────────────────────────────────
 
-/// Build the system prompt, optionally injecting truncated page context.
-fn system_prompt(page_context: &str) -> String {
-    if page_context.is_empty() {
-        "You are a helpful browser assistant. Answer the user's questions clearly and concisely."
-            .to_string()
-    } else {
-        format!(
-            "You are a helpful browser assistant. The user is reading a web page.\n\
-             Here is the page content:\n\n{}\n\n\
-             Answer the user's questions about this page clearly and concisely.",
-            truncate_on_char_boundary(page_context, MAX_CONTEXT_BYTES)
-        )
-    }
+/// The page the user is asking about, as the shell extracted it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageContext {
+    pub title: String,
+    pub url: String,
+    /// Readable text, with `#` headings and blank lines between blocks.
+    pub text: String,
+    /// The text is the page's main content only — navigation, headers,
+    /// footers and sidebars left out — rather than the whole page.
+    pub main_only: bool,
 }
 
-/// Truncate to at most `max_bytes`, stepping back to the nearest character
-/// boundary. Slicing a `&str` at an arbitrary byte index panics, and page text
-/// containing emoji or non-Latin scripts routinely puts a multi-byte character
-/// across the limit.
-fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
+/// Most page text sent as context, in *estimated* tokens. Bounds the cost of
+/// every question — the page goes with each one — while leaving room for a long
+/// article; see `docs/modules/ferrox-ai.md`.
+pub const MAX_CONTEXT_TOKENS: usize = 8_000;
+
+/// Estimated tokens in `s`, without a tokenizer. ASCII runs about four
+/// characters a token in English prose and code; two-byte scripts (accented
+/// Latin, Greek, Cyrillic) about two; everything wider — CJK above all — about
+/// one a character. Deliberately on the high side: an overestimate only cuts
+/// a page a little early, an underestimate overspends.
+pub fn estimate_tokens(s: &str) -> usize {
+    let quarters: usize = s
+        .chars()
+        .map(|c| match c.len_utf8() {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        })
+        .sum();
+    quarters.div_ceil(4)
+}
+
+/// `s` cut to at most `budget` estimated tokens, at the last paragraph break,
+/// sentence end or space in the final fifth of the allowance, so the model
+/// is not handed half a word or half a sentence. The cut is always on a
+/// character boundary. Returns the text and whether anything was cut.
+fn truncate_to_tokens(s: &str, budget: usize) -> (&str, bool) {
+    if estimate_tokens(s) <= budget {
+        return (s, false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
+    // The byte offset where the estimate reaches the budget.
+    let mut quarters = 0;
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        quarters += match c.len_utf8() {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        if quarters > budget * 4 {
+            break;
+        }
+        end = i + c.len_utf8();
     }
-    &s[..end]
+    let hard = &s[..end];
+    let floor = end - end / 5;
+    let at = [
+        hard.rfind("\n\n"),
+        hard.rfind(['.', '!', '?', '。'])
+            .map(|i| i + hard[i..].chars().next().map_or(1, char::len_utf8)),
+        hard.rfind(char::is_whitespace),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&i| i >= floor && i > 0);
+    (at.map_or(hard, |i| &hard[..i]).trim_end(), true)
+}
+
+const ASSISTANT: &str = "You are a helpful browser assistant. Answer the user's \
+                         questions clearly and concisely.";
+
+/// The system prompt: the bare assistant instruction, or with a page, the page
+/// itself — cut to [`MAX_CONTEXT_TOKENS`] — and what the model is and is not
+/// seeing of it.
+fn system_prompt(page: Option<&PageContext>) -> String {
+    let Some(page) = page.filter(|p| !p.text.trim().is_empty()) else {
+        return ASSISTANT.to_string();
+    };
+    let (text, cut) = truncate_to_tokens(&page.text, MAX_CONTEXT_TOKENS);
+    let mut prompt = format!(
+        "{ASSISTANT}\n\nThe user is reading this web page.\nTitle: {}\nURL: {}\n",
+        page.title.trim(),
+        page.url.trim(),
+    );
+    if page.main_only {
+        prompt.push_str(
+            "Below is the page's main content; navigation, headers, footers and \
+             sidebars were left out.\n",
+        );
+    }
+    prompt.push_str("\n<page>\n");
+    prompt.push_str(text);
+    prompt.push_str("\n</page>\n");
+    if cut {
+        prompt.push_str(&format!(
+            "\nThe page text was cut off after about {} of an estimated {} tokens. \
+             If the answer may be in the part you cannot see, say so.\n",
+            estimate_tokens(text),
+            estimate_tokens(&page.text),
+        ));
+    }
+    prompt
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -318,38 +389,105 @@ fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn truncate_leaves_short_text_alone() {
-        assert_eq!(truncate_on_char_boundary("hello", 8000), "hello");
+    fn page(text: &str) -> PageContext {
+        PageContext {
+            title: "Title".into(),
+            url: "https://example.com/".into(),
+            text: text.into(),
+            main_only: false,
+        }
     }
 
     #[test]
-    fn truncate_splits_ascii_exactly() {
-        assert_eq!(truncate_on_char_boundary("abcdef", 3), "abc");
+    fn estimates_ascii_at_four_characters_a_token() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens(&"a".repeat(4000)), 1000);
     }
 
     #[test]
-    fn truncate_never_splits_a_character() {
-        // "é" is two bytes: cutting at 1 must step back to 0.
-        assert_eq!(truncate_on_char_boundary("é", 1), "");
-        // Four-byte emoji straddling the limit.
-        let s = format!("{}🦀", "a".repeat(10));
-        let cut = truncate_on_char_boundary(&s, 12);
-        assert_eq!(cut, "a".repeat(10));
-        assert!(s.is_char_boundary(cut.len()));
+    fn estimates_wide_scripts_at_a_token_a_character() {
+        // Two-byte scripts at two characters a token, CJK and emoji at one.
+        assert_eq!(estimate_tokens("éé"), 1);
+        assert_eq!(estimate_tokens("日本語"), 3);
+        assert_eq!(estimate_tokens("🦀🦀"), 2);
+    }
+
+    #[test]
+    fn short_text_is_not_cut() {
+        assert_eq!(truncate_to_tokens("hello", 10), ("hello", false));
+    }
+
+    #[test]
+    fn cuts_at_a_paragraph_break_near_the_limit() {
+        let first = "word ".repeat(90);
+        let text = format!("{}\n\n{}", first.trim(), "more ".repeat(200));
+        let (cut, was_cut) = truncate_to_tokens(&text, 120);
+        assert!(was_cut);
+        assert_eq!(cut, first.trim());
+    }
+
+    #[test]
+    fn cuts_at_a_sentence_end_when_no_paragraph_is_near() {
+        let text = format!("{}. {}", "word ".repeat(95).trim(), "tail ".repeat(200));
+        let (cut, _) = truncate_to_tokens(&text, 120);
+        assert!(
+            cut.ends_with("word."),
+            "got ...{:?}",
+            &cut[cut.len() - 10..]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_a_space_and_never_splits_a_character() {
+        let text = "🦀a ".repeat(500);
+        let (cut, was_cut) = truncate_to_tokens(&text, 100);
+        assert!(was_cut);
+        assert!(estimate_tokens(cut) <= 100);
+        assert!(cut.ends_with('a'), "cut at a space, then trimmed");
+    }
+
+    #[test]
+    fn a_text_with_no_break_is_cut_hard_within_budget() {
+        let text = "日".repeat(1000);
+        let (cut, was_cut) = truncate_to_tokens(&text, 100);
+        assert!(was_cut);
+        assert_eq!(cut.chars().count(), 100);
+    }
+
+    #[test]
+    fn system_prompt_without_a_page_is_the_bare_instruction() {
+        assert_eq!(system_prompt(None), ASSISTANT);
+        assert_eq!(system_prompt(Some(&page("  \n "))), ASSISTANT);
+    }
+
+    #[test]
+    fn system_prompt_names_the_page_and_says_what_was_left_out() {
+        let mut p = page("Body text.");
+        let prompt = system_prompt(Some(&p));
+        assert!(prompt.contains("Title: Title"));
+        assert!(prompt.contains("URL: https://example.com/"));
+        assert!(prompt.contains("<page>\nBody text.\n</page>"));
+        assert!(!prompt.contains("main content"));
+        assert!(!prompt.contains("cut off"));
+
+        p.main_only = true;
+        assert!(system_prompt(Some(&p)).contains("main content"));
+    }
+
+    #[test]
+    fn system_prompt_tells_the_model_when_the_page_was_cut() {
+        let long = "Sentence. ".repeat(MAX_CONTEXT_TOKENS);
+        let prompt = system_prompt(Some(&page(&long)));
+        assert!(prompt.contains("cut off after about"));
+        assert!(estimate_tokens(&prompt) < MAX_CONTEXT_TOKENS + 300);
     }
 
     #[test]
     fn system_prompt_survives_multibyte_page_text() {
-        // Would panic on a raw byte slice at MAX_CONTEXT_BYTES.
-        let page = "🦀".repeat(MAX_CONTEXT_BYTES);
-        let prompt = system_prompt(&page);
+        let prompt = system_prompt(Some(&page(&"🦀".repeat(MAX_CONTEXT_TOKENS * 2))));
         assert!(prompt.contains("browser assistant"));
-    }
-
-    #[test]
-    fn system_prompt_without_context_omits_page_section() {
-        assert!(!system_prompt("").contains("page content"));
     }
 
     // ── SSE parser ────────────────────────────────────────────────────────────
@@ -477,7 +615,7 @@ mod tests {
     #[ignore]
     async fn ask_simple_question() {
         let client = AiClient::from_env(None).unwrap();
-        let reply = client.ask("", "Say 'hello' in one word.").await.unwrap();
+        let reply = client.ask(None, "Say 'hello' in one word.").await.unwrap();
         assert!(!reply.is_empty());
         println!("Claude said: {reply}");
     }

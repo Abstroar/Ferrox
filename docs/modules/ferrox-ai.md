@@ -2,7 +2,7 @@
 
 **Anthropic Messages API client for the AI sidebar.**
 
-459 lines, ~230 of them tests. Depends on `reqwest` and `tokio-stream`; it does
+622 lines, about half of them tests. Depends on `reqwest` and `tokio-stream`; it does
 *not* depend on `ferrox-net`, despite what the old architecture notes claimed —
 it builds its own `reqwest::Client`, with the same `native-tls` stack, so the
 binary links one TLS implementation and trusts the OS certificate store.
@@ -16,16 +16,24 @@ impl AiClient {
     pub fn new(api_key: impl Into<String>, proxy: Option<&str>) -> Result<Self>;
     pub fn from_env(proxy: Option<&str>) -> Result<Self>;   // reads ANTHROPIC_API_KEY
 
-    pub async fn ask(&self, page_context: &str, question: &str) -> Result<String>;
+    pub async fn ask(&self, page: Option<&PageContext>, question: &str) -> Result<String>;
 
     pub async fn ask_stream(
         &self,
-        page_context: &str,
-        question:     &str,
-        on_chunk:     impl FnMut(&str),
+        page:     Option<&PageContext>,
+        question: &str,
+        on_chunk: impl FnMut(&str),
     ) -> Result<()>;
 }
+
+pub struct PageContext { pub title: String, pub url: String, pub text: String, pub main_only: bool }
+
+pub const MAX_CONTEXT_TOKENS: usize = 8_000;
+pub fn estimate_tokens(s: &str) -> usize;
 ```
+
+`PageContext` is what the shell's `content.js` extracted; `main_only` says the
+text is the page's main content rather than the whole page.
 
 `proxy` is the profile's `network.proxy`, threaded through by the shell. A
 machine that only reaches the internet through a proxy would otherwise get a
@@ -45,7 +53,7 @@ unreachable from a running browser. See
 | Model | `claude-sonnet-4-5` | `MODEL` |
 | API version | `2023-06-01` | `VERSION` |
 | Max tokens | 1024 | per request |
-| Context cap | 8000 bytes | `MAX_CONTEXT_BYTES` |
+| Context cap | 8,000 estimated tokens | `MAX_CONTEXT_TOKENS` |
 | Connect timeout | 10 s | `CONNECT_TIMEOUT` |
 | Read timeout | 60 s | `READ_TIMEOUT` |
 
@@ -90,16 +98,21 @@ Built by `system_prompt()`. With no page text it is a bare "helpful browser
 assistant" instruction; with page text, the text is embedded and the model is
 told the user is reading a page.
 
-Truncation goes through `truncate_on_char_boundary`, which steps back from the
-byte limit to the nearest character boundary. A raw `&s[..8000]` panics whenever
-byte 8000 lands inside a multi-byte character — which any page containing an
-emoji or non-Latin script can produce — so this is not defensive padding, it is
-load-bearing.
+With a page, the prompt names its title and URL, says whether the text is the
+main content only, and wraps the text in `<page>` tags.
 
-The cap is nonetheless crude: a fixed byte count, not a token count, applied to
-`innerText` with no attempt to keep the most relevant part. A long article is cut
-mid-sentence and the model is not told. Better context selection is a roadmap
-item.
+The text is cut by `truncate_to_tokens` to `MAX_CONTEXT_TOKENS`. There is no
+tokenizer: `estimate_tokens` counts about four ASCII characters a token, two
+for two-byte scripts (accented Latin, Greek, Cyrillic) and one for anything
+wider, CJK and emoji included. It errs high on purpose — an overestimate cuts a
+page slightly early, an underestimate overspends on every question.
+
+The cut lands on the last paragraph break, then sentence end, then space within
+the final fifth of the allowance, and always on a character boundary: slicing a
+`&str` inside a multi-byte character panics, and any page with an emoji or a
+non-Latin script can put one across the limit. When the page was cut, the
+prompt says so and how much was left out, and asks the model to say when the
+answer may be in the missing part.
 
 ## Conversation state
 
@@ -115,7 +128,7 @@ the sidebar via `AiStreamEvent::Error`.
 
 ## Testing
 
-Fifteen offline unit tests, plus one `#[ignore]`d test that hits the real API
+Twenty-one offline unit tests, plus one `#[ignore]`d test that hits the real API
 (`cargo test -p ferrox-ai -- --ignored`, requires `ANTHROPIC_API_KEY`).
 
 Five cover truncation boundaries and system-prompt construction. The other ten

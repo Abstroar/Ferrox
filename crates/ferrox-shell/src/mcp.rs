@@ -12,7 +12,7 @@
 
 use ferrox_api::{
     BrowserCommand, BrowserResponse, CaptureOptions, CommandSender, ElementTarget, ImageFormat,
-    PageSnapshot, ScrollDirection, WaitCondition,
+    PageSnapshot, ScrollDirection, TextScope, WaitCondition,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -211,8 +211,15 @@ fn catalogue() -> Value {
         ),
         t(
             "browser_get_page_text",
-            "Return the plain-text content of the current page body.",
-            json!({ "type": "object", "properties": {} })
+            "Return the readable text of the active tab: headings marked with #, list \
+             items with -, blank lines between blocks. scope \"page\" (default) is \
+             everything rendered; \"main\" is only the main content, as a reader mode \
+             picks it, with navigation, headers, footers, sidebars and forms left out \
+             - much shorter on most article and documentation pages.",
+            json!({ "type": "object", "properties": {
+                "scope": { "type": "string", "enum": ["page", "main"],
+                           "description": "\"page\" (default) or \"main\"" }
+            } })
         ),
         t(
             "browser_get_page_html",
@@ -641,7 +648,17 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
             url: req_str(args, "url")?,
         },
         "browser_get_url" => BrowserCommand::GetUrl,
-        "browser_get_page_text" => BrowserCommand::GetPageText,
+        "browser_get_page_text" => BrowserCommand::GetPageText {
+            scope: match args["scope"].as_str() {
+                None => TextScope::default(),
+                Some(s) => TextScope::parse(s).ok_or_else(|| {
+                    (
+                        -32602i64,
+                        format!("unknown scope: {s} (expected \"page\" or \"main\")"),
+                    )
+                })?,
+            },
+        },
         "browser_get_page_html" => BrowserCommand::GetPageHtml,
         "browser_list_tabs" => BrowserCommand::ListTabs,
         "browser_new_tab" => BrowserCommand::NewTab {
@@ -925,7 +942,13 @@ async fn resources_read(params: &Value, sender: &CommandSender) -> Result<Value,
     let text = match uri {
         "browser://current-page" => {
             let url = send_text(sender, BrowserCommand::GetUrl).await?;
-            let text = send_text(sender, BrowserCommand::GetPageText).await?;
+            let text = send_text(
+                sender,
+                BrowserCommand::GetPageText {
+                    scope: TextScope::Page,
+                },
+            )
+            .await?;
             json!({ "url": url, "text": text }).to_string()
         }
         "browser://tabs" => send_text(sender, BrowserCommand::ListTabs).await?,
@@ -1111,6 +1134,22 @@ mod tests {
 
     /// Silently substituting PNG would hand back an image the caller cannot
     /// tell apart from the one it asked for.
+    #[test]
+    fn page_text_scope_defaults_to_the_whole_page_and_rejects_unknown_values() {
+        match parse_command("browser_get_page_text", &json!({})) {
+            Ok(BrowserCommand::GetPageText { scope }) => assert_eq!(scope, TextScope::Page),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_command("browser_get_page_text", &json!({ "scope": "main" })) {
+            Ok(BrowserCommand::GetPageText { scope }) => assert_eq!(scope, TextScope::Main),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let err = parse_command("browser_get_page_text", &json!({ "scope": "article" }))
+            .expect_err("should reject");
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("article"), "got {}", err.1);
+    }
+
     #[test]
     fn an_unsupported_image_format_is_rejected_rather_than_defaulted() {
         let err = parse_command("browser_screenshot", &json!({ "format": "webp" }))

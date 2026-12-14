@@ -1053,6 +1053,7 @@ dependencies = [
  "ferrox-net",
  "ferrox-store",
  "image",
+ "serde",
  "serde_json",
  "softbuffer",
  "tokio",

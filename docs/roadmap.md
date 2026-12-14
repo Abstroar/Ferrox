@@ -57,8 +57,6 @@ to load has no signal but to keep asking.
 
 ### Better page context
 
-- Token-aware truncation instead of a flat 8,000-byte cut
-- Readability-style main-content extraction instead of whole-body `innerText`
 - **PDF text** — decide `ferrox-pdf`'s fate (see
   [modules/ferrox-pdf.md](modules/ferrox-pdf.md)). Right now asking Claude about
   an open PDF silently sends no context at all.
@@ -187,6 +185,15 @@ For context on how the current shape came about.
   into view, cropped to the element's box, captioned with its snapshot name.
 - **`browser_wait_for`.** An element visible or gone, text present or gone, or
   the page settled; polled by probe, so it keeps waiting across a navigation.
+- **MCP framing that real clients speak.** The server read only
+  `Content-Length` frames; MCP stdio is one JSON message per line. Both are
+  read now, so Claude Desktop and Claude Code can actually connect.
+- **Readable page text, main content, and a token budget.** `content.js`
+  serialises the page with `#` headings, `- ` list items and blank lines
+  between blocks, and with `scope: "main"` keeps only the main content, the
+  way a reader mode picks it. The sidebar sends the main content, title and
+  URL, cut to ~8,000 *estimated* tokens at a paragraph or sentence, and tells
+  the model when it was cut.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

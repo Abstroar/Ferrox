@@ -25,14 +25,14 @@ rendering, search, and printing, and ferrox does nothing.
 ## Why it has not been deleted
 
 Text extraction is still the cheapest way to get PDF content into an AI prompt.
-The AI sidebar extracts context with `document.body.innerText`, which returns
+The AI sidebar extracts context by walking the page's DOM (`content.js`), which returns
 **nothing useful for a PDF** — the viewer is a plugin surface, not a DOM of the
 document text. So today, asking Claude about an open PDF gives it no page
 context at all, silently.
 
 Wiring this crate back in would fix that: on a PDF navigation, fetch the bytes
 with `ferrox-net`, run `extract_text()`, and use that as the sidebar's context
-instead of `innerText`.
+instead of the DOM text.
 
 ## Decision needed
 

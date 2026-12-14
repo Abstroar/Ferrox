@@ -83,6 +83,28 @@ impl ImageFormat {
     }
 }
 
+/// How much of a page `browser_get_page_text` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextScope {
+    /// Everything rendered in the body.
+    #[default]
+    Page,
+    /// The main content only, as a reader mode picks it: navigation, headers,
+    /// footers, sidebars and forms left out.
+    Main,
+}
+
+impl TextScope {
+    /// Parse the wire spelling used by the `scope` tool argument.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "page" => Some(Self::Page),
+            "main" => Some(Self::Main),
+            _ => None,
+        }
+    }
+}
+
 /// What a screenshot request asks for beyond "capture the page".
 ///
 /// `format` and `max_width` only ever make the result *cheaper*. `max_width`
@@ -491,7 +513,9 @@ pub enum BrowserCommand {
         url: String,
     },
     GetUrl,
-    GetPageText,
+    GetPageText {
+        scope: TextScope,
+    },
     GetPageHtml,
     ListTabs,
     NewTab {
@@ -1221,5 +1245,13 @@ mod tests {
             "Pressed Enter on [e4] searchbox \"Search\".\n\
              Enter submitted the form through [e5] button \"Go\".",
         );
+    }
+
+    #[test]
+    fn text_scope_parses_its_two_spellings_and_nothing_else() {
+        assert_eq!(TextScope::parse("page"), Some(TextScope::Page));
+        assert_eq!(TextScope::parse("main"), Some(TextScope::Main));
+        assert_eq!(TextScope::parse("Main"), None);
+        assert_eq!(TextScope::default(), TextScope::Page);
     }
 }

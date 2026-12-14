@@ -279,13 +279,16 @@ resolves exactly as the actions do.
 `browser_snapshot` is a plain `inject_js` with `JsTransformer::Snapshot`: one
 script, one callback, one `PendingMap` entry.
 
-**Page-side scripts are three files** pulled in with `include_str!`:
+**Page-side scripts are six files** pulled in with `include_str!`:
 
 | File | Const | What |
 |---|---|---|
 | `src/page.js` | `PAGE_JS` | Shared helpers: the ref registry and `refFor`, `visible`, `roleOf`, `nameOf`, `summary`, `describe` |
 | `src/snapshot.js` | `SNAPSHOT_JS` | The snapshot body |
 | `src/action.js` | `ACTION_JS` | The click/hover body — see [Element actions](#element-actions) |
+| `src/wait.js` | `WAIT_JS` | The `browser_wait_for` probe — see [Waiting](#waiting) |
+| `src/element.js` | `ELEMENT_JS` | Element capture's measuring step |
+| `src/content.js` | `CONTENT_JS` | Readable page text, whole page or main content, for `browser_get_page_text` (`JsTransformer::Content`) and the AI sidebar — see [llm-integration.md](../llm-integration.md#page-text) |
 
 Each tool file is a function *body*. `page_script(param, arg, body)` wraps
 `PAGE_JS` and the body in one strict-mode function and calls it:
