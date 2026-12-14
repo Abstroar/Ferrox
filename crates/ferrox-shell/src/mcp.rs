@@ -60,7 +60,7 @@ impl ToolPolicy {
         }
         let allowed = known
             .into_iter()
-            .filter(|name| cfg.allow.as_ref().map_or(true, |a| a.contains(name)))
+            .filter(|name| cfg.allow.as_ref().is_none_or(|a| a.contains(name)))
             .filter(|name| !cfg.deny.contains(name))
             .collect();
         Self {

@@ -8,6 +8,13 @@ original plan: phases 1 and 2 built a real DOM/style/layout/paint pipeline
 (`ferrox-dom`, `ferrox-style`, `ferrox-layout`, `ferrox-render`) and it worked on
 toy pages and broke on real ones. Those four crates were deleted.
 
+The engine sits behind two traits in `ferrox-shell/src/engine.rs` — `Engine`
+(one per profile, makes views) and `PageView` (one per tab: load, URL, scripts,
+navigation, bounds, visibility, capture). WebView2 is the only implementation.
+Nothing else in the shell names `wry`, so moving to another engine — CEF, a
+Chrome driven over the DevTools protocol, WebKit elsewhere — is a second
+implementation of those traits, not a rewrite.
+
 The consequence is that ferrox's entire surface area is *around* the page. That
 is also what makes it a good browser for a model to drive: the model gets a real
 Chromium page with real cookies and a real login session, and ferrox provides the
@@ -110,7 +117,7 @@ repainted every pass.
 ```
 address bar / link click
   └─► TabState::navigate()            lib.rs
-        └─► wry webview.load_url()
+        └─► PageView::load_url()       engine.rs (WebView2 via wry)
               └─► WebView2 fetches and renders — ferrox is not involved
                     └─► with_navigation_handler   ─► PageEvent::NavStarted
                     └─► with_on_page_load_handler ─► PageEvent::NavFinished

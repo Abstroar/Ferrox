@@ -17,7 +17,7 @@ That is the entire public API. It returns when the window closes.
 
 - Owns the winit event loop and the single OS window
 - Rasterises the egui chrome on the CPU and blits it with softbuffer
-- Creates and positions one `wry` WebView2 child window per tab
+- Creates and positions one page view per tab through the page engine (`engine.rs`; WebView2 via `wry`)
 - Holds the tokio runtime that background work runs on
 - Owns `BrowserState`, the whole of a browsing session
 - Hosts the MCP server thread and applies its commands (`mcp.rs`)
@@ -53,6 +53,16 @@ the symbol.
 | Software rasteriser | egui triangles → pixel buffer |
 | Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
 | `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
+
+## Page engine
+
+`engine.rs` is the only file that names `wry`. `BrowserState` holds a
+`Box<dyn Engine>` (made once per profile with its data directory) and each
+`TabState` a `Box<dyn PageView>`; `new_view` in `lib.rs` sizes a view to the
+content area and hands the engine the tab's `PageEvent` sender. The traits'
+contract — main thread only, callbacks later and on that thread, page events to
+the channel — is written at the top of `engine.rs`. `WebView2` implements it
+with `wry` 0.40, and calls into `capture.rs` for screenshots.
 
 `capture.rs` is separate rather than another region of `lib.rs` because it is the
 only Windows-COM code in the workspace, and it should stay easy to find and easy

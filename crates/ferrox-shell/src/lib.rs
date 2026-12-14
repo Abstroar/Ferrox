@@ -3,14 +3,16 @@
 //! This crate:
 //!   - Creates a winit window and runs the event loop
 //!   - Draws the egui browser chrome (tabs, address bar, AI sidebar)
-//!   - Hosts one wry WebView2 child window per tab in the content area
-//!   - Isolates profiles via per-profile wry WebContexts (cookies/cache/localStorage)
+//!   - Shows one page view per tab in the content area, made by the profile's
+//!     page engine (`engine.rs`; WebView2 today), which also isolates profiles'
+//!     cookies, storage and cache
 //!   - Hosts the MCP server thread and applies its commands on the main thread
 //!
 //! # Threading
 //!
-//! Everything that touches a `wry::WebView` runs on the main thread — this is a
-//! hard WebView2 requirement, not a preference. Background work (Claude
+//! Everything that touches a page view runs on the main thread — this is a
+//! hard WebView2 requirement, not a preference, and part of `engine.rs`'s
+//! contract for any engine. Background work (Claude
 //! requests, favicon fetches) happens on the tokio runtime owned by
 //! [`BrowserState`], and results come back over mpsc channels that `poll()`
 //! drains once per frame. The MCP server runs on its own OS thread and reaches
@@ -21,9 +23,11 @@
 
 mod audit;
 mod capture;
+mod engine;
 mod mcp;
 
 use anyhow::Result;
+use engine::{Bounds, Engine, PageView};
 use ferrox_api::{
     BrowserCommand, BrowserResponse, CaptureOptions, CaptureScope, CommandReceiver, ElementTarget,
     TextScope, WaitCondition,
@@ -37,10 +41,6 @@ use winit::{
     event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, NamedKey},
-};
-use wry::{
-    dpi::{LogicalPosition, LogicalSize},
-    PageLoadEvent, Rect, WebViewBuilder,
 };
 
 // ── Layout constants ─────────────────────────────────────────────────────────
@@ -874,7 +874,7 @@ const GROUP_COLORS: &[[u8; 3]] = &[
     [0xe8, 0x1a, 0xa0],
 ];
 
-// ── Events relayed from wry callbacks → main thread ──────────────────────────
+// ── Events relayed from engine callbacks → main thread ────────────────────────
 
 enum PageEvent {
     TitleChanged(String),
@@ -967,9 +967,9 @@ fn chat_history(chat: &[ChatEntry]) -> Vec<ferrox_ai::Turn> {
 // ── Per-tab state ─────────────────────────────────────────────────────────────
 
 struct TabState {
-    /// The wry WebView2 child window for this tab's content area.
-    webview: wry::WebView,
-    /// Receives `PageEvent`s from wry callbacks (title/nav changes).
+    /// The page this tab shows. Which engine renders it is `engine.rs`'s concern.
+    view: Box<dyn PageView>,
+    /// Receives `PageEvent`s from the engine's callbacks (title/nav changes).
     event_rx: mpsc::UnboundedReceiver<PageEvent>,
 
     // AI pipeline — two stages:
@@ -1023,7 +1023,7 @@ struct TabState {
 
 impl TabState {
     fn new(
-        webview: wry::WebView,
+        view: Box<dyn PageView>,
         event_rx: mpsc::UnboundedReceiver<PageEvent>,
         tab_id: String,
     ) -> Self {
@@ -1031,7 +1031,7 @@ impl TabState {
         let (ai_reply_tx, ai_reply_rx) = mpsc::unbounded_channel();
         let (favicon_tx, favicon_rx) = mpsc::unbounded_channel();
         Self {
-            webview,
+            view,
             event_rx,
             page_text_tx,
             page_text_rx,
@@ -1084,32 +1084,29 @@ impl TabState {
     /// what the model is told comes from here. Falls back to `current_url`
     /// before the first navigation, when there is no source yet.
     fn live_url(&self) -> String {
-        match self.webview.url() {
-            Ok(url) if !url.is_empty() => url,
-            _ => self.current_url.clone(),
-        }
+        self.view.url().unwrap_or_else(|| self.current_url.clone())
     }
 
     fn navigate(&mut self, url: String) {
         self.url_input = url.clone();
         self.nav_loading = true;
-        let _ = self.webview.load_url(&url);
+        self.view.load_url(&url);
     }
 
     fn go_back(&mut self) {
         self.nav_loading = true;
-        let _ = self.webview.evaluate_script("history.back()");
+        self.view.go_back();
     }
 
     fn go_forward(&mut self) {
         self.nav_loading = true;
-        let _ = self.webview.evaluate_script("history.forward()");
+        self.view.go_forward();
     }
 
     fn reload(&mut self) {
         if !self.current_url.is_empty() {
             self.nav_loading = true;
-            let _ = self.webview.evaluate_script("location.reload()");
+            self.view.reload();
         }
     }
 
@@ -1125,16 +1122,16 @@ impl TabState {
         });
         let tx = self.page_text_tx.clone();
         let q = question.clone();
-        let _ = self.webview.evaluate_script_with_callback(
+        let _ = self.view.run_script_with_result(
             &content_script(TextScope::Main),
-            move |result| {
+            Box::new(move |result| {
                 // A page whose script failed still gets its question answered,
                 // just without the page.
                 let page = serde_json::from_str::<PageText>(&result)
                     .map(PageText::into_context)
                     .unwrap_or_default();
                 let _ = tx.send((page, q.clone()));
-            },
+            }),
         );
     }
 
@@ -1153,7 +1150,7 @@ impl TabState {
         // Whether anything arrived, and so whether the chrome needs repainting.
         let mut changed = false;
 
-        // Page lifecycle events from wry
+        // Page lifecycle events from the engine
         while let Ok(evt) = self.event_rx.try_recv() {
             changed = true;
             match evt {
@@ -1308,46 +1305,24 @@ impl TabState {
     }
 }
 
-// ── wry WebView construction ──────────────────────────────────────────────────
+// ── Page views ────────────────────────────────────────────────────────────────
 
-/// Build a child WebView with all lifecycle callbacks wired. Returns the WebView
-/// and a receiver that delivers `PageEvent`s on the main thread.
-fn build_webview(
-    window: &Arc<winit::window::Window>,
-    web_ctx: &mut wry::WebContext,
-) -> Result<(wry::WebView, mpsc::UnboundedReceiver<PageEvent>)> {
+/// A new page view sized to the content area, and the receiver its page
+/// events arrive on, on the main thread.
+fn new_view(
+    engine: &mut dyn Engine,
+    window: &winit::window::Window,
+) -> Result<(Box<dyn PageView>, mpsc::UnboundedReceiver<PageEvent>)> {
     let (event_tx, event_rx) = mpsc::unbounded_channel::<PageEvent>();
-
     let size = window.inner_size().to_logical::<u32>(window.scale_factor());
-    let content_h = size.height.saturating_sub(TOP_CHROME + STATUSBAR_H);
-
-    let tx_title = event_tx.clone();
-    let tx_nav = event_tx.clone();
-    let tx_load = event_tx;
-
-    let webview = WebViewBuilder::new_as_child(&**window)
-        .with_bounds(Rect {
-            position: LogicalPosition::new(0u32, TOP_CHROME).into(),
-            size: LogicalSize::new(size.width, content_h).into(),
-        })
-        .with_url("about:blank")
-        .with_web_context(web_ctx)
-        .with_document_title_changed_handler(move |title: String| {
-            let _ = tx_title.send(PageEvent::TitleChanged(title));
-        })
-        .with_navigation_handler(move |url: String| {
-            let _ = tx_nav.send(PageEvent::NavStarted(url));
-            true
-        })
-        .with_on_page_load_handler(move |event, url: String| {
-            if let PageLoadEvent::Finished = event {
-                let _ = tx_load.send(PageEvent::NavFinished(url));
-            }
-        })
-        .build()
-        .map_err(|e| anyhow::anyhow!("WebView build failed: {e}"))?;
-
-    Ok((webview, event_rx))
+    let bounds = Bounds {
+        x: 0,
+        y: TOP_CHROME,
+        width: size.width,
+        height: size.height.saturating_sub(TOP_CHROME + STATUSBAR_H),
+    };
+    let view = engine.new_view(window, bounds, event_tx)?;
+    Ok((view, event_rx))
 }
 
 // ── Browser state ─────────────────────────────────────────────────────────────
@@ -1356,8 +1331,8 @@ struct BrowserState {
     rt: tokio::runtime::Runtime,
     store: Option<ferrox_store::Store>,
     profile: ferrox_config::ProfileConfig,
-    /// One WebContext per profile — provides isolated cookies/cache/localStorage.
-    web_context: wry::WebContext,
+    /// Makes this profile's page views; owns its cookies, storage and cache.
+    engine: Box<dyn Engine>,
     /// Kept so new_tab() can create WebView children.
     window: Arc<winit::window::Window>,
 
@@ -1456,21 +1431,21 @@ impl BrowserState {
         }
 
         let data_dir = ferrox_config::profile_dir(&profile.name).ok();
-        let mut web_ctx = wry::WebContext::new(data_dir);
+        let mut engine: Box<dyn Engine> = Box::new(engine::WebView2::new(data_dir));
 
-        let (webview, event_rx) = build_webview(&window, &mut web_ctx)?;
+        let (view, event_rx) = new_view(engine.as_mut(), &window)?;
         let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
         let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
         let (wait_tx, wait_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (element_tx, element_rx) = mpsc::unbounded_channel::<(u64, ElementShotEvent)>();
-        let initial_tab = TabState::new(webview, event_rx, "tab-0".to_string());
+        let initial_tab = TabState::new(view, event_rx, "tab-0".to_string());
 
         let state = Self {
             rt,
             store,
             profile,
-            web_context: web_ctx,
+            engine,
             window,
             tabs: vec![initial_tab],
             active_tab: 0,
@@ -1493,8 +1468,8 @@ impl BrowserState {
             mcp_capture_tx: mcp_cap_tx,
             mcp_capture_rx: mcp_cap_rx,
             mcp_pending_capture: PendingCaptureMap::default(),
-            full_page_tx: full_page_tx,
-            full_page_rx: full_page_rx,
+            full_page_tx,
+            full_page_rx,
             full_page: None,
             next_full_page_id: 0,
             element_tx,
@@ -1523,7 +1498,7 @@ impl BrowserState {
     /// `url` navigates the new tab there. `None` falls back to the profile's
     /// `startup.homepage`, and leaves the tab blank when none is configured.
     fn new_tab(&mut self, url: Option<String>) {
-        let (webview, event_rx) = match build_webview(&self.window, &mut self.web_context) {
+        let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window) {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::error!("new tab: WebView creation failed: {e:#}");
@@ -1532,8 +1507,8 @@ impl BrowserState {
         };
         let tab_id = format!("tab-{}", self.next_tab_id);
         self.next_tab_id += 1;
-        let _ = self.tabs[self.active_tab].webview.set_visible(false);
-        self.tabs.push(TabState::new(webview, event_rx, tab_id));
+        self.tabs[self.active_tab].view.set_visible(false);
+        self.tabs.push(TabState::new(view, event_rx, tab_id));
         self.active_tab = self.tabs.len() - 1;
 
         if let Some(target) = url.or_else(|| self.homepage_url()) {
@@ -1584,7 +1559,7 @@ impl BrowserState {
             }
         }
         let was_active = idx == self.active_tab;
-        let _ = self.tabs[idx].webview.set_visible(false);
+        self.tabs[idx].view.set_visible(false);
         self.tabs.remove(idx);
         if idx < self.active_tab || self.active_tab >= self.tabs.len() {
             self.active_tab = self.active_tab.saturating_sub(1);
@@ -1592,8 +1567,8 @@ impl BrowserState {
         if was_active {
             let active = self.active_tab;
             self.apply_webview_bounds(active, self.sidebar_width_for(active));
-            let _ = self.tabs[active].webview.set_visible(true);
-            let _ = self.tabs[active].webview.focus();
+            self.tabs[active].view.set_visible(true);
+            self.tabs[active].view.focus();
         }
     }
 
@@ -1601,11 +1576,11 @@ impl BrowserState {
         if new_idx == self.active_tab {
             return;
         }
-        let _ = self.tabs[self.active_tab].webview.set_visible(false);
+        self.tabs[self.active_tab].view.set_visible(false);
         self.active_tab = new_idx;
         self.apply_webview_bounds(new_idx, self.sidebar_width_for(new_idx));
-        let _ = self.tabs[self.active_tab].webview.set_visible(true);
-        let _ = self.tabs[self.active_tab].webview.focus();
+        self.tabs[self.active_tab].view.set_visible(true);
+        self.tabs[self.active_tab].view.focus();
     }
 
     /// Logical size of the content area a WebView fills: the window, less the
@@ -1637,9 +1612,11 @@ impl BrowserState {
     /// this: the capture wants the same rectangle, temporarily grown to the
     /// document's height. Everything else passes the content height.
     fn set_webview_bounds(&self, tab_idx: usize, width: u32, height: u32) {
-        let _ = self.tabs[tab_idx].webview.set_bounds(Rect {
-            position: LogicalPosition::new(0u32, TOP_CHROME).into(),
-            size: LogicalSize::new(width, height).into(),
+        self.tabs[tab_idx].view.set_bounds(Bounds {
+            x: 0,
+            y: TOP_CHROME,
+            width,
+            height,
         });
     }
 
@@ -1719,7 +1696,7 @@ impl BrowserState {
         }
         let escaped = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
         let js = format!("window.find({escaped}, false, {backward}, true)");
-        let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
+        self.tabs[self.active_tab].view.run_script(&js);
     }
 
     fn ask_ai(&mut self, question: String) {
@@ -1922,14 +1899,14 @@ impl BrowserState {
                         "window.scrollTo(0, document.body.scrollHeight)".to_string()
                     }
                 };
-                let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
+                self.tabs[self.active_tab].view.run_script(&js);
                 let _ = tx.send(BrowserResponse::Ok);
             }
             BrowserCommand::FindText { query } => {
                 let escaped =
                     serde_json::to_string(&query).unwrap_or_else(|_| format!("\"{}\"", query));
                 let js = format!("window.find({})", escaped);
-                let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
+                self.tabs[self.active_tab].view.run_script(&js);
                 let _ = tx.send(BrowserResponse::Ok);
             }
             // A read that fails is an error to the model, not an empty list it
@@ -2073,9 +2050,11 @@ impl BrowserState {
     fn capture_viewport(&mut self, options: CaptureOptions, tx: oneshot::Sender<BrowserResponse>) {
         let id = self.mcp_pending_capture.register(options, tx);
         let cap_tx = self.mcp_capture_tx.clone();
-        capture::capture_png(&self.tabs[self.active_tab].webview, move |result| {
-            let _ = cap_tx.send((id, result));
-        });
+        self.tabs[self.active_tab]
+            .view
+            .capture_png(Box::new(move |result| {
+                let _ = cap_tx.send((id, result));
+            }));
     }
 
     // -- Full-page capture ----------------------------------------------------
@@ -2197,9 +2176,7 @@ impl BrowserState {
 
         // To the top, so a truncated capture really is of the top. Harmless when
         // the whole document fits, since then there is nowhere to scroll.
-        let _ = self.tabs[idx]
-            .webview
-            .evaluate_script("window.scrollTo(0, 0)");
+        self.tabs[idx].view.run_script("window.scrollTo(0, 0)");
 
         let now = Instant::now();
         if let Some(job) = self.full_page.as_mut() {
@@ -2288,9 +2265,9 @@ impl BrowserState {
         };
 
         let tx = self.full_page_tx.clone();
-        capture::capture_png(&self.tabs[idx].webview, move |result| {
+        self.tabs[idx].view.capture_png(Box::new(move |result| {
             let _ = tx.send((id, FullPageEvent::Captured(result)));
-        });
+        }));
     }
 
     /// End the job however it ended: put the page back, then answer.
@@ -2318,9 +2295,9 @@ impl BrowserState {
             // makes the page re-anchor its scroll to whatever was mid-view, so a
             // capture that started at the top ends up halfway down the document
             // unless it is put back explicitly.
-            let _ = self.tabs[idx]
-                .webview
-                .evaluate_script(&format!("window.scrollTo(0, {})", job.scroll_y));
+            self.tabs[idx]
+                .view
+                .run_script(&format!("window.scrollTo(0, {})", job.scroll_y));
         }
 
         let sized = result.and_then(|png| capture::fit(&png, &job.options, job.scope));
@@ -2347,12 +2324,12 @@ impl BrowserState {
             .ok_or("the tab was closed mid-capture")?;
         let id = job.id;
         let tx = self.full_page_tx.clone();
-        self.tabs[idx]
-            .webview
-            .evaluate_script_with_callback(js, move |raw| {
+        self.tabs[idx].view.run_script_with_result(
+            js,
+            Box::new(move |raw| {
                 let _ = tx.send((id, wrap(raw)));
-            })
-            .map_err(|e| format!("script evaluation failed: {e}"))
+            }),
+        )
     }
 
     // -- Element capture ------------------------------------------------------
@@ -2367,16 +2344,14 @@ impl BrowserState {
         let id = self.next_element_shot_id;
         self.next_element_shot_id += 1;
         let ev_tx = self.element_tx.clone();
-        let sent = self.tab().webview.evaluate_script_with_callback(
+        let sent = self.tab().view.run_script_with_result(
             &element_capture_script(target),
-            move |raw| {
+            Box::new(move |raw| {
                 let _ = ev_tx.send((id, ElementShotEvent::Measured(raw)));
-            },
+            }),
         );
         if let Err(e) = sent {
-            let _ = tx.send(BrowserResponse::Error(format!(
-                "script evaluation failed: {e}"
-            )));
+            let _ = tx.send(BrowserResponse::Error(e));
             return;
         }
         self.element_shots.push(ElementShotJob {
@@ -2458,9 +2433,9 @@ impl BrowserState {
         };
         let (id, ev_tx) = (job.id, self.element_tx.clone());
         self.element_shots[i].stage = ElementShotStage::Capturing { measure };
-        capture::capture_png(&self.tabs[idx].webview, move |result| {
+        self.tabs[idx].view.capture_png(Box::new(move |result| {
             let _ = ev_tx.send((id, ElementShotEvent::Captured(result)));
-        });
+        }));
     }
 
     /// End job `i` with an error.
@@ -2548,17 +2523,15 @@ impl BrowserState {
                 }
                 WaitAction::Probe => {
                     let (id, tx) = (job.id, self.wait_tx.clone());
-                    let sent = self.tabs[idx].webview.evaluate_script_with_callback(
+                    let sent = self.tabs[idx].view.run_script_with_result(
                         &job.script,
-                        move |raw| {
+                        Box::new(move |raw| {
                             let _ = tx.send((id, raw));
-                        },
+                        }),
                     );
                     if let Err(e) = sent {
                         let job = self.waits.swap_remove(i);
-                        let _ = job.reply.send(BrowserResponse::Error(format!(
-                            "script evaluation failed: {e}"
-                        )));
+                        let _ = job.reply.send(BrowserResponse::Error(e));
                         continue;
                     }
                     self.waits[i].probe = WaitProbe::InFlight(now);
@@ -2589,14 +2562,13 @@ impl BrowserState {
     ) {
         let id = self.mcp_pending_js.register(transformer, tx);
         let js_tx = self.mcp_js_result_tx.clone();
-        if let Err(e) = self.tabs[self.active_tab]
-            .webview
-            .evaluate_script_with_callback(js, move |raw| {
+        if let Err(e) = self.tabs[self.active_tab].view.run_script_with_result(
+            js,
+            Box::new(move |raw| {
                 let _ = js_tx.send((id, raw));
-            })
-        {
-            self.mcp_pending_js
-                .fail(id, format!("script evaluation failed: {e}"));
+            }),
+        ) {
+            self.mcp_pending_js.fail(id, e);
         }
     }
 }

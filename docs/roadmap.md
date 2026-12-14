@@ -189,6 +189,8 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
+  WebView2 the one implementation, so a future engine is an addition.
 - **History pruning.** Visits older than `history.keep_days` (90) are deleted
   when a profile opens.
 - **Tab closing fixed.** Closing a background tab no longer leaves two pages
