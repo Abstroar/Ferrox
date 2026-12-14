@@ -2,7 +2,7 @@
 
 **HTTP client for requests the browser makes itself.**
 
-232 lines. A leaf crate wrapping `reqwest`.
+319 lines. A leaf crate wrapping `reqwest`.
 
 ## What it is not
 
@@ -26,7 +26,11 @@ The origin check means one fetch per site, not one per navigation.
 ## API
 
 ```rust
-let client = NetClient::new()?;
+let client = NetClient::new()?;                     // default options
+let client = NetClient::with_options(&NetOptions {  // or explicit ones
+    proxy: Some("http://proxy.corp:8080".into()),
+    ..Default::default()
+})?;
 let resp = client.fetch("https://example.com").await?;
 
 resp.url                  // url::Url
@@ -41,16 +45,19 @@ resp.etag / .last_modified / .max_age / .content_disposition
 derived from the `Content-Type` header.
 
 Client configuration: OS certificate store via `native-tls`, gzip and brotli, and
-a `ferrox/0.1` user agent.
+a `ferrox/0.1` user agent. `ferrox-ai` builds its own client but uses the same
+TLS stack, so one binary links one.
 
-> Note the inconsistency: `ferrox-net` uses `native-tls` while `ferrox-ai` builds
-> its own client with `use_rustls_tls()`. Both work; the split is unintentional
-> and means two TLS stacks are linked into one binary. Pick one — this is a
-> roadmap item.
+`NetOptions` carries the tunables:
 
-There is **no timeout configured**, so a request to an unresponsive host can hang
-until reqwest's OS-level default gives up. For favicon fetching that leaks a
-task; for anything user-facing it would be a hang.
+| Field | Default | |
+|---|---|---|
+| `proxy` | `None` | From the profile's `network.proxy`; applied to http and https. A blank string is ignored, an unparseable one is an error. |
+| `timeout` | 15 s | Whole request, headers and body. |
+| `connect_timeout` | 5 s | TCP + TLS handshake. |
+
+Both timeouts matter: with none configured, a favicon fetch from an unresponsive
+host held a task until the OS-level default expired.
 
 ## Unused surface
 
@@ -72,8 +79,8 @@ finished and is no longer needed. See
 
 ## Testing
 
-One test, `#[ignore]`d because it hits the real network
-(`cargo test -p ferrox-net -- --ignored`).
+Five offline tests: the default options, client construction with a valid, blank,
+and unparseable proxy, and `parse_max_age`. One further test is `#[ignore]`d
+because it hits the real network (`cargo test -p ferrox-net -- --ignored`).
 
-`parse_max_age` — a pure string parser over `Cache-Control` — is testable with no
-network at all and is untested. `fetch_file` could be tested against a temp file.
+`fetch_file` could be tested against a temp file, and is not.

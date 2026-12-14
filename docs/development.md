@@ -20,7 +20,7 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 31 tests, all offline
+cargo test --workspace             # 170 tests, all offline
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -38,6 +38,10 @@ pulls the WebView2 bindings.
 |---|---|
 | `ANTHROPIC_API_KEY` | Fallback Claude key. The profile's stored key wins if set. |
 | `RUST_LOG` | Log filter. Default `ferrox=info`. |
+
+Outbound HTTP — favicons and Claude requests — goes through the profile's
+`network.proxy` setting, not through `HTTP_PROXY`. Page loads take their proxy
+from Windows, because WebView2 fetches them.
 
 ## Where a profile lives
 
@@ -64,6 +68,8 @@ These are the rules the code actually follows. Where it does not, it is noted.
   softbuffer setup path in `ferrox-shell::run`, where `expect()` is used for
   unrecoverable startup failures, and `NetClient::default()`, which is never
   called. Worth cleaning up.
+- **One TLS stack.** `native-tls`, so ferrox trusts the OS certificate store.
+  `ferrox-ai` used to build a `rustls` client; both crates now use the same one.
 - **Unit tests live beside the code** in `#[cfg(test)] mod tests`. No
   `tests/` directory yet.
 - **Never touch a `wry::WebView` off the main thread.** The hard one. WebView2
@@ -84,26 +90,35 @@ Four edits, in order — see
 4. `ferrox-shell/src/lib.rs` — a `dispatch_command` arm
 
 If the tool needs a value out of the page, it must go through the JS-injection
-path (queue on `mcp_pending_js`, complete from `poll()`), not a direct return.
+path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-31 offline tests, unevenly distributed:
+170 offline tests, unevenly distributed:
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-api` | 14 | Good |
-| `ferrox-config` | 9 | Good for pure logic; no filesystem tests |
-| `ferrox-ai` | 5 | Truncation and prompt building; SSE parser untested |
+| `ferrox-shell` | 105 | URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-api` | 32 | Good |
+| `ferrox-ai` | 15 | Truncation, prompt building, SSE parser |
+| `ferrox-config` | 10 | Good for pure logic; no filesystem tests |
+| `ferrox-net` | 5 | Client options; one `#[ignore]`d network test |
 | `ferrox-store` | 2 | Thin |
 | `ferrox-pdf` | 1 | Rejects invalid input; no fixture PDF |
-| `ferrox-net` | 0 | One `#[ignore]`d network test |
-| **`ferrox-shell`** | **0** | **1,700 lines, none** |
 
-The shell is hard to test because most of it needs a window, but not all of it
-does: `normalise_url`, `page_origin`, `build_visuals`, `JsTransformer::apply`,
-and `resolve_startup_profile` are pure functions sitting in an untested file.
-That is the place to start.
+Most of `ferrox-shell` still cannot be tested — it holds a `wry::WebView` and
+needs a window and an event loop. What is testable is anything reachable without
+one, and that is what the 56 cover: `normalise_url`, `page_origin`,
+`build_visuals`, `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
+the MCP catalogue and content blocks, and `capture::fit`. When you add logic
+here, the way to make it testable is to split the decision out of the event
+handler, as `choose_startup` and `handle_escape` are — or out of the platform,
+as `capture::fit` is from the COM call that feeds it.
+
+Still untested anywhere: everything touching the filesystem in `ferrox-config`
+(`create_profile`, `list_profiles`, the session round trip), which needs a
+temp-directory fixture, since the path helpers read the real `dirs::data_dir()`
+with no override.
 
 ## Debugging
 
@@ -134,6 +149,5 @@ ferrox/
 └── README.md
 ```
 
-`Cargo.lock` is currently git-ignored. For a binary crate it should be
-committed — that is what makes a build reproducible. See
-[roadmap.md](roadmap.md).
+`Cargo.lock` is committed. ferrox ships a binary, so the lock file is what makes
+a build of a given commit reproducible.

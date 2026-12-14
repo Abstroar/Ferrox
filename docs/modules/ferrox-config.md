@@ -2,7 +2,7 @@
 
 **Profile directories, TOML configuration, and session persistence.**
 
-458 lines. Depends on `serde`, `toml`, `dirs`, `thiserror`. Nominally sits above
+467 lines. Depends on `serde`, `toml`, `dirs`, `thiserror`. Nominally sits above
 `ferrox-store` in the dependency order, but has no code dependency on it — it
 only computes the path where the store's database should live.
 
@@ -52,10 +52,9 @@ name = "work"
 created_at = 1750000000
 
 [theme]
-primary_color    = "#1a73e8"
-background       = "#f1f3f4"
-text_color       = "#202124"
-toolbar_position = "top"
+primary_color = "#1a73e8"
+background    = "#f1f3f4"
+text_color    = "#202124"
 
 [network]
 # proxy = "http://proxy.corp:8080"
@@ -66,30 +65,29 @@ restore_tabs = false
 ```
 
 Every field is `#[serde(default)]`, so a hand-written file may contain nothing
-but `name` and still load.
+but `name` and still load. Unknown keys are ignored, so a file written before
+`toolbar_position` was removed still loads.
 
-### Most of this file does nothing
+### What each setting does
 
-This is the important thing to know about `ferrox-config`, and it is not obvious
-from reading the struct definitions. Of the eight settings above, **two have any
-effect**:
+Every setting in this file is read by something. That was not true until
+recently — four of them parsed, validated, and changed nothing, which is the
+worst kind of configuration bug because there is no error to notice.
 
 | Setting | Effect |
 |---|---|
-| `theme.primary_color` | **Live.** Selection, active and hover widget fills. |
-| `theme.background` | **Live.** Panel and window fill; its luminance also picks the light or dark egui base. |
-| `startup.restore_tabs` | **Live.** Gates session save and restore. |
-| `theme.text_color` | **Inert.** `text_rgb()` is never called; `build_visuals` does not set text colour. |
-| `theme.toolbar_position` | **Inert.** Parsed, validated, ignored — the toolbar is a hardcoded `TopBottomPanel::top`. |
-| `network.proxy` | **Inert.** Never read. No HTTP client in ferrox is configured from it. |
-| `startup.homepage` | **Inert.** Never read. New tabs open `about:blank`. |
+| `theme.primary_color` | Selection, active and hover widget fills. |
+| `theme.background` | Panel and window fill; its luminance also picks the light or dark egui base. |
+| `theme.text_color` | Chrome text, via `Visuals::override_text_color` — **when it is legible on `background`**, see below. |
+| `network.proxy` | Proxy for the HTTP requests ferrox makes itself: favicons (`ferrox-net`) and Claude API calls (`ferrox-ai`). Not page loads — WebView2 fetches those and takes its proxy from Windows. |
+| `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input. Empty leaves tabs blank. |
+| `startup.restore_tabs` | Gates session save and restore. |
 | `created_at` | Recorded, never displayed. |
 
-A user editing `toolbar_position = "left"` or setting a proxy gets a file that
-parses cleanly, validates, and changes nothing — the worst kind of configuration
-bug, because there is no error to notice. Wiring these up (or removing them) is a
-roadmap item; the inventory is in
-[`_internal/dead-code.md`](../_internal/dead-code.md).
+`theme.toolbar_position` used to sit here with three placements — `top`,
+`bottom`, `left` — against a toolbar hardcoded to the top. It has been deleted
+rather than implemented: offering a choice that does nothing is worse than not
+offering it.
 
 ## Sessions
 
@@ -110,7 +108,7 @@ only on a clean window close — a crash or a kill loses the session.
 
 ## Theme application
 
-`ferrox-shell::build_visuals` (`lib.rs:787`) converts `ThemeConfig` into
+`ferrox-shell::build_visuals` (`lib.rs:915`) converts `ThemeConfig` into
 `egui::Visuals`: it computes the background's perceptual luminance
 (`0.299r + 0.587g + 0.114b`), picks `Visuals::light()` or `Visuals::dark()` above
 or below 128, then overrides panel fill, window fill, selection, and the active
@@ -119,11 +117,17 @@ and hovered widget fills. It runs on **every frame**, from the top of
 config at runtime, which nothing can. There is no settings UI; `config.toml` is
 edited by hand and read once at startup.
 
+`text_color` is applied last, and only when its luminance differs from the
+background's by at least 64. Someone who darkens `background` and leaves
+`text_color` at its near-black default would otherwise get black text on a black
+chrome, with no way to fix it from inside the app — there being no settings UI.
+Below the threshold, egui's own light/dark text wins.
+
 ## Testing
 
-Nine tests: config round trip, hex parsing (6-digit, 3-digit, invalid), name
-validation both ways, theme RGB conversion, `toolbar_position` serde, and
-optional proxy parsing.
+Ten tests: config round trip, hex parsing (6-digit, 3-digit, invalid), name
+validation both ways, theme RGB conversion, unknown keys being ignored, homepage
+parsing, and optional proxy parsing.
 
 Good coverage of the pure logic. Untested: everything that touches the
 filesystem — `create_profile`, `delete_profile`, `list_profiles`, and the session

@@ -32,11 +32,11 @@ planned. Every claim in these files was checked against the source.
 | Module | Role | State |
 |---|---|---|
 | [ferrox (binary)](modules/ferrox-bin.md) | Entry point, CLI flags, MCP installer | Stable |
-| [ferrox-shell](modules/ferrox-shell.md) | Window, event loop, chrome, WebViews, MCP host | Working, largest and least tested |
+| [ferrox-shell](modules/ferrox-shell.md) | Window, event loop, chrome, WebViews, MCP host | Working, largest, thinly tested |
 | [ferrox-api](modules/ferrox-api.md) | Typed command bus between MCP and the event loop | Stable, well tested |
 | [ferrox-ai](modules/ferrox-ai.md) | Claude Messages API client, SSE streaming | Working |
 | [ferrox-store](modules/ferrox-store.md) | Per-profile SQLite: history, bookmarks, settings | Working, partly unused |
-| [ferrox-config](modules/ferrox-config.md) | Profile directories, TOML config, sessions | Working, partly inert |
+| [ferrox-config](modules/ferrox-config.md) | Profile directories, TOML config, sessions | Working; every setting is applied |
 | [ferrox-net](modules/ferrox-net.md) | HTTP for non-page requests (favicons) | Working, mostly unused |
 | [ferrox-pdf](modules/ferrox-pdf.md) | PDF text extraction | Dormant — nothing depends on it |
 

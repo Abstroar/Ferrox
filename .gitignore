@@ -1,6 +1,8 @@
 /target
 /dist
-Cargo.lock
+
+# Cargo.lock is committed on purpose — ferrox ships a binary, and the lock file
+# is what makes a build of a given commit reproducible.
 
 # Environment — never commit your API key
 .env

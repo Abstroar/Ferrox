@@ -28,5 +28,21 @@ ferrox-config = { path = "../ferrox-config" }
 ferrox-api    = { path = "../ferrox-api" }
 ferrox-net    = { path = "../ferrox-net" }
 
-# image: decode fetched favicons (ico/png) into RGBA pixels for the tab strip
-image         = { version = "0.25", default-features = false, features = ["ico", "png"] }
+# image: decodes fetched favicons (ico/png) into RGBA pixels for the tab strip,
+# and resizes/re-encodes screenshots to fit the capture budget. `jpeg` is there
+# for the cheap-screenshot path, not for decoding anything.
+image         = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg"] }
+
+# base64: encodes captured PNGs for the MCP image content block. Nothing else
+# in ferrox is base64 — this is purely a transport-boundary concern.
+base64        = "0.22"
+
+# Screenshots reach past wry to WebView2's own CapturePreview, which wry 0.40
+# does not wrap. Versions track wry's, so there is one copy of each in the tree.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.30"
+windows      = { version = "0.56", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+] }

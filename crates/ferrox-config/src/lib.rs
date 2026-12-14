@@ -34,22 +34,13 @@ pub enum ConfigError {
 
 // ── Theme ──────────────────────────────────────────────────────────────────────
 
-/// Toolbar placement relative to the viewport.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolbarPosition {
-    Top,
-    Bottom,
-    Left,
-}
-
-impl Default for ToolbarPosition {
-    fn default() -> Self {
-        Self::Top
-    }
-}
-
 /// Visual theme settings for the browser chrome.
+///
+/// Every field here is read by `ferrox-shell::build_visuals` on each frame.
+/// There is deliberately no `toolbar_position`: it parsed and validated three
+/// placements while the toolbar stayed a hardcoded top panel, which is a worse
+/// failure than not offering the setting at all. Unknown keys in `config.toml`
+/// are ignored, so files that still carry one keep loading.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThemeConfig {
     /// Accent color used for active tabs, buttons, and highlights. Hex `#rrggbb`.
@@ -60,13 +51,10 @@ pub struct ThemeConfig {
     #[serde(default = "default_background")]
     pub background: String,
 
-    /// Text color in the chrome. Hex `#rrggbb`.
+    /// Text color in the chrome. Hex `#rrggbb`. Ignored when it would be
+    /// unreadable against `background` — see `build_visuals`.
     #[serde(default = "default_text_color")]
     pub text_color: String,
-
-    /// Where to place the navigation toolbar.
-    #[serde(default)]
-    pub toolbar_position: ToolbarPosition,
 }
 
 fn default_primary_color() -> String { "#1a73e8".to_string() }
@@ -76,10 +64,9 @@ fn default_text_color()     -> String { "#202124".to_string() }
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            primary_color:    default_primary_color(),
-            background:       default_background(),
-            text_color:       default_text_color(),
-            toolbar_position: ToolbarPosition::Top,
+            primary_color: default_primary_color(),
+            background:    default_background(),
+            text_color:    default_text_color(),
         }
     }
 }
@@ -107,6 +94,11 @@ impl ThemeConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkConfig {
     /// Optional HTTP/HTTPS proxy URL, e.g. `"http://proxy.corp:8080"`.
+    ///
+    /// Applies to the requests ferrox makes itself — favicon fetches
+    /// (`ferrox-net`) and Claude API calls (`ferrox-ai`). It does **not** reach
+    /// page loads: WebView2 fetches those and takes its proxy from the Windows
+    /// system settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
 }
@@ -116,7 +108,9 @@ pub struct NetworkConfig {
 /// Behaviour when the profile is first opened.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartupConfig {
-    /// URL to open when creating a new tab. Empty string means browser default.
+    /// URL opened in the first tab at launch and in every new tab. An empty
+    /// string — the default — leaves new tabs blank. Bare input like
+    /// `example.com` is normalised the same way the address bar normalises it.
     #[serde(default = "default_homepage")]
     pub homepage: String,
 
@@ -387,7 +381,8 @@ mod tests {
         let back: ProfileConfig = toml::from_str(&text).unwrap();
         assert_eq!(back.name, "test-profile");
         assert_eq!(back.theme.primary_color, "#1a73e8");
-        assert_eq!(back.theme.toolbar_position, ToolbarPosition::Top);
+        assert_eq!(back.theme.text_color,    "#202124");
+        assert_eq!(back.startup.homepage,    "");
     }
 
     #[test]
@@ -431,14 +426,28 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_position_serde() {
-        let toml_str = r#"
+    fn unknown_theme_keys_are_ignored() {
+        // A config written before `toolbar_position` was removed must still load.
+        let toml_str = r##"
             name = "p"
             [theme]
             toolbar_position = "bottom"
+            text_color       = "#ffffff"
+        "##;
+        let cfg: ProfileConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.theme.text_color, "#ffffff");
+    }
+
+    #[test]
+    fn homepage_round_trips() {
+        let toml_str = r#"
+            name = "p"
+            [startup]
+            homepage = "example.com"
         "#;
         let cfg: ProfileConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(cfg.theme.toolbar_position, ToolbarPosition::Bottom);
+        assert_eq!(cfg.startup.homepage, "example.com");
+        assert!(!cfg.startup.restore_tabs);
     }
 
     #[test]

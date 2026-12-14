@@ -2,9 +2,10 @@
 
 **Anthropic Messages API client for the AI sidebar.**
 
-221 lines. Depends on `reqwest` (rustls TLS) and `tokio-stream`; it does *not*
-depend on `ferrox-net`, despite what the old architecture notes claimed — it
-builds its own `reqwest::Client`.
+459 lines, ~230 of them tests. Depends on `reqwest` and `tokio-stream`; it does
+*not* depend on `ferrox-net`, despite what the old architecture notes claimed —
+it builds its own `reqwest::Client`, with the same `native-tls` stack, so the
+binary links one TLS implementation and trusts the OS certificate store.
 
 ## API
 
@@ -12,8 +13,8 @@ builds its own `reqwest::Client`.
 pub struct AiClient { /* … */ }
 
 impl AiClient {
-    pub fn new(api_key: impl Into<String>) -> Result<Self>;
-    pub fn from_env() -> Result<Self>;   // reads ANTHROPIC_API_KEY
+    pub fn new(api_key: impl Into<String>, proxy: Option<&str>) -> Result<Self>;
+    pub fn from_env(proxy: Option<&str>) -> Result<Self>;   // reads ANTHROPIC_API_KEY
 
     pub async fn ask(&self, page_context: &str, question: &str) -> Result<String>;
 
@@ -26,6 +27,10 @@ impl AiClient {
 }
 ```
 
+`proxy` is the profile's `network.proxy`, threaded through by the shell. A
+machine that only reaches the internet through a proxy would otherwise get a
+working browser with a dead sidebar.
+
 **Only `ask_stream` is used.** `ask` — the non-streaming variant — is called
 solely by an `#[ignore]`d test. It is kept as a simpler entry point for future
 non-UI callers (a summarise-on-open feature, a CLI mode), but today it is
@@ -36,11 +41,18 @@ unreachable from a running browser. See
 
 | Setting | Value | Where |
 |---|---|---|
-| Endpoint | `https://api.anthropic.com/v1/messages` | `lib.rs:17` |
-| Model | `claude-sonnet-4-5` | `lib.rs:18` |
-| API version | `2023-06-01` | `lib.rs:19` |
+| Endpoint | `https://api.anthropic.com/v1/messages` | `API_URL` |
+| Model | `claude-sonnet-4-5` | `MODEL` |
+| API version | `2023-06-01` | `VERSION` |
 | Max tokens | 1024 | per request |
 | Context cap | 8000 bytes | `MAX_CONTEXT_BYTES` |
+| Connect timeout | 10 s | `CONNECT_TIMEOUT` |
+| Read timeout | 60 s | `READ_TIMEOUT` |
+
+The read timeout is deliberately *not* a total request timeout: a long streamed
+answer legitimately takes minutes, and a cap on the whole request would truncate
+it. It bounds the gap between two reads, so a stalled connection fails instead of
+leaving the sidebar spinner turning forever.
 
 The model is **hardcoded**. Per-profile model selection is a long-standing
 roadmap item; `ProfileConfig` has no field for it today.
@@ -48,15 +60,22 @@ roadmap item; `ProfileConfig` has no field for it today.
 ## Streaming
 
 `ask_stream` sets `stream: true` and parses server-sent events by hand off
-`resp.bytes_stream()`: accumulate bytes, split on `\n`, take lines beginning
-`data: `, parse each as JSON, then dispatch on the event `type`.
+`resp.bytes_stream()`, in two pieces that are both testable on their own:
+
+- **`SseParser`** accumulates **bytes**, splits on `\n`, and yields the payload
+  of each complete `data:` line. Buffering bytes rather than characters is the
+  load-bearing part: a chunk boundary can land inside a multi-byte UTF-8
+  sequence, and decoding each chunk as it arrived turned the split halves into
+  replacement characters. Both `data: x` and `data:x` are accepted, and `\r\n`
+  line endings are handled.
+- **`parse_event`** classifies one payload into `SseEvent`.
 
 | SSE event | Handling |
 |---|---|
 | `content_block_delta` | `on_chunk(delta.text)` |
 | `error` | `bail!` with the API's message |
 | `message_stop` | Return `Ok(())` |
-| anything else | Ignored |
+| anything else, or non-JSON | Ignored |
 
 Ignoring unknown event types is the right default — the API adds them over time
 and ferrox only needs the text.
@@ -96,11 +115,11 @@ the sidebar via `AiStreamEvent::Error`.
 
 ## Testing
 
-Five offline unit tests covering truncation boundaries and system-prompt
-construction, plus one `#[ignore]`d test that hits the real API (`cargo test -p
-ferrox-ai -- --ignored`, requires `ANTHROPIC_API_KEY`).
+Fifteen offline unit tests, plus one `#[ignore]`d test that hits the real API
+(`cargo test -p ferrox-ai -- --ignored`, requires `ANTHROPIC_API_KEY`).
 
-The SSE parser itself is untested and is the most intricate logic in the crate —
-it is a hand-rolled incremental line splitter over a byte stream. Feeding it
-canned chunk sequences, including splits mid-line and mid-UTF-8, needs no network
-and is the highest-value test to add here.
+Five cover truncation boundaries and system-prompt construction. The other ten
+cover the SSE path, which is the most intricate logic in the crate: complete
+events, a line split across chunks, **every** byte boundary of a two-event body
+split in two, a cut inside a four-byte emoji, `\r\n`, `data:` with no space,
+non-JSON payloads, and both error shapes.

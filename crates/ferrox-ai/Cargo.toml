@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-reqwest      = { version = "0.12", features = ["rustls-tls", "json", "stream"] }
+# native-tls, matching ferrox-net: one TLS stack per binary, OS certificate store
+reqwest      = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream", "gzip"] }
 tokio        = { workspace = true }
 tokio-stream = "0.1"
 serde        = { workspace = true }

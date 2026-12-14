@@ -3,8 +3,9 @@
 **Window, event loop, browser chrome, WebView hosting, and the MCP server.**
 
 The only crate with a real public API surface of one function, and by far the
-largest: ~1,700 lines in `lib.rs` plus ~370 in `mcp.rs`. Everything that is not
-pure data lives here.
+largest: ~2,315 lines in `lib.rs` (of which ~360 are tests), ~620 in `mcp.rs`,
+and ~445 in `capture.rs` (of which ~160 are tests). Everything that is not pure
+data lives here.
 
 ```rust
 pub fn run(profile_name: Option<String>, mcp: bool) -> anyhow::Result<()>
@@ -20,6 +21,8 @@ That is the entire public API. It returns when the window closes.
 - Holds the tokio runtime that background work runs on
 - Owns `BrowserState`, the whole of a browsing session
 - Hosts the MCP server thread and applies its commands (`mcp.rs`)
+- Captures the page through WebView2's own API, and sizes the result to fit a
+  pixel budget (`capture.rs`)
 
 It does **not** render pages, parse HTML, or speak HTTP for page loads. Those
 belong to WebView2.
@@ -29,53 +32,64 @@ belong to WebView2.
 | Region | Lines | What |
 |---|---|---|
 | Layout constants | 42–53 | Panel heights, sidebar width, initial viewport |
-| `JsTransformer` | 63–79 | Raw JS string → the right `BrowserResponse` |
-| `TabGroup`, `GROUP_COLORS` | 81–97 | Tab grouping |
-| `PageEvent`, `AiStreamEvent` | 100–117 | Callback → main-thread relays |
-| `TabState` | 120–345 | Per-tab state, navigation, AI stage 1, `poll()` |
-| `build_webview` | 348–385 | WebView construction, lifecycle callbacks |
-| `BrowserState` | 388–770 | Session state, tabs, groups, bookmarks, MCP dispatch |
-| `build_visuals` | 787 | `ThemeConfig` → `egui::Visuals` |
-| `draw_chrome` | 804–1176 | The whole UI, in one function |
-| `page_origin`, `normalise_url` | 1189, 1199 | URL helpers |
-| Software rasteriser | 1206–1368 | egui triangles → pixel buffer |
-| Profile picker | 1370–1442 | Startup profile resolution and splash |
-| `run` | 1459–end | Event loop |
+| `JsTransformer`, `decode_js_string` | 61–90 | Raw JS string → the right `BrowserResponse` |
+| `PendingMap<M>` | 92–201 | In-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap` |
+| `TabGroup`, `GROUP_COLORS` | 203–221 | Tab grouping |
+| `PageEvent`, `AiStreamEvent` | 222–241 | Callback → main-thread relays |
+| `TabState` | 244–480 | Per-tab state, navigation, AI stage 1, `poll()` |
+| `build_webview` | 485–521 | WebView construction, lifecycle callbacks |
+| `BrowserState` | 525–966 | Session state, tabs, groups, bookmarks, MCP dispatch |
+| `capture_viewport`, `inject_js` | 939, 951 | The two paths that answer from a WebView2 callback |
+| `build_visuals` | 992 | `ThemeConfig` → `egui::Visuals` |
+| `draw_chrome` | 1018–1397 | The whole UI, in one function |
+| `page_origin`, `normalise_url` | 1401, 1411 | URL helpers |
+| Software rasteriser | 1421–1580 | egui triangles → pixel buffer |
+| Profile picker, `choose_startup`, `handle_escape` | 1582–1657 | Startup resolution, splash, Escape |
+| `run` | 1698–1947 | Event loop |
+
+`capture.rs` is separate rather than another region of `lib.rs` because it is the
+only Windows-COM code in the workspace, and it should stay easy to find and easy
+to `#[cfg]` out.
+| Tests | 1955–end | The window-free parts |
 
 ## State model
 
 Two structs, nested.
 
-**`TabState`** (`:120`) — one per tab. Holds the `wry::WebView` itself, the
+**`TabState`** (`:202`) — one per tab. Holds the `wry::WebView` itself, the
 receiver for its lifecycle callbacks, both AI pipeline channels, the favicon
 channel, and all per-tab UI state (URL input, sidebar open, find bar, group
 membership). Notably per-tab rather than global: sidebar visibility, AI
 conversation, and the find bar — switching tabs switches all three.
 
-**`BrowserState`** (`:388`) — the session. Owns the tokio runtime, the optional
+**`BrowserState`** (`:483`) — the session. Owns the tokio runtime, the optional
 store, the profile config, the profile's single `wry::WebContext`, the window
 `Arc`, the tab vector, tab groups, the bookmark cache, and the MCP pending-JS
-queue.
+map.
 
 `store` is `Option<ferrox_store::Store>` — **ferrox runs without persistence if
-the database cannot be opened** (`open_store_for_profile`, `:774`, logs a
-warning and returns `None`). History, bookmarks, and the stored API key silently
-do nothing in that state. Deliberate: a corrupt profile database should not stop
-you browsing.
+the database cannot be opened** (`open_store_for_profile`, logs a warning and
+returns `None`). History, bookmarks, and the stored API key silently do nothing
+in that state. Deliberate: a corrupt profile database should not stop you
+browsing.
 
 ## Tab lifecycle
 
 Every tab is a real WebView2 child window. Only the active one is visible;
-switching flips `set_visible` on both (`switch_tab`, `:486`).
+switching flips `set_visible` on both (`switch_tab`).
 
 Closing the **last** tab does not close the window — it blanks the tab in place
-(`close_tab`, `:467`), so `tabs` is never empty and `tabs[active_tab]` is always
-valid. That invariant is what lets `tab()`/`tab_mut()` index without bounds
-checks.
+(`close_tab`), so `tabs` is never empty and `tabs[active_tab]` is always valid.
+That invariant is what lets `tab()`/`tab_mut()` index without bounds checks.
 
 Tab ids come from a monotonically increasing counter (`next_tab_id`) and are
 formatted `tab-N`. They are stable within a session, never reused, and mean
 nothing after a restart.
+
+`new_tab(url)` (`:556`) takes where to go: an explicit URL, or `None` to fall
+back to the profile's `startup.homepage`, or a blank tab when no homepage is
+set. The same fallback runs once at launch (`open_startup_page`) unless session
+restore already put a page in the first tab.
 
 ## Navigation
 
@@ -92,7 +106,7 @@ way to know whether history is empty (so the back/forward buttons are always
 enabled, whether or not they can do anything). Replacing this with wry's native
 back/forward is on the roadmap.
 
-`normalise_url` (`:1199`) turns bare input into a URL: something with no dot
+`normalise_url` (`:1334`) turns bare input into a URL: something with no dot
 becomes `https://<input>.com`, anything else gets an `https://` prefix. There is
 no search-engine fallback — typing a phrase produces a nonsense domain.
 
@@ -108,7 +122,20 @@ sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-t
 With `--mcp`, `run()` creates the `ferrox-api` command bus and spawns the
 `ferrox-mcp` OS thread with a current-thread tokio runtime. `Event::AboutToWait`
 drains the receiver with `try_recv()` and hands each command to
-`dispatch_command` (`:635`).
+`dispatch_command` (`:817`).
+
+Most commands answer immediately. Two kinds cannot, because WebView2 answers them
+through a callback rather than a return value:
+
+| Command | Path | Registers in |
+|---|---|---|
+| `GetPageText`, `GetPageHtml`, `ExecuteJs` | `inject_js` (`:952`) | `PendingJsMap` |
+| `Screenshot { options }` | `capture_viewport` (`:939`) | `PendingCaptureMap` |
+
+Both register the request first to get an id, then start the work carrying that
+id, and both are completed from `poll()`. Results are routed by id, never by
+arrival order — see
+[llm-integration.md](../llm-integration.md#how-a-command-actually-reaches-the-page).
 
 The bus was deliberately created **inside** the shell rather than in `main.rs`,
 so nothing outside this crate knows MCP exists.
@@ -116,9 +143,210 @@ so nothing outside this crate knows MCP exists.
 See [llm-integration.md](../llm-integration.md) for the protocol and the
 JS-injection completion path.
 
+## Screenshot capture
+
+`capture.rs` reaches past `wry` — which has no capture API in 0.40 — to
+WebView2's `ICoreWebView2::CapturePreview`, via `WebViewExtWindows::controller()`.
+The bytes land in an `IStream` created with `CreateStreamOnHGlobal`, which
+`read_stream` rewinds and drains.
+
+Two things about it are worth knowing before changing it:
+
+- **The completion handler runs on the main thread** — WebView2 delivers it on
+  the thread owning the controller. That is why the callback may only forward
+  down a channel, exactly like a JS callback, and why `Answer` uses `Rc` rather
+  than `Arc`.
+- **`done` can be called from two places**: the completion handler, or the early
+  return taken when `CapturePreview` refuses the request and so never arms that
+  handler. `Answer` is a single-shot cell that lets either win without the caller
+  having to supply a clonable closure — dropping the second call rather than
+  double-answering a `oneshot`.
+
+It captures the **viewport**, which is the WebView's bounds, which is the content
+area below ferrox's chrome. A capture therefore contains the page and nothing of
+ferrox. Full-page capture works by changing what the viewport is (below); element
+capture is a roadmap item.
+
+### Full-page capture
+
+`CapturePreview` cannot see past the viewport, so `full_page` makes the viewport
+as tall as the document for the length of one capture. That is not one request
+and one callback, so it does not go through a `PendingMap`. It is a `FullPageJob`
+(`lib.rs:263`) with a stage, advanced from `poll()` by `poll_full_page`:
+
+```
+Measuring   MEASURE_JS → [scrollHeight, scrollY]
+              → capture::full_page_target picks a height (cap: 4096 px)
+              → set_webview_bounds, scrollTo(0, 0)
+Settling    PROBE_JS every 25 ms → [innerHeight, scrollHeight]
+              until innerHeight reaches the target (3 s, then capture anyway)
+              → after_settle: did the document grow with the viewport?
+                  yes → resize again (up to MAX_REGROWS = 4)
+Painting    150 ms for the compositor to draw what the resize exposed
+Capturing   capture_png → finish_full_page: restore bounds and scroll, fit, answer
+```
+
+Things that are easy to get wrong here, and why the code looks the way it does:
+
+- **The measurement is wrong after the resize whenever the page uses `vh`.**
+  example.com measured 2748 px at a 704 px viewport and 3259 px at a 2748 px one,
+  because its margins are `vh`. So the probe re-reads `scrollHeight` once the page
+  has settled, and `after_settle` (`lib.rs:374`) resizes again while the document
+  is still taller than the WebView. A `vh` margin converges geometrically
+  (2748 → 3259 → 3387 → 3419 → 3427); a `100vh`-plus-content layout never does,
+  so after four regrows the capture is taken and its scope is downgraded to
+  `FullPageTruncated` rather than called the full page.
+- **Every exit restores.** `finish_full_page` is the only way out — success,
+  error, tab closed, or the 20 s `FULL_PAGE_TIMEOUT` — and it recomputes the
+  bounds rather than remembering them, because the window may have been resized
+  mid-capture. It restores `scrollY` explicitly: shrinking the WebView re-anchors
+  the page's scroll position.
+- **Events are tagged with the job id.** A probe that answers after its job timed
+  out must not advance the next one.
+- **One job at a time.** A second request is refused, not queued — two jobs would
+  both be resizing the same WebView.
+- **The timing rules are a pure function**, `next_full_page_action(job, now)`,
+  so they are tested with a synthetic clock rather than a window.
+
+Measured end to end: ~0.3 s for a 3,400 px page in a release build, most of it the
+settle probes and the paint grace. Why resize rather than scroll-and-stitch is in
+`_internal/decisions.md`.
+
+### Sizing
+
+`CapturePreview` hands back a PNG of whatever the viewport happens to be.
+`fit` (`capture.rs:197`) turns that into the image a particular request asked for, and it
+is the half of `capture.rs` that is not COM — bytes in, bytes out, testable
+anywhere the crate builds.
+
+Three limits apply at once, and the smallest wins (`fit_within`, `capture.rs:279`):
+
+| Limit | Value | Why |
+|---|---|---|
+| `max_width` | caller's | The model asking for a cheaper shot |
+| `MAX_EDGE` | 1568 px | The Claude API resizes a longer edge anyway |
+| `MAX_PIXELS` | 1,150,000 | ~1,500 image tokens; the ceiling nobody can raise |
+
+The 1280×704 viewport is 901k pixels, so an ordinary screenshot is untouched by
+all three. The budget exists for the cases that are not ordinary: an unusually
+large window, and — nearly always — a full-page capture.
+
+Only ever **shrinks** — a `max_width` above the capture's own width is not an
+instruction to upscale. And when nothing needs to change and PNG was asked for,
+`fit` returns the original bytes rather than re-encoding them; a re-encode would
+cost milliseconds to produce different bytes for the same picture, and is not
+reliably smaller.
+
+**What a capture costs is its pixel count, not its byte count.** The two come
+apart sharply: on a page of flat colour and text, the 400 px PNG measured 8.3 KB
+against 6.0 KB at full width, and JPEG was 34.7 KB — while costing a tenth of the
+image tokens at 400 px, and exactly the same as PNG at full width. So
+`max_width` is the knob that makes a capture cheap, and JPEG is only for
+image-heavy pages. The tool descriptions say this rather than selling JPEG as
+the cheap option.
+
+Sizing runs in `PendingCaptureMap::complete` (`lib.rs:195`) and in
+`finish_full_page`, on the main thread during `poll()` — deliberately not in the
+completion handler, which runs inside a COM callback and is no place to be
+decoding and re-encoding an image.
+
+It is still main-thread work, and for a full-page capture it is not trivial: a
+Lanczos3 downscale of a 1280×3427 capture. In a release build that is a fraction
+of the 0.3 s total. Unoptimised it was ~4 s with the window frozen, so the root
+`Cargo.toml` builds `image` and its codecs at `opt-level = 3` even in dev.
+
+## Element snapshot
+
+`browser_snapshot` is a plain `inject_js` with `JsTransformer::Snapshot`: one
+script, one callback, one `PendingMap` entry.
+
+**Page-side scripts are three files** pulled in with `include_str!`:
+
+| File | Const | What |
+|---|---|---|
+| `src/page.js` | `PAGE_JS` | Shared helpers: the ref registry and `refFor`, `visible`, `roleOf`, `nameOf`, `summary`, `describe` |
+| `src/snapshot.js` | `SNAPSHOT_JS` | The snapshot body |
+| `src/action.js` | `ACTION_JS` | The click/hover body — see [Element actions](#element-actions) |
+
+Each tool file is a function *body*. `page_script(param, arg, body)` wraps
+`PAGE_JS` and the body in one strict-mode function and calls it:
+`(function (limit) { "use strict"; <page.js> <snapshot.js> })(250)`. Sharing the
+helpers is the point — a ref is resolved, and an element named, by the same code
+that issued the ref — and the wrapper keeps every helper name out of the page's
+global scope. A test checks that no file wraps itself, that `page.js` never
+returns, and that each body ends by returning its result.
+
+The split is deliberate: **the page collects, Rust formats.** The script returns
+plain JSON (`{url, title, total, elements}`), `JsTransformer::Snapshot` parses it
+into `ferrox_api::PageSnapshot`, and `PageSnapshot::render` writes the text. The
+JavaScript can only be tested in a live page; the wording can be tested anywhere.
+A script that throws comes back from WebView2 as `null`, and that becomes an
+error response rather than an empty snapshot.
+
+What the script does, in order:
+
+1. Walks the document, descending into **open** shadow roots, collecting
+   anything matching the interactive selector (native controls, ARIA widget
+   roles, `contenteditable`, `onclick`, non-negative `tabindex`) plus h1–h3.
+2. Drops anything not rendered (`checkVisibility`, then a zero-size box), and
+   any role-less `onclick`/`tabindex` wrapper that contains a native control.
+3. For each survivor, assigns or reuses a ref, then reads role, name, value,
+   input type, placeholder, href and states. Headings get no ref and do not
+   count against `limit`.
+
+**The ref registry** is `window.__ferroxRefs` (non-enumerable): a `WeakMap`
+from element to ref, so a ref is reused for the same element, and a `Map` from
+ref to `WeakRef`, which is what the action tools will resolve against. It
+dies with the document, which is the invalidation rule — no Rust-side state, and
+nothing to clear on navigation. An action given a ref will still have to check
+`isConnected`, since an element removed from the DOM outlives its `WeakRef` until
+collected.
+
+Measured: 50–80 ms per snapshot including the MCP round trip, Wikipedia's 1,675
+interactive elements included.
+
+## Element actions
+
+`browser_click`, `browser_hover`, `browser_type`, `browser_select` and
+`browser_press_key` are `inject_js` with `JsTransformer::Action` and
+`action_script(op, target, extra)`. The target and the op's own arguments go
+into the page as one **JSON literal** — `{"op":"type","ref":"e4","text":"…"}` —
+so a selector or typed text is only ever a string value there, never code;
+tests feed both something built to break out. Only `press` may have no target,
+and then acts on the deepest `document.activeElement`.
+
+`action.js`, in order: resolve the ref through `window.__ferroxRefs.byRef` (an
+unknown ref and a ref on a page never snapshotted get different errors) and
+check the element `isConnected`, or run the selector through the document and
+open shadow roots; refuse if hidden or, for a click, disabled;
+`scrollIntoView` to centre; hit-test the centre with `elementFromPoint`, through
+open shadow roots, and refuse if the topmost element is neither the target, inside
+it, nor one of its labels; then dispatch the pointer and mouse events and, for a
+click, focus. The keyboard ops skip the hit test: `type` checks the element is
+a text field and not read-only, puts the caret, and inserts key by key through
+`execCommand("insertText")`, falling back to the native value setter;
+`select` matches options and fires `input`/`change` only on a change; `press`
+parses the combination and performs the key's default unless the page cancels
+the keydown (`pressKey`). The tables are in
+[llm-integration.md](../llm-integration.md#typing-selecting-keys).
+
+`JsTransformer::Action` reads `{ error }` as `BrowserResponse::Error` carrying
+the page's sentence unchanged, a report as `BrowserResponse::Action`, and
+anything else — `null` from a script that threw — as an error saying the page
+did not report what happened.
+
+**`TabState::live_url`** is what `GetUrl` and `ListTabs` report: wry's
+`WebView::url()`, i.e. WebView2's `Source`, falling back to `current_url`.
+`current_url` is set only on `NavFinished`, which a same-document navigation
+(`#hash`, `pushState`) never sends — and those are exactly what clicks cause.
+The address bar still reads `url_input`, so it lags in the same case; see
+known-issues C10.
+
+Measured: 75–110 ms per action including the MCP round trip.
+
 ## Rendering the chrome
 
-egui is rasterised by hand (`paint_egui_software`, `:1265`): walk each clipped
+egui is rasterised by hand (`paint_egui_software`, `:1400`): walk each clipped
 primitive, scan-convert every triangle, interpolate barycentric colour, sample
 the font atlas, alpha-blend into the softbuffer. Scalar Rust, no SIMD, no GPU.
 
@@ -144,29 +372,58 @@ Handled as raw winit events before egui sees them (`run`, event loop):
 | Ctrl+F | Open find bar |
 | Ctrl+Shift+G | Name a group for the current tab |
 | Alt+← / Alt+→ | Back / forward |
-| Esc | Close find bar, **or quit the application** |
+| Esc | Close the find bar, else cancel the group-name field |
 
-That last row is a real bug: Escape with the find bar closed calls `elwt.exit()`
-and quits. It also shadows Escape-to-cancel on the group-name field, which
-therefore cannot be cancelled. See
-[`_internal/known-issues.md`](../_internal/known-issues.md).
+Escape resolves against what is open, innermost first, and **never exits**
+(`handle_escape`, `:1556`). It used to call `elwt.exit()` when the find bar was
+closed, which quit the browser without confirmation and also made
+Escape-to-cancel on the group-name field unreachable, since the raw winit handler
+runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-**There are none.** Zero tests in 1,700 lines — the least-tested and
-highest-complexity crate in the workspace.
+105 tests, covering everything here that runs without a window: `normalise_url`,
+`page_origin`, `build_visuals` (including the readability guard on
+`theme.text_color`), `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
+the full-page job's timing (`next_full_page_action`), settle and regrow rules
+(`resize_reached_the_page`, `after_settle`) and script-result parsing, page-script assembly (bodies wrapped once, targets
+JSON-encoded), `JsTransformer::Snapshot` and `::Action`, in `mcp.rs` the tool
+catalogue (including that no description has a broken line continuation),
+screenshot, snapshot and element-target argument parsing and content-block
+encoding, and in `capture.rs` the whole of
+sizing and `full_page_target`.
 
-The obstacle is real: nearly everything here needs a window, a WebView, or an
-event loop. But several pieces are pure and testable today with no
-infrastructure at all — `normalise_url`, `page_origin`, `build_visuals`,
-`JsTransformer::apply`, and `resolve_startup_profile`. Those are the obvious
-first tests and are on the roadmap.
+**`capture_png` has no unit tests; `fit` has 13.** Every line of the capture
+call itself is COM, so there is nothing to assert that would not just be a mock
+of Windows. Sizing is the opposite — pure arithmetic and image bytes — so it is
+tested directly, on real PNGs generated in the test, down to the fast path
+returning the *same* bytes it was given.
+
+The COM half is covered end to end instead, by driving `--mcp` over stdio,
+decoding each returned block and reading its dimensions back out of the encoded
+image. That script is not in the repo; it needs a window and a network round
+trip, which is exactly what `cargo test --workspace` promises not to need.
+
+The rest of the crate still cannot be tested in place — it holds a
+`wry::WebView` and needs a window and an event loop. The way to keep growing
+coverage is to split the decision out of the event handler: `choose_startup` is
+the pure half of `resolve_startup_profile` and is tested, while
+`resolve_startup_profile` itself only adds the filesystem. `handle_escape` is the
+same shape but takes a `&mut BrowserState`, so it is centralised and readable but
+not yet reachable from a test.
 
 ## Dependencies
 
 `winit 0.30`, `egui 0.29`, `egui-winit 0.29`, `softbuffer 0.4`, `wry 0.40`,
-`image 0.25` (ico+png only, for favicons), plus every other ferrox crate except
-`ferrox-pdf`.
+`image 0.25` (ico+png for favicons, plus jpeg for cheap captures — and its
+resize/encode path is what `capture::fit` is built on), `base64 0.22` (the MCP
+image block),
+plus every other ferrox crate except `ferrox-pdf`.
+
+Windows-only, under `[target.'cfg(windows)'.dependencies]`: `webview2-com 0.30`
+and `windows 0.56`, for `capture.rs`. Both versions deliberately match wry's, so
+the tree holds one copy of each rather than two — check `cargo tree -d` if you
+bump either.
 
 Two deprecation warnings remain from the winit 0.29→0.30 migration:
 `EventLoop::create_window` and `EventLoop::run` should become

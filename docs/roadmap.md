@@ -7,68 +7,47 @@ feature — it is **a browser built to be operated by a model**, where the model
 gets a real, logged-in, rendered page and a control surface over it.
 
 Measured against that, the current state is: the plumbing works and the surface
-is thin. A model can navigate, read text, open tabs, and run JavaScript. It
-cannot see, cannot click without raw JS, cannot be told when something changed,
-and cannot be constrained. The next year of work is closing that gap and making
-the resulting power safe to hand out.
+is thin. A model can navigate, read text, open tabs, run JavaScript, and — since
+`browser_screenshot` — see the page. It still cannot click without raw JS, cannot
+be told when something changed, and cannot be constrained. The next year of work
+is closing that gap and making the resulting power safe to hand out.
 
-Everything below is ordered by that priority. Items marked **·** are chores that
-came out of the documentation pass and are cheap to clear.
+Everything below is ordered by that priority. The cleanup-and-correctness pass
+that used to head this document is finished; it is recorded under
+[Done](#done), and the work below is what comes next.
 
----
-
-## Now — cleanup and correctness
-
-Small, verified, unblocking. Most are a few lines each.
-
-- **· Fix the FIFO JS-result race.** `mcp_pending_js` pairs the *n*-th WebView
-  callback with the *n*-th pending request, and WebView2 guarantees no ordering.
-  Two concurrent JS commands can swap answers. Carry a request id through the
-  injected script and key a map on it. This is a correctness bug in the headline
-  feature and should go first.
-- **· Escape quits the app.** With the find bar closed, Escape calls
-  `elwt.exit()`. It also shadows Escape-to-cancel on the group-name field. Scope
-  Escape to whatever has focus.
-- **· Decide `TakeScreenshot`.** It is in `BrowserCommand`, not in the tool
-  catalogue, and returns "not yet implemented". Implement or delete — right now
-  the enum overstates what ferrox can do.
-- **· Resolve the double TLS stack.** `ferrox-net` uses `native-tls`,
-  `ferrox-ai` uses `rustls`. Two stacks, one binary. Pick one.
-- **· Commit `Cargo.lock`.** It is git-ignored. For a binary crate, that costs
-  reproducible builds for nothing.
-- **· Wire up or delete the inert config.** `theme.text_color`,
-  `theme.toolbar_position`, `network.proxy`, and `startup.homepage` parse,
-  validate, and do nothing. Silent no-op settings are worse than missing ones.
-- **· Add request timeouts to `ferrox-net`.** None configured today.
-- **Test the pure parts of `ferrox-shell`.** `normalise_url`, `page_origin`,
-  `build_visuals`, `JsTransformer::apply`, `resolve_startup_profile` need no
-  window. 1,700 lines at zero tests is the workspace's weakest point.
-- **Test the SSE parser** in `ferrox-ai` against canned chunk sequences,
-  including splits mid-line and mid-UTF-8.
+Delivery is tracked unit by unit in `_internal/tracker.md`, which slices these
+sections into single-session increments and records what shipped when. This
+document stays the statement of intent; the tracker is only its schedule.
 
 ---
 
-## Next — make the model's control surface real
+## Now — make the model's control surface real
 
 This is the substance of the project.
 
 ### Vision
 
-**Screenshots.** The single largest missing capability. Without pixels the model
-is reading a text transcript of a visual medium — it cannot tell what is on
-screen, what is obscured, or what a page looks like. `BrowserCommand::Screenshot`
-already exists as a stub; the work is capturing the WebView2 surface and
-returning it as an MCP image content block.
+**Screenshots — viewport and full page are done, and both are affordable.**
+`browser_screenshot` returns the active tab's visible area, or with `full_page`
+the whole document up to 4096 px, as an image block captured through
+`ICoreWebView2::CapturePreview`, sized to a pixel budget and captioned with what
+was delivered. See [llm-integration.md](llm-integration.md#screenshots).
+
+What remains:
+
+- **Element capture** cropped to a selector or a snapshot `ref`.
 
 ### Structured interaction
 
-**`browser_click`, `browser_type`, `browser_select`** against CSS selectors, and
-an **accessibility-tree or element-snapshot tool** so the model can see what is
-interactable without guessing selectors from raw HTML.
+**Seeing and pointing are done.** `browser_snapshot` lists what is
+interactable, each element with a `ref` that stays valid until navigation, and
+`browser_click` / `browser_hover` / `browser_type` / `browser_select` /
+`browser_press_key` act on a ref or a selector — see
+[llm-integration.md](llm-integration.md#acting-on-elements).
 
-Today the answer to all of this is `browser_execute_js`, which works and is the
-wrong primitive: it gives the model unbounded power for tasks that need a
-narrow one, and it produces brittle, unreviewable actions.
+What remains: a way to **wait** for the page to react. Today a model that has
+clicked or submitted can only snapshot again and hope.
 
 ### Notification
 
@@ -171,10 +150,57 @@ For context on how the current shape came about.
 - **Phase 4 — polish.** Session persistence, address-bar history suggestions,
   Ctrl+F find, favicons, AI SSE streaming, per-profile API keys.
 - **Phases MCP-1 to MCP-3 — the LLM surface.** `ferrox-api` command bus, the
-  17-tool MCP stdio server inside `ferrox-shell`, three `browser://` resources,
+  MCP stdio server inside `ferrox-shell` (17 tools then, 24 now), three
+  `browser://` resources,
   and `--mcp-install` for Claude Desktop. Built by hand on `serde_json` rather
   than with `rmcp`.
 - **Documentation pass.** These documents; deleted the broken `gpu` feature and
   its 589-line dead module; fixed a UTF-8 truncation panic; moved logging to
   stderr so it cannot corrupt the MCP transport. Details in
   [`_internal/decisions.md`](_internal/decisions.md).
+- **`browser_screenshot`.** The first unit of the Vision track. WebView2's
+  `CapturePreview` reached through `wry`'s controller handle, routed back through
+  a generalised `PendingMap`, and returned as an MCP `image` block. Viewport only
+  — see [Vision](#vision) for the rest.
+- **A size budget for captures.** `format` (`png`/`jpeg`) and `max_width`, plus
+  a ceiling the caller cannot raise: a 1568 px long edge and ~1.15M pixels. Every
+  capture arrives captioned with its dimensions, and with what it was scaled down
+  from when that happened. The budget counts **pixels, not bytes** — measuring
+  found that downscaling a page of text makes the PNG *larger* while cutting its
+  token cost tenfold.
+- **Full-page capture.** `full_page: true` stretches the WebView to the
+  document, captures, and restores size and scroll. Capped at 4096 px with the
+  caption saying when the document was taller, and it re-measures after the
+  resize, because pages laid out in `vh` grow when the viewport does.
+- **`browser_snapshot`.** The first unit of Structured interaction: visible
+  interactive elements with roles, names, values and states, each with a `ref`
+  held in a page-side registry that survives across snapshots and dies with the
+  document.
+- **`browser_click` and `browser_hover`.** By snapshot ref or CSS selector, with
+  refusals instead of guesses — stale ref, hidden, disabled, or covered by
+  something else. `browser_get_url` now follows same-document navigations.
+- **`browser_type`, `browser_select`, `browser_press_key`.** Typing through the
+  browser's own editing path, so frameworks see trusted input events; native
+  `<select>` by value or label; keys with the browser's default actions
+  (Enter submits, Tab moves focus) performed unless the page cancels them.
+- **Cleanup and correctness pass.** The list that used to head this document:
+  - JS results are routed by request id instead of FIFO order, so two
+    concurrent JS commands can no longer swap answers, and a callback that never
+    fires now expires instead of stranding its caller. Page text and HTML are
+    also decoded out of their JSON encoding on the way back.
+  - Escape resolves against what is open — find bar, then group input — and
+    never exits the application.
+  - `TakeScreenshot` and `BrowserResponse::Screenshot` deleted. The enum no
+    longer promised a capability `wry` could not provide. Both have since
+    returned as `Screenshot` / `Image`, backed by real bytes — see
+    [Vision](#vision).
+  - One TLS stack: `ferrox-ai` moved from `rustls` to `native-tls`, matching
+    `ferrox-net` and the OS certificate store.
+  - `Cargo.lock` un-ignored, so builds of a commit are reproducible.
+  - The four inert settings resolved: `theme.text_color`, `network.proxy`, and
+    `startup.homepage` are wired up; `theme.toolbar_position` is deleted.
+  - `ferrox-net` has connect and request timeouts, and takes its proxy from the
+    profile.
+  - Tests: 73 offline, up from 31 — 26 in `ferrox-shell`, which had none, and an
+    extracted `ferrox-ai` SSE parser tested against splits mid-line and
+    mid-UTF-8.

@@ -19,13 +19,16 @@
 //!
 //! See `docs/modules/ferrox-shell.md` for the full map.
 
+mod capture;
 mod mcp;
 
 use anyhow::Result;
-use ferrox_api::{BrowserCommand, BrowserResponse, CommandReceiver};
+use ferrox_api::{
+    BrowserCommand, BrowserResponse, CaptureOptions, CaptureScope, CommandReceiver, ElementTarget,
+};
 use std::num::NonZeroU32;
-use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use winit::{
     event::{ElementState, Event, WindowEvent},
@@ -60,20 +63,418 @@ enum SidebarTab { Ai, Bookmarks }
 // ── MCP JS transformer ────────────────────────────────────────────────────────
 
 /// Converts a raw JS callback string into the appropriate BrowserResponse variant.
-enum JsTransformer { Text, Html, Exec }
+///
+/// WebView2 hands the script's result back *JSON-encoded*, so a string arrives
+/// quoted with its newlines escaped. Text and HTML are decoded back to real
+/// characters; `Exec` keeps the JSON shape, since the model asked for a value;
+/// `Snapshot` and `Action` are parsed into the typed structures `snapshot.js`
+/// and `action.js` promise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsTransformer { Text, Html, Exec, Snapshot, Action }
 
 impl JsTransformer {
     fn apply(self, raw: String) -> BrowserResponse {
         match self {
-            Self::Text => BrowserResponse::Text(raw),
-            Self::Html => BrowserResponse::Html(raw),
+            Self::Text => BrowserResponse::Text(decode_js_string(raw)),
+            Self::Html => BrowserResponse::Html(decode_js_string(raw)),
             Self::Exec => {
                 let val = serde_json::from_str(&raw)
                     .unwrap_or_else(|_| serde_json::Value::String(raw));
                 BrowserResponse::JsResult(val)
             }
+            // A script that threw comes back as `null`; a page that replaced a
+            // built-in the script relies on can come back as anything. Either
+            // way the model is told, rather than handed an empty page.
+            Self::Snapshot => match serde_json::from_str(&raw) {
+                Ok(snapshot) => BrowserResponse::Snapshot(snapshot),
+                Err(e) => BrowserResponse::Error(format!(
+                    "the page did not return a usable snapshot ({e}); it answered: {}",
+                    raw.chars().take(200).collect::<String>(),
+                )),
+            },
+            // `{ error }` is the page refusing, with a reason meant for the
+            // model; anything else that is not a report is a script failure.
+            Self::Action => {
+                let value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                if let Some(reason) = value["error"].as_str() {
+                    return BrowserResponse::Error(reason.to_string());
+                }
+                match serde_json::from_value(value) {
+                    Ok(report) => BrowserResponse::Action(report),
+                    Err(e) => BrowserResponse::Error(format!(
+                        "the page did not report what happened ({e}); it answered: {}",
+                        raw.chars().take(200).collect::<String>(),
+                    )),
+                }
+            }
         }
     }
+}
+
+/// Helpers every page-side tool script shares: the ref registry, visibility,
+/// role and name. Spliced in ahead of each script's body by `page_script`.
+const PAGE_JS: &str = include_str!("page.js");
+/// The body of `browser_snapshot`'s page-side script.
+const SNAPSHOT_JS: &str = include_str!("snapshot.js");
+/// The body of the element-action tools' page-side script: click, hover,
+/// type, select and press_key.
+const ACTION_JS: &str = include_str!("action.js");
+
+/// A page-side tool script: `body`, after the shared helpers, as the body of a
+/// strict-mode function of `param` called with `arg`. The scripts are kept in
+/// their own files so they read as JavaScript rather than escaped Rust
+/// literals, and wrapping them here keeps their names out of the page's scope.
+fn page_script(param: &str, arg: &str, body: &str) -> String {
+    format!("(function ({param}) {{\n\"use strict\";\n{PAGE_JS}\n{body}\n}})({arg})")
+}
+
+/// The snapshot script, called with `limit`.
+fn snapshot_script(limit: usize) -> String {
+    page_script("limit", &limit.to_string(), SNAPSHOT_JS)
+}
+
+/// The action script for `op` on `target`, with the op's own arguments in
+/// `extra` (an object, or `Value::Null` for none). Everything arrives as one
+/// JSON literal, so a selector or typed text is only ever a string value in the
+/// page — never code. Only a key press may go without a target.
+fn action_script(op: &str, target: Option<&ElementTarget>, extra: serde_json::Value) -> String {
+    let mut args = match extra {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    args.insert("op".into(), op.into());
+    match target {
+        Some(ElementTarget::Ref(r))      => { args.insert("ref".into(), r.as_str().into()); }
+        Some(ElementTarget::Selector(s)) => { args.insert("selector".into(), s.as_str().into()); }
+        None => {}
+    }
+    page_script("args", &serde_json::Value::Object(args).to_string(), ACTION_JS)
+}
+
+/// Decode a JSON-encoded string result from WebView2. Anything that is not a
+/// JSON string — `null` from an undefined result, a number, malformed output —
+/// is passed through unchanged rather than discarded.
+fn decode_js_string(raw: String) -> String {
+    serde_json::from_str::<String>(&raw).unwrap_or(raw)
+}
+
+// ── Pending WebView2 callbacks ────────────────────────────────────────────────
+
+/// How long a command waits for its WebView2 callback before its reply channel
+/// is dropped. Applies to JS injection and to viewport capture alike.
+const JS_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One command waiting for a WebView2 callback, with whatever the completion
+/// path needs to turn the raw result into a response (`M`).
+struct Pending<M> {
+    meta:      M,
+    reply:     oneshot::Sender<BrowserResponse>,
+    issued_at: Instant,
+}
+
+/// Outstanding WebView2 callbacks, keyed by request id.
+///
+/// WebView2 gives no ordering guarantee across concurrent `ExecuteScript` calls,
+/// so results cannot be paired with requests by arrival order — with two
+/// commands in flight, the answers can swap. Every request gets an id, its
+/// callback closure carries that id back, and the result is routed by it.
+///
+/// `M` is per-request context the completion needs: which transformer to apply
+/// for JS, nothing at all for a capture. The routing, failure, and expiry rules
+/// are identical for both, which is why they share one map rather than two.
+struct PendingMap<M> {
+    next_id: u64,
+    entries: std::collections::HashMap<u64, Pending<M>>,
+}
+
+/// Hand-written rather than derived: `#[derive(Default)]` would demand
+/// `M: Default`, which the meta types have no reason to satisfy.
+impl<M> Default for PendingMap<M> {
+    fn default() -> Self {
+        Self { next_id: 0, entries: std::collections::HashMap::new() }
+    }
+}
+
+impl<M> PendingMap<M> {
+    /// Reserve an id for a request that is about to be issued.
+    fn register(&mut self, meta: M, reply: oneshot::Sender<BrowserResponse>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.insert(id, Pending { meta, reply, issued_at: Instant::now() });
+        id
+    }
+
+    /// Claim the request that issued `id`, if it is still waiting. An id with no
+    /// entry — a duplicate callback, or one that arrived after expiry — yields
+    /// `None` rather than an answer routed to the wrong caller.
+    fn take(&mut self, id: u64) -> Option<(M, oneshot::Sender<BrowserResponse>)> {
+        match self.entries.remove(&id) {
+            Some(p) => Some((p.meta, p.reply)),
+            None    => { tracing::warn!("callback for unknown request {id} — dropped"); None }
+        }
+    }
+
+    /// Answer a request that could not be issued at all.
+    fn fail(&mut self, id: u64, message: String) {
+        if let Some((_, reply)) = self.take(id) {
+            let _ = reply.send(BrowserResponse::Error(message));
+        }
+    }
+
+    /// Drop requests whose callback never fired — a navigation mid-script, a
+    /// crashed renderer. Dropping the sender makes the MCP client fail with
+    /// "browser did not respond" instead of waiting forever.
+    fn expire(&mut self, timeout: Duration) {
+        let now = Instant::now();
+        self.entries.retain(|id, p| {
+            let live = now.duration_since(p.issued_at) < timeout;
+            if !live {
+                tracing::warn!("request {id} expired with no callback");
+            }
+            live
+        });
+    }
+}
+
+/// JS-injection requests: the meta is which transformer decodes the result.
+type PendingJsMap = PendingMap<JsTransformer>;
+
+impl PendingJsMap {
+    /// Route a script result to the request that issued it, decoded according to
+    /// the transformer that request registered.
+    fn complete(&mut self, id: u64, raw: String) {
+        if let Some((transformer, reply)) = self.take(id) {
+            let _ = reply.send(transformer.apply(raw));
+        }
+    }
+}
+
+/// Viewport-capture requests. The meta is the sizing the caller asked for: the
+/// raw PNG arrives from WebView2 at whatever size the viewport happens to be,
+/// and `capture::fit` turns it into the image this particular request wanted.
+type PendingCaptureMap = PendingMap<CaptureOptions>;
+
+impl PendingCaptureMap {
+    /// Answer a capture request with its encoded image, or with why there is
+    /// none. Sizing happens here rather than in the completion handler so that
+    /// the handler stays a bare channel send — it runs inside a COM callback,
+    /// which is no place to be decoding and re-encoding an image.
+    fn complete(&mut self, id: u64, result: Result<Vec<u8>, String>) {
+        if let Some((opts, reply)) = self.take(id) {
+            let scoped = result.and_then(|png| capture::fit(&png, &opts, CaptureScope::Viewport));
+            let _ = reply.send(match scoped {
+                Ok(image) => BrowserResponse::Image(image),
+                Err(e)    => BrowserResponse::Error(e),
+            });
+        }
+    }
+}
+
+// -- Full-page capture --------------------------------------------------------
+//
+// `CapturePreview` photographs the viewport, so a full-page capture is made by
+// briefly *making the viewport the page*: resize the WebView to the document
+// height, capture, put it back. Unlike everything above it, that is not one
+// request and one callback - it is measure, resize, wait, capture, restore, with
+// two WebView2 round trips and a wait in the middle that no callback announces.
+// Hence a small state machine driven from `poll()` rather than a `PendingMap`.
+//
+// Why resize rather than scroll-and-stitch: see `docs/_internal/decisions.md`.
+
+/// Everything, request to answer. A page that never settles still has to give
+/// its WebView back, so this is a backstop on the whole job, not on one stage.
+const FULL_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long to wait for the page to confirm it re-laid-out at the new height
+/// before capturing anyway. A stale picture beats no picture.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Gap between settle probes. `poll()` runs flat out under `ControlFlow::Poll`,
+/// so without this the page would be handed thousands of scripts a second.
+const PROBE_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Breathing room between the page reporting the new height and the capture.
+/// `innerHeight` says the resize reached layout; it does not say the compositor
+/// has drawn the newly exposed part of the page yet.
+const PAINT_GRACE: Duration = Duration::from_millis(150);
+
+/// Tolerance when comparing the page's reported viewport height against what the
+/// WebView was set to. Scrollbars and sub-pixel DPI rounding lose a pixel or
+/// two, and waiting for an exact match would time out on every page.
+const SETTLE_SLACK: u32 = 4;
+
+/// Document height and current scroll offset, in one round trip.
+///
+/// `documentElement` and `body` disagree depending on the page's doctype and
+/// CSS, so both are asked and the larger believed. The scroll offset is read
+/// here because the capture is about to destroy it - see
+/// [`FullPageJob::scroll_y`].
+const MEASURE_JS: &str = "(function(){var d=document.documentElement,b=document.body;\
+return [Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0),window.scrollY||0];})()";
+
+/// The page's own view of how tall its viewport is - which is what the WebView
+/// resize is trying to change, so it is the signal that the resize arrived -
+/// and how tall the document is *now*, which is not necessarily what
+/// `MEASURE_JS` said: see [`after_settle`].
+const PROBE_JS: &str = "(function(){var d=document.documentElement,b=document.body;\
+return [window.innerHeight,Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0)];})()";
+
+/// How many times a capture will chase a document that grows when the WebView
+/// does. Layouts sized in `vh` converge geometrically - a `25vh` margin closes
+/// three quarters of the remaining gap each round - so a handful of rounds
+/// reaches the settle slack; one built on `100vh` plus content never converges
+/// at all, and has to be stopped by something.
+const MAX_REGROWS: u32 = 4;
+
+/// A full-page capture in progress. At most one at a time: it resizes a real
+/// WebView, and two jobs racing to resize and restore the same one would leave
+/// the page whatever size the loser finished with.
+struct FullPageJob {
+    id:      u64,
+    /// Which tab, by id rather than index - a tab closed mid-capture must be
+    /// noticed, and an index would silently become a different tab.
+    tab_id:  String,
+    options: CaptureOptions,
+    reply:   oneshot::Sender<BrowserResponse>,
+    /// What the finished image will claim to cover. Provisional until the
+    /// measurement comes back and `capture::full_page_target` rules on it.
+    scope:   CaptureScope,
+    /// Where the page was scrolled to when the capture was asked for.
+    ///
+    /// The capture scrolls to the top - otherwise a truncated capture of a long
+    /// document would show the middle while its caption says "the top" - and a
+    /// model that had scrolled somewhere deliberately should not find itself
+    /// back at the top afterwards for having taken a photograph.
+    scroll_y: u32,
+    /// Resizes made after the first, because the document grew with the
+    /// viewport. Bounded by [`MAX_REGROWS`].
+    regrows:   u32,
+    stage:     FullPageStage,
+    issued_at: Instant,
+}
+
+enum FullPageStage {
+    /// Waiting on `MEASURE_JS`.
+    Measuring,
+    /// The WebView has been resized; asking the page whether it noticed yet.
+    Settling { target_h: u32, probe_inflight: bool, next_probe: Instant, deadline: Instant },
+    /// The page reported the new height. Letting it paint before capturing.
+    Painting { until: Instant },
+    /// `CapturePreview` is running.
+    Capturing,
+}
+
+/// Stage results, delivered from WebView2 callbacks on the main thread. Tagged
+/// with the job id they belong to, so a probe that answers after its job ended
+/// is discarded instead of advancing whatever job came next.
+enum FullPageEvent {
+    Measured(String),
+    Probed(String),
+    Captured(Result<Vec<u8>, String>),
+}
+
+/// What `poll()` should do with a job, given only where it is and what time it
+/// is. Pulled out of `poll()` so the timing rules can be tested without a
+/// WebView, which is the half of this machine most likely to be wrong.
+#[derive(Debug, PartialEq, Eq)]
+enum FullPageAction {
+    /// Still waiting on a callback or on the clock.
+    Wait,
+    /// Ask the page whether the resize has landed.
+    Probe,
+    /// Take the picture.
+    Capture,
+    /// Out of time - restore the WebView and answer with a failure.
+    GiveUp,
+}
+
+fn next_full_page_action(job: &FullPageJob, now: Instant) -> FullPageAction {
+    if now.duration_since(job.issued_at) >= FULL_PAGE_TIMEOUT {
+        return FullPageAction::GiveUp;
+    }
+    match &job.stage {
+        // Both are waiting on a WebView2 callback, which arrives on its own.
+        FullPageStage::Measuring | FullPageStage::Capturing => FullPageAction::Wait,
+
+        FullPageStage::Settling { probe_inflight, next_probe, deadline, .. } => {
+            if now >= *deadline {
+                // The page never acknowledged the resize. Capturing anyway is
+                // the better failure: at worst the image is the old size, and
+                // `describe()` reports its real pixels rather than the request.
+                FullPageAction::Capture
+            } else if !*probe_inflight && now >= *next_probe {
+                FullPageAction::Probe
+            } else {
+                FullPageAction::Wait
+            }
+        }
+
+        FullPageStage::Painting { until } => {
+            if now >= *until { FullPageAction::Capture } else { FullPageAction::Wait }
+        }
+    }
+}
+
+/// Whether the page's reported viewport height means the resize reached it.
+fn resize_reached_the_page(reported: Option<u32>, target_h: u32) -> bool {
+    reported.is_some_and(|h| h + SETTLE_SLACK >= target_h)
+}
+
+/// What to do once the page confirms it is `target_h` tall.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterSettle {
+    /// The document fits the WebView. Take the picture.
+    Capture,
+    /// The document grew when the WebView did. Resize to its new height.
+    Regrow,
+    /// It still does not fit and there is no more room or patience to make it:
+    /// take the picture, but do not let the caption call it the full page.
+    CaptureTruncated,
+}
+
+/// Decide whether the document still fits once the page has re-laid-out.
+///
+/// It may not. The height `MEASURE_JS` read was the document's height *at the
+/// old viewport*, and anything sized in `vh` - a hero section, a `15vh` top
+/// margin - grows when the viewport does. Stretching the WebView to the measured
+/// height makes the document taller than the measurement, so a capture at that
+/// height silently loses the bottom while its caption says "the full page".
+/// That was found end to end on example.com, whose margins are in `vh`.
+fn after_settle(document_h: u32, target_h: u32, regrows: u32) -> AfterSettle {
+    if document_h <= target_h + SETTLE_SLACK {
+        AfterSettle::Capture
+    } else if target_h < capture::MAX_FULL_PAGE_HEIGHT && regrows < MAX_REGROWS {
+        AfterSettle::Regrow
+    } else {
+        AfterSettle::CaptureTruncated
+    }
+}
+
+/// Read a CSS-pixel length out of a JS result.
+///
+/// WebView2 returns script results JSON-encoded, and lengths come back
+/// fractional often enough to matter - a document is routinely 4096.5 px tall.
+/// Rounded up rather than truncated, because a capture one pixel short of the
+/// document leaves a sliver off the bottom, which is the exact thing full-page
+/// capture exists to prevent.
+fn parse_js_length(raw: &str) -> Option<u32> {
+    let n: f64 = serde_json::from_str(raw).ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some(n.ceil().min(f64::from(u32::MAX)) as u32)
+}
+
+/// Read a pair of lengths: `MEASURE_JS`'s `[height, scrollY]`, or `PROBE_JS`'s
+/// `[innerHeight, height]`.
+///
+/// A page that fails to produce the pair at all - `about:blank` before a
+/// document exists, a script blocked by CSP - yields `None`, which the caller
+/// turns into an error rather than a capture of a guessed size.
+fn parse_length_pair(raw: &str) -> Option<(u32, u32)> {
+    let parts: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    let [height, scroll_y] = parts.as_slice() else { return None };
+    Some((parse_js_length(&height.to_string())?, parse_js_length(&scroll_y.to_string())?))
 }
 
 // ── Tab groups ────────────────────────────────────────────────────────────────
@@ -210,6 +611,18 @@ impl TabState {
         }
     }
 
+    /// The URL the page is at now, as WebView2 reports it. `current_url` is only
+    /// updated by `NavFinished`, which a same-document navigation — a `#hash`
+    /// link, a `pushState` router — never sends; a click can cause either, so
+    /// what the model is told comes from here. Falls back to `current_url`
+    /// before the first navigation, when there is no source yet.
+    fn live_url(&self) -> String {
+        match self.webview.url() {
+            Ok(url) if !url.is_empty() => url,
+            _ => self.current_url.clone(),
+        }
+    }
+
     fn navigate(&mut self, url: String) {
         self.url_input   = url.clone();
         self.nav_loading = true;
@@ -242,16 +655,23 @@ impl TabState {
         let tx = self.page_text_tx.clone();
         let q  = question.clone();
         let _ = self.webview.evaluate_script_with_callback(
-            "JSON.stringify(document.body?.innerText ?? '')",
+            "document.body?.innerText ?? ''",
             move |result| {
-                let text = serde_json::from_str::<String>(&result).unwrap_or(result);
-                let _ = tx.send((text, q.clone()));
+                let _ = tx.send((decode_js_string(result), q.clone()));
             },
         );
     }
 
     /// Drain all pending channels. Called each frame from BrowserState::poll().
-    fn poll(&mut self, rt: &tokio::runtime::Runtime, store: &Option<ferrox_store::Store>) {
+    ///
+    /// `proxy` is the profile's `network.proxy` setting, applied to both
+    /// outbound HTTP paths spawned here: favicons and the Claude request.
+    fn poll(
+        &mut self,
+        rt:    &tokio::runtime::Runtime,
+        store: &Option<ferrox_store::Store>,
+        proxy: Option<&str>,
+    ) {
         // Page lifecycle events from wry
         while let Ok(evt) = self.event_rx.try_recv() {
             match evt {
@@ -282,10 +702,15 @@ impl TabState {
                             self.favicon_origin  = Some(origin.clone());
                             self.favicon_pixels  = None;
                             self.favicon_texture = None;
-                            let tx = self.favicon_tx.clone();
+                            let tx    = self.favicon_tx.clone();
+                            let proxy = proxy.map(str::to_owned);
                             rt.spawn(async move {
                                 let favicon_url = format!("{origin}/favicon.ico");
-                                let Ok(net)  = ferrox_net::NetClient::new() else { return; };
+                                let opts = ferrox_net::NetOptions { proxy, ..Default::default() };
+                                let net = match ferrox_net::NetClient::with_options(&opts) {
+                                    Ok(n)  => n,
+                                    Err(e) => { tracing::warn!("favicon client: {e:#}"); return; }
+                                };
                                 let Ok(resp) = net.fetch(&favicon_url).await else { return; };
                                 if !resp.status.is_success() { return; }
                                 let Ok(img) = image::load_from_memory(&resp.body) else { return; };
@@ -307,12 +732,13 @@ impl TabState {
 
         // Stage-1 AI: page text arrived → spawn a streaming Claude task
         while let Ok((page_text, question)) = self.page_text_rx.try_recv() {
-            let reply_tx  = self.ai_reply_tx.clone();
+            let reply_tx   = self.ai_reply_tx.clone();
             let stored_key = store.as_ref().and_then(|s| s.get_api_key().ok().flatten());
+            let proxy      = proxy.map(str::to_owned);
             rt.spawn(async move {
                 let client = match stored_key {
-                    Some(key) => ferrox_ai::AiClient::new(key),
-                    None      => ferrox_ai::AiClient::from_env(),
+                    Some(key) => ferrox_ai::AiClient::new(key, proxy.as_deref()),
+                    None      => ferrox_ai::AiClient::from_env(proxy.as_deref()),
                 };
                 match client {
                     Ok(client) => {
@@ -409,9 +835,27 @@ struct BrowserState {
     bookmarks_dirty: bool,
 
     next_tab_id:      usize,
-    mcp_js_result_tx: mpsc::UnboundedSender<String>,
-    mcp_js_result_rx: mpsc::UnboundedReceiver<String>,
-    mcp_pending_js:   VecDeque<(JsTransformer, oneshot::Sender<BrowserResponse>)>,
+    /// `(request id, raw JS result)` — the id is carried by the callback
+    /// closure, which is what keeps concurrent results from being swapped.
+    mcp_js_result_tx: mpsc::UnboundedSender<(u64, String)>,
+    mcp_js_result_rx: mpsc::UnboundedReceiver<(u64, String)>,
+    mcp_pending_js:   PendingJsMap,
+
+    /// `(request id, PNG bytes or why not)` from `capture::capture_png`. Same
+    /// id-routed shape as the JS channel, for the same reason: two captures can
+    /// be in flight and must not swap answers.
+    mcp_capture_tx:      mpsc::UnboundedSender<(u64, Result<Vec<u8>, String>)>,
+    mcp_capture_rx:      mpsc::UnboundedReceiver<(u64, Result<Vec<u8>, String>)>,
+    mcp_pending_capture: PendingCaptureMap,
+
+    /// Stage results for the full-page capture, if one is running. Not a
+    /// `PendingMap`: a full-page capture is several round trips rather than
+    /// one, and only ever one at a time, so it is a single job with a stage
+    /// rather than a table of requests.
+    full_page_tx:      mpsc::UnboundedSender<(u64, FullPageEvent)>,
+    full_page_rx:      mpsc::UnboundedReceiver<(u64, FullPageEvent)>,
+    full_page:         Option<FullPageJob>,
+    next_full_page_id: u64,
 }
 
 impl BrowserState {
@@ -423,7 +867,9 @@ impl BrowserState {
         let mut web_ctx = wry::WebContext::new(data_dir);
 
         let (webview, event_rx) = build_webview(&window, &mut web_ctx)?;
-        let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<String>();
+        let (mcp_js_tx, mcp_js_rx)   = mpsc::unbounded_channel::<(u64, String)>();
+        let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
+        let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
         let initial_tab = TabState::new(webview, event_rx, "tab-0".to_string());
 
         Ok(Self {
@@ -445,14 +891,25 @@ impl BrowserState {
             next_tab_id:      1,
             mcp_js_result_tx: mcp_js_tx,
             mcp_js_result_rx: mcp_js_rx,
-            mcp_pending_js:   VecDeque::new(),
+            mcp_pending_js:   PendingJsMap::default(),
+            mcp_capture_tx:      mcp_cap_tx,
+            mcp_capture_rx:      mcp_cap_rx,
+            mcp_pending_capture: PendingCaptureMap::default(),
+            full_page_tx:        full_page_tx,
+            full_page_rx:        full_page_rx,
+            full_page:           None,
+            next_full_page_id:   0,
         })
     }
 
     fn tab(&self)         -> &TabState     { &self.tabs[self.active_tab] }
     fn tab_mut(&mut self) -> &mut TabState { &mut self.tabs[self.active_tab] }
 
-    fn new_tab(&mut self) {
+    /// Open a new tab and make it active.
+    ///
+    /// `url` navigates the new tab there. `None` falls back to the profile's
+    /// `startup.homepage`, and leaves the tab blank when none is configured.
+    fn new_tab(&mut self, url: Option<String>) {
         let (webview, event_rx) = match build_webview(&self.window, &mut self.web_context) {
             Ok(pair) => pair,
             Err(e)   => { tracing::error!("new tab: WebView creation failed: {e:#}"); return; }
@@ -462,6 +919,26 @@ impl BrowserState {
         let _ = self.tabs[self.active_tab].webview.set_visible(false);
         self.tabs.push(TabState::new(webview, event_rx, tab_id));
         self.active_tab = self.tabs.len() - 1;
+
+        if let Some(target) = url.or_else(|| self.homepage_url()) {
+            self.navigate_push(target);
+        }
+    }
+
+    /// The profile's homepage as a full URL, or `None` when unset. Bare input
+    /// goes through the same normalisation as the address bar.
+    fn homepage_url(&self) -> Option<String> {
+        let home = self.profile.startup.homepage.trim();
+        if home.is_empty() { None } else { Some(normalise_url(home)) }
+    }
+
+    /// Load the homepage into the first tab at launch, unless session restore
+    /// has already put something there.
+    fn open_startup_page(&mut self) {
+        if self.tabs.iter().any(|t| !t.url_input.is_empty()) { return; }
+        if let Some(url) = self.homepage_url() {
+            self.navigate_push(url);
+        }
     }
 
     fn close_tab(&mut self) {
@@ -487,49 +964,78 @@ impl BrowserState {
         if new_idx == self.active_tab { return; }
         let _ = self.tabs[self.active_tab].webview.set_visible(false);
         self.active_tab = new_idx;
-        let sidebar_w = if self.tabs[new_idx].show_sidebar { SIDEBAR_W } else { 0 };
-        self.apply_webview_bounds(new_idx, sidebar_w);
+        self.apply_webview_bounds(new_idx, self.sidebar_width_for(new_idx));
         let _ = self.tabs[self.active_tab].webview.set_visible(true);
         let _ = self.tabs[self.active_tab].webview.focus();
     }
 
-    /// Recompute and apply bounds to the active tab's WebView.
-    fn apply_webview_bounds(&self, tab_idx: usize, sidebar_w: u32) {
-        let size      = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
-        let content_h = size.height.saturating_sub(TOP_CHROME + STATUSBAR_H);
-        let content_w = size.width.saturating_sub(sidebar_w);
+    /// Logical size of the content area a WebView fills: the window, less the
+    /// chrome above and below it, less the sidebar when that is showing.
+    fn content_size(&self, sidebar_w: u32) -> (u32, u32) {
+        let size = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
+        (
+            size.width.saturating_sub(sidebar_w),
+            size.height.saturating_sub(TOP_CHROME + STATUSBAR_H),
+        )
+    }
+
+    /// How wide the sidebar makes a given tab's WebView - which is only ever
+    /// the active tab, since the sidebar is drawn over the content area.
+    fn sidebar_width_for(&self, tab_idx: usize) -> u32 {
+        if tab_idx == self.active_tab && self.tabs[tab_idx].show_sidebar { SIDEBAR_W } else { 0 }
+    }
+
+    /// Place a WebView in the content area at a given height.
+    ///
+    /// Taking the height as a parameter is what lets a full-page capture reuse
+    /// this: the capture wants the same rectangle, temporarily grown to the
+    /// document's height. Everything else passes the content height.
+    fn set_webview_bounds(&self, tab_idx: usize, width: u32, height: u32) {
         let _ = self.tabs[tab_idx].webview.set_bounds(Rect {
             position: LogicalPosition::new(0u32, TOP_CHROME).into(),
-            size:     LogicalSize::new(content_w, content_h).into(),
+            size:     LogicalSize::new(width, height).into(),
         });
+    }
+
+    /// Recompute and apply bounds to one tab's WebView.
+    fn apply_webview_bounds(&self, tab_idx: usize, sidebar_w: u32) {
+        let (w, h) = self.content_size(sidebar_w);
+        self.set_webview_bounds(tab_idx, w, h);
     }
 
     /// Resize all tabs' WebViews on window resize (only active tab is visible).
     fn resize_webviews(&self) {
-        let size      = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
-        let content_h = size.height.saturating_sub(TOP_CHROME + STATUSBAR_H);
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let sidebar_w = if i == self.active_tab && tab.show_sidebar { SIDEBAR_W } else { 0 };
-            let content_w = size.width.saturating_sub(sidebar_w);
-            let _ = tab.webview.set_bounds(Rect {
-                position: LogicalPosition::new(0u32, TOP_CHROME).into(),
-                size:     LogicalSize::new(content_w, content_h).into(),
-            });
+        for i in 0..self.tabs.len() {
+            self.apply_webview_bounds(i, self.sidebar_width_for(i));
         }
+    }
+
+    fn tab_index(&self, tab_id: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| t.tab_id == tab_id)
     }
 
     fn poll(&mut self) {
         let store = &self.store;
         let rt    = &self.rt;
+        let proxy = self.profile.network.proxy.as_deref();
         for tab in &mut self.tabs {
-            tab.poll(rt, store);
+            tab.poll(rt, store, proxy);
         }
-        // Complete pending MCP JS-injection commands as callbacks arrive
-        while let Ok(raw) = self.mcp_js_result_rx.try_recv() {
-            if let Some((transformer, tx)) = self.mcp_pending_js.pop_front() {
-                let _ = tx.send(transformer.apply(raw));
-            }
+        // Complete pending MCP JS-injection commands as their callbacks arrive,
+        // matched by request id rather than by arrival order.
+        while let Ok((id, raw)) = self.mcp_js_result_rx.try_recv() {
+            self.mcp_pending_js.complete(id, raw);
         }
+        self.mcp_pending_js.expire(JS_CALLBACK_TIMEOUT);
+
+        // Same again for viewport captures. CapturePreview's completion handler
+        // already ran on this thread; this is where its bytes become a response.
+        while let Ok((id, result)) = self.mcp_capture_rx.try_recv() {
+            self.mcp_pending_capture.complete(id, result);
+        }
+        self.mcp_pending_capture.expire(JS_CALLBACK_TIMEOUT);
+
+        self.poll_full_page();
     }
 
     // ── Navigation proxy methods ──────────────────────────────────────────────
@@ -573,8 +1079,7 @@ impl BrowserState {
             if i == 0 {
                 self.navigate_push(url);
             } else {
-                self.new_tab();
-                self.navigate_push(url);
+                self.new_tab(Some(url));
             }
         }
     }
@@ -639,13 +1144,13 @@ impl BrowserState {
                 let _ = tx.send(BrowserResponse::Ok);
             }
             BrowserCommand::GetUrl => {
-                let _ = tx.send(BrowserResponse::Url(self.tab().current_url.clone()));
+                let _ = tx.send(BrowserResponse::Url(self.tab().live_url()));
             }
             BrowserCommand::ListTabs => {
                 let tabs: Vec<ferrox_api::TabInfo> = self.tabs.iter().enumerate()
                     .map(|(i, t)| ferrox_api::TabInfo {
                         id:     t.tab_id.clone(),
-                        url:    t.current_url.clone(),
+                        url:    t.live_url(),
                         title:  t.page_title.clone(),
                         active: i == self.active_tab,
                     })
@@ -653,12 +1158,8 @@ impl BrowserState {
                 let _ = tx.send(BrowserResponse::Tabs(tabs));
             }
             BrowserCommand::NewTab { url } => {
-                self.new_tab();
-                let new_id = self.tab().tab_id.clone();
-                if let Some(u) = url {
-                    self.navigate_push(u);
-                }
-                let _ = tx.send(BrowserResponse::TabId(new_id));
+                self.new_tab(url);
+                let _ = tx.send(BrowserResponse::TabId(self.tab().tab_id.clone()));
             }
             BrowserCommand::CloseTab { tab_id } => {
                 if let Some(i) = self.tabs.iter().position(|t| t.tab_id == tab_id) {
@@ -739,32 +1240,327 @@ impl BrowserState {
                 let _ = tx.send(BrowserResponse::Ok);
             }
             BrowserCommand::GetPageText => {
-                let js_tx = self.mcp_js_result_tx.clone();
-                let _ = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
-                    "document.body?.innerText ?? ''",
-                    move |r| { let _ = js_tx.send(r); },
-                );
-                self.mcp_pending_js.push_back((JsTransformer::Text, tx));
+                self.inject_js("document.body?.innerText ?? ''", JsTransformer::Text, tx);
             }
             BrowserCommand::GetPageHtml => {
-                let js_tx = self.mcp_js_result_tx.clone();
-                let _ = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
-                    "document.documentElement.outerHTML",
-                    move |r| { let _ = js_tx.send(r); },
-                );
-                self.mcp_pending_js.push_back((JsTransformer::Html, tx));
+                self.inject_js("document.documentElement.outerHTML", JsTransformer::Html, tx);
             }
             BrowserCommand::ExecuteJs { code } => {
-                let js_tx = self.mcp_js_result_tx.clone();
-                let _ = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
-                    &code,
-                    move |r| { let _ = js_tx.send(r); },
-                );
-                self.mcp_pending_js.push_back((JsTransformer::Exec, tx));
+                self.inject_js(&code, JsTransformer::Exec, tx);
             }
-            BrowserCommand::TakeScreenshot => {
-                let _ = tx.send(BrowserResponse::Error("Screenshot not yet implemented".into()));
+            BrowserCommand::Screenshot { options } if options.full_page => {
+                self.capture_full_page(options, tx);
             }
+            BrowserCommand::Screenshot { options } => {
+                self.capture_viewport(options, tx);
+            }
+            BrowserCommand::Snapshot { limit } => {
+                self.inject_js(&snapshot_script(limit), JsTransformer::Snapshot, tx);
+            }
+            BrowserCommand::Click { target } => {
+                let js = action_script("click", Some(&target), serde_json::Value::Null);
+                self.inject_js(&js, JsTransformer::Action, tx);
+            }
+            BrowserCommand::Hover { target } => {
+                let js = action_script("hover", Some(&target), serde_json::Value::Null);
+                self.inject_js(&js, JsTransformer::Action, tx);
+            }
+            BrowserCommand::Type { target, text, clear, submit } => {
+                let extra = serde_json::json!({ "text": text, "clear": clear, "submit": submit });
+                self.inject_js(&action_script("type", Some(&target), extra), JsTransformer::Action, tx);
+            }
+            BrowserCommand::Select { target, values } => {
+                let extra = serde_json::json!({ "values": values });
+                self.inject_js(&action_script("select", Some(&target), extra), JsTransformer::Action, tx);
+            }
+            BrowserCommand::PressKey { target, key } => {
+                let extra = serde_json::json!({ "key": key });
+                self.inject_js(&action_script("press", target.as_ref(), extra), JsTransformer::Action, tx);
+            }
+        }
+    }
+
+    /// Capture the active tab's viewport and answer `tx` when the bytes arrive.
+    ///
+    /// Mirrors `inject_js`: register first so the id exists, then start the work
+    /// carrying that id. WebView2 runs the completion handler on this thread, so
+    /// the handler only forwards down a channel — `poll()` does the answering,
+    /// which keeps every response on one path.
+    fn capture_viewport(&mut self, options: CaptureOptions, tx: oneshot::Sender<BrowserResponse>) {
+        let id     = self.mcp_pending_capture.register(options, tx);
+        let cap_tx = self.mcp_capture_tx.clone();
+        capture::capture_png(&self.tabs[self.active_tab].webview, move |result| {
+            let _ = cap_tx.send((id, result));
+        });
+    }
+
+    // -- Full-page capture ----------------------------------------------------
+    //
+    // Five stages across as many frames. Everything below runs on the main
+    // thread; the only things that leave it are two scripts and a capture, each
+    // of which comes back through `full_page_tx` tagged with the job id.
+
+    /// Begin a full-page capture of the active tab.
+    fn capture_full_page(&mut self, options: CaptureOptions, tx: oneshot::Sender<BrowserResponse>) {
+        if self.full_page.is_some() {
+            // Refusing beats queueing. The job resizes a live WebView, so two of
+            // them interleaved would fight over the page's size, and a caller
+            // told "busy" can simply ask again.
+            let _ = tx.send(BrowserResponse::Error(
+                "a full-page capture is already running - it resizes the live page, so only \
+                 one can run at a time. Try again in a moment."
+                    .to_string(),
+            ));
+            return;
+        }
+
+        let id = self.next_full_page_id;
+        self.next_full_page_id += 1;
+        self.full_page = Some(FullPageJob {
+            id,
+            tab_id:    self.tab().tab_id.clone(),
+            options,
+            reply:     tx,
+            // Corrected the moment the measurement lands; never read before then.
+            scope:     CaptureScope::FullPage,
+            scroll_y:  0,
+            regrows:   0,
+            stage:     FullPageStage::Measuring,
+            issued_at: Instant::now(),
+        });
+
+        if let Err(e) = self.full_page_eval(MEASURE_JS, FullPageEvent::Measured) {
+            self.finish_full_page(Err(e));
+        }
+    }
+
+    /// Advance the job: route in whatever the WebView has answered, then act on
+    /// whatever the clock now allows.
+    fn poll_full_page(&mut self) {
+        while let Ok((id, event)) = self.full_page_rx.try_recv() {
+            if self.full_page.as_ref().is_some_and(|job| job.id == id) {
+                self.advance_full_page(event);
+            } else {
+                // A probe answering after its job timed out. The job it belonged
+                // to is gone; the one that may have replaced it must not be
+                // advanced by another job's answer.
+                tracing::debug!("full-page event for finished job {id} - dropped");
+            }
+        }
+
+        let Some(action) = self.full_page.as_ref().map(|j| next_full_page_action(j, Instant::now()))
+        else {
+            return;
+        };
+        match action {
+            FullPageAction::Wait    => {}
+            FullPageAction::Probe   => self.probe_full_page(),
+            FullPageAction::Capture => self.start_full_page_capture(),
+            FullPageAction::GiveUp  => self.finish_full_page(Err(
+                "the page did not finish rendering in time for a full-page capture".to_string(),
+            )),
+        }
+    }
+
+    fn advance_full_page(&mut self, event: FullPageEvent) {
+        match event {
+            FullPageEvent::Measured(raw) => self.resize_for_full_page(raw),
+            FullPageEvent::Probed(raw)   => self.record_settle_probe(raw),
+            FullPageEvent::Captured(res) => self.finish_full_page(res),
+        }
+    }
+
+    /// The measurement came back: decide how tall to make the WebView, and make
+    /// it that tall.
+    fn resize_for_full_page(&mut self, raw: String) {
+        let Some((document_h, scroll_y)) = parse_length_pair(&raw) else {
+            return self.finish_full_page(Err(format!(
+                "could not measure the page height - the page answered {raw}"
+            )));
+        };
+        if let Some(job) = self.full_page.as_mut() {
+            job.scroll_y = scroll_y;
+        }
+        self.resize_to_document(document_h);
+    }
+
+    /// Make the WebView tall enough for a `document_h` document, within the
+    /// cap, and start waiting for the page to notice. Run once per measurement,
+    /// and again for each regrow.
+    fn resize_to_document(&mut self, document_h: u32) {
+        let Some(idx) = self.full_page_tab() else {
+            return self.finish_full_page(Err("the tab was closed mid-capture".to_string()));
+        };
+
+        let (w, viewport_h)   = self.content_size(self.sidebar_width_for(idx));
+        let (target_h, scope) = capture::full_page_target(document_h, viewport_h);
+
+        if let Some(job) = self.full_page.as_mut() {
+            job.scope = scope;
+        }
+
+        // A page that already fits needs no resize, so it skips straight to the
+        // capture - no visible reflow, and none of the settle round trips.
+        if target_h == viewport_h {
+            return self.start_full_page_capture();
+        }
+
+        tracing::debug!("full-page: document {document_h} px, capturing at {target_h} px");
+        self.set_webview_bounds(idx, w, target_h);
+
+        // To the top, so a truncated capture really is of the top. Harmless when
+        // the whole document fits, since then there is nowhere to scroll.
+        let _ = self.tabs[idx].webview.evaluate_script("window.scrollTo(0, 0)");
+
+        let now = Instant::now();
+        if let Some(job) = self.full_page.as_mut() {
+            job.stage = FullPageStage::Settling {
+                target_h,
+                probe_inflight: false,
+                next_probe:     now,
+                deadline:       now + SETTLE_TIMEOUT,
+            };
+        }
+    }
+
+    /// Ask the page whether the resize has reached it yet.
+    fn probe_full_page(&mut self) {
+        if let Some(FullPageStage::Settling { probe_inflight, .. }) =
+            self.full_page.as_mut().map(|j| &mut j.stage)
+        {
+            // Set before the script is issued: a probe that answers instantly
+            // must find the flag already true, or it would clear a flag that was
+            // never set and let `poll()` issue a second probe.
+            *probe_inflight = true;
+        }
+        if let Err(e) = self.full_page_eval(PROBE_JS, FullPageEvent::Probed) {
+            self.finish_full_page(Err(e));
+        }
+    }
+
+    /// A probe answered. Either the page has caught up, or it gets asked again.
+    fn record_settle_probe(&mut self, raw: String) {
+        let probe = parse_length_pair(&raw);
+        let Some(job) = self.full_page.as_mut() else { return };
+
+        // The job moved on - a deadline fired between the probe going out and
+        // coming back. Its answer is stale either way.
+        let FullPageStage::Settling { target_h, probe_inflight, next_probe, .. } = &mut job.stage
+        else {
+            return;
+        };
+        *probe_inflight = false;
+        let target_h = *target_h;
+
+        let Some((reported, document_h)) =
+            probe.filter(|&(inner, _)| resize_reached_the_page(Some(inner), target_h))
+        else {
+            *next_probe = Instant::now() + PROBE_INTERVAL;
+            return;
+        };
+
+        tracing::debug!(
+            "full-page: page confirmed the resize ({reported} px, document {document_h} px) after {:?}",
+            job.issued_at.elapsed(),
+        );
+        match after_settle(document_h, target_h, job.regrows) {
+            AfterSettle::Capture => {}
+            AfterSettle::Regrow => {
+                job.regrows += 1;
+                return self.resize_to_document(document_h);
+            }
+            AfterSettle::CaptureTruncated => {
+                job.scope = CaptureScope::FullPageTruncated { document_height: document_h };
+            }
+        }
+        job.stage = FullPageStage::Painting { until: Instant::now() + PAINT_GRACE };
+    }
+
+    fn start_full_page_capture(&mut self) {
+        let Some((id, tab_id)) = self.full_page.as_mut().map(|job| {
+            job.stage = FullPageStage::Capturing;
+            (job.id, job.tab_id.clone())
+        }) else {
+            return;
+        };
+        let Some(idx) = self.tab_index(&tab_id) else {
+            return self.finish_full_page(Err("the tab was closed mid-capture".to_string()));
+        };
+
+        let tx = self.full_page_tx.clone();
+        capture::capture_png(&self.tabs[idx].webview, move |result| {
+            let _ = tx.send((id, FullPageEvent::Captured(result)));
+        });
+    }
+
+    /// End the job however it ended: put the page back, then answer.
+    ///
+    /// Every exit runs through here, including the failures, because the WebView
+    /// is left at the document's height until it does - a job that errored out
+    /// without restoring would leave the browser visibly broken.
+    fn finish_full_page(&mut self, result: Result<Vec<u8>, String>) {
+        let Some(job) = self.full_page.take() else { return };
+        tracing::debug!("full-page: job {} finished after {:?}", job.id, job.issued_at.elapsed());
+
+        if let Some(idx) = self.tab_index(&job.tab_id) {
+            // Recomputed rather than remembered: the window can be resized or
+            // the sidebar toggled while the capture is in flight, and putting a
+            // stale rectangle back would leave the page the wrong size until
+            // something else happened to resize it.
+            self.apply_webview_bounds(idx, self.sidebar_width_for(idx));
+            // Unconditionally, including back to zero. Shrinking the WebView
+            // makes the page re-anchor its scroll to whatever was mid-view, so a
+            // capture that started at the top ends up halfway down the document
+            // unless it is put back explicitly.
+            let _ = self.tabs[idx]
+                .webview
+                .evaluate_script(&format!("window.scrollTo(0, {})", job.scroll_y));
+        }
+
+        let sized = result.and_then(|png| capture::fit(&png, &job.options, job.scope));
+        let _ = job.reply.send(match sized {
+            Ok(image) => BrowserResponse::Image(image),
+            Err(e)    => BrowserResponse::Error(e),
+        });
+    }
+
+    /// Index of the tab the job is capturing, if it is still open.
+    fn full_page_tab(&self) -> Option<usize> {
+        self.tab_index(&self.full_page.as_ref()?.tab_id)
+    }
+
+    /// Run `js` in the job's tab, delivering the result as `wrap(raw)` tagged
+    /// with the job id.
+    fn full_page_eval(&self, js: &str, wrap: fn(String) -> FullPageEvent) -> Result<(), String> {
+        let job = self.full_page.as_ref().ok_or("no full-page capture is running")?;
+        let idx = self.full_page_tab().ok_or("the tab was closed mid-capture")?;
+        let id  = job.id;
+        let tx  = self.full_page_tx.clone();
+        self.tabs[idx]
+            .webview
+            .evaluate_script_with_callback(js, move |raw| {
+                let _ = tx.send((id, wrap(raw)));
+            })
+            .map_err(|e| format!("script evaluation failed: {e}"))
+    }
+
+    /// Run `js` in the active tab and answer `tx` when the callback comes back.
+    ///
+    /// The request id lives in the callback closure, so a result can only ever
+    /// reach the command that asked for it, however WebView2 orders them.
+    fn inject_js(
+        &mut self,
+        js:          &str,
+        transformer: JsTransformer,
+        tx:          oneshot::Sender<BrowserResponse>,
+    ) {
+        let id    = self.mcp_pending_js.register(transformer, tx);
+        let js_tx = self.mcp_js_result_tx.clone();
+        if let Err(e) = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
+            js,
+            move |raw| { let _ = js_tx.send((id, raw)); },
+        ) {
+            self.mcp_pending_js.fail(id, format!("script evaluation failed: {e}"));
         }
     }
 }
@@ -784,10 +1580,20 @@ fn open_store_for_profile(profile_name: &str) -> Option<ferrox_store::Store> {
 
 // ── Theme engine ──────────────────────────────────────────────────────────────
 
+/// Minimum luminance gap between `theme.text_color` and `theme.background`
+/// before the configured text colour is used at all.
+const MIN_TEXT_CONTRAST: f32 = 64.0;
+
+/// Perceptual luminance of an `[r, g, b]` triple, 0–255.
+fn luminance(rgb: [u8; 3]) -> f32 {
+    0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32
+}
+
 fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
     let bg  = theme.background_rgb();
     let pri = theme.primary_rgb();
-    let lum = 0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32;
+    let txt = theme.text_rgb();
+    let lum = luminance(bg);
     let mut vis = if lum > 128.0 { egui::Visuals::light() } else { egui::Visuals::dark() };
     let bg_c  = egui::Color32::from_rgb(bg[0],  bg[1],  bg[2]);
     let pri_c = egui::Color32::from_rgb(pri[0], pri[1], pri[2]);
@@ -796,6 +1602,14 @@ fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
     vis.selection.bg_fill       = pri_c.linear_multiply(0.5);
     vis.widgets.active.bg_fill  = pri_c;
     vis.widgets.hovered.bg_fill = pri_c.linear_multiply(0.7);
+
+    // Apply `text_color` only when it is legible on this background. Someone
+    // who darkens `background` and leaves `text_color` at its near-black
+    // default would otherwise get an unreadable chrome with no way to fix it
+    // from inside the app; egui's own light/dark text is the safe fallback.
+    if (luminance(txt) - lum).abs() >= MIN_TEXT_CONTRAST {
+        vis.override_text_color = Some(egui::Color32::from_rgb(txt[0], txt[1], txt[2]));
+    }
     vis
 }
 
@@ -963,10 +1777,11 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
             }
 
             if ui.small_button("＋").clicked() {
-                state.new_tab();
+                state.new_tab(None);
             }
 
-            // Inline group-name input
+            // Inline group-name input. Escape cancels it, but that is handled
+            // once for the whole window in `run` — see `handle_escape`.
             if let Some(ref mut name) = state.group_input {
                 let resp = ui.add(
                     egui::TextEdit::singleline(name)
@@ -974,8 +1789,7 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                         .desired_width(100.0),
                 );
                 resp.request_focus();
-                let enter  = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter {
                     let n = name.trim().to_string();
                     if !n.is_empty() {
@@ -983,8 +1797,6 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                         let ai  = state.active_tab;
                         state.assign_tab_to_group(ai, Some(gid));
                     }
-                    state.group_input = None;
-                } else if escape {
                     state.group_input = None;
                 }
             } else if ui.small_button("⊞")
@@ -1374,33 +2186,60 @@ struct ProfilePickerState {
     pending_selection: Option<String>,
 }
 
+/// What startup should do, decided before any profile is loaded.
+#[derive(Debug, PartialEq, Eq)]
+enum StartupChoice {
+    /// Open this profile, creating it if it does not exist yet.
+    Open(String),
+    /// Show the picker over these profiles.
+    Pick(Vec<String>),
+}
+
+/// The startup decision, with no filesystem access: `requested` is `--profile`,
+/// `existing` is whatever `list_profiles()` found.
+fn choose_startup(requested: Option<String>, existing: Vec<String>) -> StartupChoice {
+    match requested {
+        Some(name) => StartupChoice::Open(name),
+        None => match existing.len() {
+            0 => StartupChoice::Open("default".to_string()),
+            1 => StartupChoice::Open(existing[0].clone()),
+            _ => StartupChoice::Pick(existing),
+        },
+    }
+}
+
 fn resolve_startup_profile(
     profile_name: Option<String>,
 ) -> (Option<ferrox_config::ProfileConfig>, Option<Vec<String>>) {
-    if let Some(name) = profile_name {
-        let p = ferrox_config::load_or_create_profile(&name).unwrap_or_else(|e| {
-            tracing::warn!("could not load profile '{name}': {e} — using defaults");
-            ferrox_config::ProfileConfig::new(&name)
-        });
-        return (Some(p), None);
+    let existing = ferrox_config::list_profiles().unwrap_or_default();
+    match choose_startup(profile_name, existing) {
+        StartupChoice::Open(name) => {
+            let p = ferrox_config::load_or_create_profile(&name).unwrap_or_else(|e| {
+                tracing::warn!("could not load profile '{name}': {e} — using defaults");
+                ferrox_config::ProfileConfig::new(&name)
+            });
+            (Some(p), None)
+        }
+        StartupChoice::Pick(profiles) => (None, Some(profiles)),
     }
-    let profiles = ferrox_config::list_profiles().unwrap_or_default();
-    match profiles.len() {
-        0 => {
-            let p = ferrox_config::load_or_create_profile("default").unwrap_or_else(|e| {
-                tracing::warn!("could not create default profile: {e}");
-                ferrox_config::ProfileConfig::new("default")
-            });
-            (Some(p), None)
-        }
-        1 => {
-            let p = ferrox_config::load_or_create_profile(&profiles[0]).unwrap_or_else(|e| {
-                tracing::warn!("could not load profile '{}': {e}", profiles[0]);
-                ferrox_config::ProfileConfig::new(&profiles[0])
-            });
-            (Some(p), None)
-        }
-        _ => (None, Some(profiles)),
+}
+
+/// Resolve Escape against whatever is open, innermost first. Returns whether
+/// anything was dismissed, so the caller knows to redraw.
+///
+/// Escape never exits: in a browser it cancels the current thing, and quitting
+/// is the window close button or Alt+F4. It used to call `elwt.exit()`, which
+/// also made Escape-to-cancel on the group-name field unreachable.
+fn handle_escape(state: Option<&mut BrowserState>) -> bool {
+    let Some(state) = state else { return false };
+    if state.tab().find_bar_open {
+        state.tab_mut().find_bar_open = false;
+        true
+    } else if state.group_input.is_some() {
+        state.group_input = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -1510,6 +2349,7 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
         .transpose()?;
     if let Some(st) = &mut browser_state {
         st.restore_session();
+        st.open_startup_page();
     }
     let mut picker: Option<ProfilePickerState> = picker_profiles.map(|profiles| {
         ProfilePickerState { profiles, new_name: String::new(), error: None, pending_selection: None }
@@ -1543,16 +2383,8 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
                     WindowEvent::KeyboardInput { event: key_event, .. } => {
                         if key_event.state == ElementState::Pressed {
                             if let Key::Named(NamedKey::Escape) = &key_event.logical_key {
-                                let find_open = browser_state.as_ref()
-                                    .map(|st| st.tab().find_bar_open)
-                                    .unwrap_or(false);
-                                if find_open {
-                                    if let Some(st) = &mut browser_state {
-                                        st.tab_mut().find_bar_open = false;
-                                    }
+                                if handle_escape(browser_state.as_mut()) {
                                     window.request_redraw();
-                                } else {
-                                    elwt.exit();
                                 }
                             }
                             if let Some(st) = &mut browser_state {
@@ -1576,7 +2408,7 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
                                                 window.request_redraw();
                                             }
                                             "t" | "T" if !st.shift_held => {
-                                                st.new_tab();
+                                                st.new_tab(None);
                                                 window.request_redraw();
                                             }
                                             "w" | "W" if !st.shift_held => {
@@ -1653,6 +2485,7 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
                                 Ok(mut bs) => {
                                     window.set_title(&format!("ferrox — {}", bs.profile.name));
                                     bs.restore_session();
+                                    bs.open_startup_page();
                                     browser_state = Some(bs);
                                     picker        = None;
                                     window.request_redraw();
@@ -1711,4 +2544,750 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
     })?;
 
     Ok(())
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+//
+// Only the parts that need neither a window nor a WebView: URL handling, theme
+// derivation, the JS result path, and the startup decision. Everything else in
+// this crate holds a `wry::WebView` and cannot run headless.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── normalise_url ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn normalise_url_passes_full_urls_through() {
+        assert_eq!(normalise_url("https://example.com"), "https://example.com");
+        assert_eq!(normalise_url("http://example.com/a?b=c#d"), "http://example.com/a?b=c#d");
+        assert_eq!(normalise_url("file:///C:/tmp/a.html"), "file:///C:/tmp/a.html");
+    }
+
+    #[test]
+    fn normalise_url_adds_a_scheme_to_a_hostname() {
+        assert_eq!(normalise_url("example.com"),   "https://example.com");
+        assert_eq!(normalise_url("docs.rs/serde"), "https://docs.rs/serde");
+    }
+
+    #[test]
+    fn normalise_url_guesses_dot_com_for_a_bare_word() {
+        assert_eq!(normalise_url("example"), "https://example.com");
+    }
+
+    // ── page_origin ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn page_origin_strips_path_query_and_fragment() {
+        assert_eq!(page_origin("https://example.com/a/b?c=d#e").as_deref(), Some("https://example.com"));
+        assert_eq!(page_origin("http://example.com").as_deref(),            Some("http://example.com"));
+    }
+
+    #[test]
+    fn page_origin_keeps_the_port() {
+        assert_eq!(page_origin("http://localhost:8080/x").as_deref(), Some("http://localhost:8080"));
+    }
+
+    #[test]
+    fn page_origin_rejects_non_http_schemes() {
+        assert_eq!(page_origin("about:blank"),           None);
+        assert_eq!(page_origin("file:///C:/tmp/a.html"), None);
+        assert_eq!(page_origin(""),                      None);
+    }
+
+    #[test]
+    fn page_origin_rejects_a_url_with_no_host() {
+        assert_eq!(page_origin("https:///nohost"), None);
+    }
+
+    // ── build_visuals ─────────────────────────────────────────────────────────
+
+    fn theme(primary: &str, background: &str, text: &str) -> ferrox_config::ThemeConfig {
+        ferrox_config::ThemeConfig {
+            primary_color: primary.into(),
+            background:    background.into(),
+            text_color:    text.into(),
+        }
+    }
+
+    #[test]
+    fn build_visuals_picks_light_or_dark_from_background_luminance() {
+        assert!(!build_visuals(&theme("#1a73e8", "#f1f3f4", "#202124")).dark_mode);
+        assert!( build_visuals(&theme("#1a73e8", "#202124", "#f1f3f4")).dark_mode);
+    }
+
+    #[test]
+    fn build_visuals_applies_the_configured_colours() {
+        let vis = build_visuals(&theme("#ff0000", "#00ff00", "#0000ff"));
+        assert_eq!(vis.panel_fill,             egui::Color32::from_rgb(0, 255, 0));
+        assert_eq!(vis.window_fill,            egui::Color32::from_rgb(0, 255, 0));
+        assert_eq!(vis.widgets.active.bg_fill, egui::Color32::from_rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn build_visuals_uses_text_colour_when_it_is_readable() {
+        let vis = build_visuals(&theme("#1a73e8", "#f1f3f4", "#202124"));
+        assert_eq!(vis.override_text_color, Some(egui::Color32::from_rgb(0x20, 0x21, 0x24)));
+    }
+
+    #[test]
+    fn build_visuals_ignores_text_colour_that_would_be_invisible() {
+        // Dark background left with the default near-black text: egui's own
+        // dark-mode text wins instead of rendering black on black.
+        let vis = build_visuals(&theme("#1a73e8", "#202124", "#202124"));
+        assert_eq!(vis.override_text_color, None);
+        assert!(vis.dark_mode);
+    }
+
+    #[test]
+    fn build_visuals_falls_back_on_unparseable_colours() {
+        let vis = build_visuals(&theme("nonsense", "nonsense", "nonsense"));
+        assert_eq!(vis.panel_fill,             egui::Color32::from_rgb(0xf1, 0xf3, 0xf4));
+        assert_eq!(vis.widgets.active.bg_fill, egui::Color32::from_rgb(0x1a, 0x73, 0xe8));
+    }
+
+    // ── JsTransformer ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn js_text_is_decoded_from_its_json_encoding() {
+        // WebView2 hands back the JSON encoding of the script result.
+        let raw = serde_json::to_string("line one\nline two").expect("encode");
+        match JsTransformer::Text.apply(raw) {
+            BrowserResponse::Text(t) => assert_eq!(t, "line one\nline two"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn js_html_is_decoded_from_its_json_encoding() {
+        let raw = serde_json::to_string("<p class=\"x\">hi</p>").expect("encode");
+        match JsTransformer::Html.apply(raw) {
+            BrowserResponse::Html(h) => assert_eq!(h, "<p class=\"x\">hi</p>"),
+            other => panic!("expected Html, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn js_text_passes_through_a_non_string_result() {
+        match JsTransformer::Text.apply("null".to_string()) {
+            BrowserResponse::Text(t) => assert_eq!(t, "null"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn js_exec_keeps_the_json_value() {
+        match JsTransformer::Exec.apply(r#"{"a":[1,2]}"#.to_string()) {
+            BrowserResponse::JsResult(v) => assert_eq!(v, serde_json::json!({"a": [1, 2]})),
+            other => panic!("expected JsResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn js_snapshot_parses_into_a_typed_snapshot() {
+        let raw = r#"{"url":"https://e.com/","title":"E","total":1,
+                      "elements":[{"ref":"e1","role":"link","name":"More"}]}"#;
+        match JsTransformer::Snapshot.apply(raw.to_string()) {
+            BrowserResponse::Snapshot(s) => {
+                assert_eq!(s.total, 1);
+                assert_eq!(s.elements[0].reference.as_deref(), Some("e1"));
+            }
+            other => panic!("expected a snapshot, got {other:?}"),
+        }
+    }
+
+    /// WebView2 reports a script that threw as `null`. That must reach the
+    /// model as a failure, not as a page with nothing on it.
+    #[test]
+    fn js_snapshot_that_failed_in_the_page_is_an_error() {
+        for raw in ["null", "", "\"oops\""] {
+            assert!(
+                matches!(JsTransformer::Snapshot.apply(raw.to_string()), BrowserResponse::Error(_)),
+                "{raw:?} should be an error",
+            );
+        }
+    }
+
+    /// The page-side files are function *bodies*, wrapped by `page_script`. A
+    /// file that wrapped itself as well, or helpers that returned early, would
+    /// be a syntax or logic error that only shows up in a live page.
+    #[test]
+    fn page_scripts_are_bodies_wrapped_once_around_the_shared_helpers() {
+        let code_lines = |src: &'static str| src.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect::<Vec<_>>();
+        for (file, src) in [("page.js", PAGE_JS), ("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS)] {
+            let lines = code_lines(src);
+            assert!(!lines[0].starts_with("(function"), "{file} must not wrap itself");
+        }
+        assert!(
+            !PAGE_JS.lines().any(|l| l.starts_with("return")),
+            "page.js runs ahead of every body and must not return",
+        );
+        for (file, src) in [("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS)] {
+            let last = code_lines(src).last().copied().unwrap_or_default();
+            assert!(last.starts_with("return "), "{file} must end by returning its result");
+        }
+
+        let js = snapshot_script(250);
+        assert!(js.starts_with("(function (limit) {\n\"use strict\";\n"), "got {:?}", &js[..40]);
+        assert!(js.contains(PAGE_JS) && js.contains(SNAPSHOT_JS));
+        assert!(js.ends_with("\n})(250)"), "got ...{:?}", &js[js.len() - 20..]);
+    }
+
+    /// The selector is the model's text, and possibly a page's text relayed by
+    /// the model. It must reach the page as a string value, never as code.
+    #[test]
+    fn an_action_target_reaches_the_page_as_a_json_string() {
+        let hostile = "a\"]'); alert(1); (\"\n</script>";
+        let js = action_script("click", Some(&ElementTarget::Selector(hostile.into())), serde_json::Value::Null);
+        let arg = js.rsplit_once("\n})(").and_then(|(_, a)| a.strip_suffix(')'))
+            .expect("the script ends in a call");
+        let parsed: serde_json::Value = serde_json::from_str(arg).expect("the argument is JSON");
+        assert_eq!(parsed, serde_json::json!({ "op": "click", "selector": hostile }));
+
+        let js = action_script("hover", Some(&ElementTarget::Ref("e12".into())), serde_json::Value::Null);
+        assert!(js.starts_with("(function (args) {"));
+        assert!(js.ends_with(r#"})({"op":"hover","ref":"e12"})"#), "got ...{:?}", &js[js.len() - 40..]);
+    }
+
+    /// Typed text is the model's, and often a page's relayed: it is data in the
+    /// page, like a selector. A key press with no target names none.
+    #[test]
+    fn keyboard_arguments_reach_the_page_as_json() {
+        let arg_of = |js: &str| -> serde_json::Value {
+            let arg = js.rsplit_once("\n})(").and_then(|(_, a)| a.strip_suffix(')'))
+                .expect("the script ends in a call");
+            serde_json::from_str(arg).expect("the argument is JSON")
+        };
+        let text = "\"); fetch('//evil') //\n</script>";
+        let js = action_script(
+            "type",
+            Some(&ElementTarget::Ref("e4".into())),
+            serde_json::json!({ "text": text, "clear": true, "submit": false }),
+        );
+        assert_eq!(arg_of(&js), serde_json::json!({
+            "op": "type", "ref": "e4", "text": text, "clear": true, "submit": false,
+        }));
+
+        let js = action_script("press", None, serde_json::json!({ "key": "Shift+Tab" }));
+        assert_eq!(arg_of(&js), serde_json::json!({ "op": "press", "key": "Shift+Tab" }));
+    }
+
+    #[test]
+    fn js_action_report_parses_into_a_typed_report() {
+        let raw = r#"{"did":"clicked","element":{"ref":"e3","role":"button","name":"Go"},"notes":[]}"#;
+        match JsTransformer::Action.apply(raw.to_string()) {
+            BrowserResponse::Action(r) => {
+                assert_eq!(r.did, "clicked");
+                assert_eq!(r.element.reference.as_deref(), Some("e3"));
+            }
+            other => panic!("expected an action report, got {other:?}"),
+        }
+    }
+
+    /// A refusal from the page carries a reason written for the model; it has
+    /// to arrive as that sentence, not wrapped in a parse error about it.
+    #[test]
+    fn js_action_refusal_is_an_error_with_the_pages_reason() {
+        let raw = r#"{"error":"e3 is stale: take a new browser_snapshot."}"#;
+        match JsTransformer::Action.apply(raw.to_string()) {
+            BrowserResponse::Error(e) => assert_eq!(e, "e3 is stale: take a new browser_snapshot."),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        for raw in ["null", "", "\"oops\"", "{}"] {
+            assert!(
+                matches!(JsTransformer::Action.apply(raw.to_string()), BrowserResponse::Error(_)),
+                "{raw:?} should be an error",
+            );
+        }
+    }
+
+    #[test]
+    fn js_exec_wraps_unparseable_output_as_a_string() {
+        match JsTransformer::Exec.apply("not json".to_string()) {
+            BrowserResponse::JsResult(v) => assert_eq!(v, serde_json::json!("not json")),
+            other => panic!("expected JsResult, got {other:?}"),
+        }
+    }
+
+    // ── PendingJsMap ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn pending_js_routes_results_by_id_not_by_arrival_order() {
+        let mut pending = PendingJsMap::default();
+        let (tx_a, rx_a) = oneshot::channel();
+        let (tx_b, rx_b) = oneshot::channel();
+
+        let id_a = pending.register(JsTransformer::Text, tx_a);
+        let id_b = pending.register(JsTransformer::Exec, tx_b);
+        assert_ne!(id_a, id_b);
+
+        // The second request completes first — the old FIFO pairing swapped
+        // these two answers.
+        pending.complete(id_b, "42".to_string());
+        pending.complete(id_a, serde_json::to_string("page text").expect("encode"));
+
+        assert!(matches!(rx_a.blocking_recv(), Ok(BrowserResponse::Text(t)) if t == "page text"));
+        assert!(matches!(rx_b.blocking_recv(), Ok(BrowserResponse::JsResult(v)) if v == serde_json::json!(42)));
+    }
+
+    #[test]
+    fn pending_js_drops_a_result_for_an_unknown_id() {
+        let mut pending = PendingJsMap::default();
+        let (tx, rx) = oneshot::channel();
+        let id = pending.register(JsTransformer::Text, tx);
+
+        pending.complete(id + 999, "\"stray\"".to_string());
+
+        // The registered request is still waiting, not answered with the stray
+        // value — the misrouting this whole map exists to prevent.
+        assert!(pending.entries.contains_key(&id));
+        drop(rx);
+    }
+
+    #[test]
+    fn pending_js_completes_each_id_only_once() {
+        let mut pending = PendingJsMap::default();
+        let (tx, rx) = oneshot::channel();
+        let id = pending.register(JsTransformer::Text, tx);
+
+        pending.complete(id, "\"first\"".to_string());
+        pending.complete(id, "\"second\"".to_string());   // duplicate callback
+
+        assert!(matches!(rx.blocking_recv(), Ok(BrowserResponse::Text(t)) if t == "first"));
+        assert!(pending.entries.is_empty());
+    }
+
+    #[test]
+    fn pending_js_reports_an_injection_failure() {
+        let mut pending = PendingJsMap::default();
+        let (tx, rx) = oneshot::channel();
+        let id = pending.register(JsTransformer::Text, tx);
+
+        pending.fail(id, "script evaluation failed".to_string());
+
+        assert!(matches!(rx.blocking_recv(), Ok(BrowserResponse::Error(e)) if e.contains("failed")));
+    }
+
+    #[test]
+    fn pending_js_expiry_releases_a_callback_that_never_fired() {
+        let mut pending = PendingJsMap::default();
+        let (tx, rx) = oneshot::channel();
+        pending.register(JsTransformer::Text, tx);
+
+        pending.expire(Duration::from_secs(30));         // still young
+        assert_eq!(pending.entries.len(), 1);
+
+        pending.expire(Duration::ZERO);                  // now overdue
+        assert!(pending.entries.is_empty());
+        // Dropping the sender is what turns a lost callback into a clean
+        // "browser did not respond" instead of a hang.
+        assert!(rx.blocking_recv().is_err());
+    }
+
+    // -- Full-page capture ----------------------------------------------------
+    //
+    // The stages themselves need a live WebView. What does not, and is where the
+    // bugs would be, is the timing: when a probe goes out, when the wait is over,
+    // when the job has run out of road. `next_full_page_action` is that logic,
+    // taking `now` as an argument precisely so it can be asked about a clock
+    // that is not the wall clock.
+
+    /// A job parked in `stage`, issued `age` ago. The reply channel is live but
+    /// never used — these tests are about which action comes out, not about what
+    /// is eventually sent.
+    fn job_at(stage: FullPageStage, age: Duration) -> (FullPageJob, oneshot::Receiver<BrowserResponse>) {
+        let (tx, rx) = oneshot::channel();
+        let job = FullPageJob {
+            id:        7,
+            tab_id:    "tab-0".to_string(),
+            options:   CaptureOptions::default(),
+            reply:     tx,
+            scope:     CaptureScope::FullPage,
+            scroll_y:  0,
+            regrows:   0,
+            stage,
+            issued_at: Instant::now() - age,
+        };
+        (job, rx)
+    }
+
+    fn settling(probe_inflight: bool, next_probe: Instant, deadline: Instant) -> FullPageStage {
+        FullPageStage::Settling { target_h: 3000, probe_inflight, next_probe, deadline }
+    }
+
+    #[test]
+    fn a_job_waiting_on_a_webview_callback_is_left_alone() {
+        let now = Instant::now();
+        for stage in [FullPageStage::Measuring, FullPageStage::Capturing] {
+            let (job, _rx) = job_at(stage, Duration::ZERO);
+            assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
+        }
+    }
+
+    #[test]
+    fn a_settling_job_probes_once_the_interval_has_passed() {
+        let now = Instant::now();
+        let (job, _rx) = job_at(
+            settling(false, now - Duration::from_millis(1), now + Duration::from_secs(1)),
+            Duration::ZERO,
+        );
+        assert_eq!(next_full_page_action(&job, now), FullPageAction::Probe);
+    }
+
+    /// `poll()` runs flat out, so without the interval every frame would fire
+    /// another script at the page.
+    #[test]
+    fn a_settling_job_does_not_probe_before_the_interval_is_up() {
+        let now = Instant::now();
+        let (job, _rx) = job_at(
+            settling(false, now + Duration::from_millis(20), now + Duration::from_secs(1)),
+            Duration::ZERO,
+        );
+        assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
+    }
+
+    /// One probe at a time. Without this the page collects a queue of scripts
+    /// whose answers all arrive at once, each clearing a flag the next re-sets.
+    #[test]
+    fn a_settling_job_does_not_probe_while_a_probe_is_outstanding() {
+        let now = Instant::now();
+        let (job, _rx) = job_at(
+            settling(true, now - Duration::from_secs(1), now + Duration::from_secs(1)),
+            Duration::ZERO,
+        );
+        assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
+    }
+
+    /// A page that never acknowledges the resize still gets photographed: a
+    /// capture at the old size is worth more than an error, and `describe()`
+    /// reports the pixels that actually came back.
+    #[test]
+    fn a_page_that_never_settles_is_captured_anyway_once_the_deadline_passes() {
+        let now = Instant::now();
+        let (job, _rx) = job_at(
+            settling(true, now, now - Duration::from_millis(1)),
+            Duration::ZERO,
+        );
+        assert_eq!(next_full_page_action(&job, now), FullPageAction::Capture);
+    }
+
+    #[test]
+    fn painting_holds_until_the_grace_is_up_and_then_captures() {
+        let now = Instant::now();
+        let (waiting, _rx) = job_at(
+            FullPageStage::Painting { until: now + Duration::from_millis(50) },
+            Duration::ZERO,
+        );
+        assert_eq!(next_full_page_action(&waiting, now), FullPageAction::Wait);
+
+        let (ready, _rx2) = job_at(FullPageStage::Painting { until: now }, Duration::ZERO);
+        assert_eq!(next_full_page_action(&ready, now), FullPageAction::Capture);
+    }
+
+    /// The backstop. The WebView is sitting at the document's height until the
+    /// job ends, so a job that could hang forever would leave the browser that
+    /// way — every stage has to be reachable by the overall timeout.
+    #[test]
+    fn any_stage_gives_up_once_the_overall_timeout_passes() {
+        let now = Instant::now();
+        let overdue = FULL_PAGE_TIMEOUT + Duration::from_secs(1);
+        for stage in [
+            FullPageStage::Measuring,
+            FullPageStage::Capturing,
+            FullPageStage::Painting { until: now },
+            settling(false, now, now + Duration::from_secs(1)),
+        ] {
+            let (job, _rx) = job_at(stage, overdue);
+            assert_eq!(next_full_page_action(&job, now), FullPageAction::GiveUp);
+        }
+    }
+
+    // -- The settle signal -----------------------------------------------------
+
+    #[test]
+    fn the_page_reporting_the_new_height_counts_as_settled() {
+        assert!(resize_reached_the_page(Some(3000), 3000));
+    }
+
+    /// Scrollbars and DPI rounding cost a pixel or two. Demanding an exact match
+    /// would mean every page waited out the settle deadline instead.
+    #[test]
+    fn a_page_a_pixel_or_two_short_still_counts_as_settled() {
+        assert!(resize_reached_the_page(Some(2998), 3000));
+        assert!(resize_reached_the_page(Some(3200), 3000), "taller than asked is settled too");
+    }
+
+    #[test]
+    fn a_page_still_at_the_old_height_is_not_settled() {
+        assert!(!resize_reached_the_page(Some(704), 3000));
+        assert!(!resize_reached_the_page(None, 3000), "an unreadable answer is not a yes");
+    }
+
+    // -- Parsing what the page says --------------------------------------------
+
+    #[test]
+    fn a_whole_number_length_parses() {
+        assert_eq!(parse_js_length("4096"), Some(4096));
+        assert_eq!(parse_js_length("0"), Some(0));
+    }
+
+    /// Page heights are routinely fractional, and rounding down would leave a
+    /// sliver of the document off the bottom of a "full page" capture.
+    #[test]
+    fn a_fractional_length_rounds_up_so_no_sliver_is_lost() {
+        assert_eq!(parse_js_length("4096.5"), Some(4097));
+        assert_eq!(parse_js_length("4096.001"), Some(4097));
+    }
+
+    #[test]
+    fn a_length_that_is_not_a_usable_number_is_rejected() {
+        assert_eq!(parse_js_length("null"), None);
+        assert_eq!(parse_js_length("\"tall\""), None);
+        assert_eq!(parse_js_length("-1"), None);
+        assert_eq!(parse_js_length(""), None);
+    }
+
+    #[test]
+    fn the_measurement_yields_height_and_scroll_position() {
+        assert_eq!(parse_length_pair("[4096,1200]"), Some((4096, 1200)));
+        assert_eq!(parse_length_pair("[1234.5,0]"), Some((1235, 0)));
+    }
+
+    /// A page with no document yet, or a script the page refused to run. The
+    /// caller has to hear about it rather than capture at a guessed height.
+    #[test]
+    fn a_measurement_that_is_not_a_pair_of_numbers_is_rejected() {
+        assert_eq!(parse_length_pair("null"), None);
+        assert_eq!(parse_length_pair("[4096]"), None);
+        assert_eq!(parse_length_pair("[4096,0,0]"), None);
+        assert_eq!(parse_length_pair("[\"4096\",0]"), None);
+        assert_eq!(parse_length_pair("4096"), None);
+    }
+
+    /// The measurement script is built by hand and never type-checked, so at
+    /// minimum it has to read as one expression and mention what it reads.
+    #[test]
+    fn the_measurement_script_is_a_single_expression() {
+        assert!(MEASURE_JS.starts_with("(function()"), "got {MEASURE_JS}");
+        assert!(MEASURE_JS.ends_with("})()"), "got {MEASURE_JS}");
+        assert!(MEASURE_JS.contains("scrollHeight") && MEASURE_JS.contains("scrollY"));
+        assert!(!MEASURE_JS.contains('\n'), "a newline would break the line-continued literal");
+    }
+
+    #[test]
+    fn the_probe_script_is_a_single_expression() {
+        assert!(PROBE_JS.starts_with("(function()"), "got {PROBE_JS}");
+        assert!(PROBE_JS.ends_with("})()"), "got {PROBE_JS}");
+        assert!(PROBE_JS.contains("innerHeight") && PROBE_JS.contains("scrollHeight"));
+        assert!(!PROBE_JS.contains('\n'), "a newline would break the line-continued literal");
+    }
+
+    // -- After the page settles ------------------------------------------------
+    //
+    // The document's height depends on the viewport's whenever the page uses
+    // `vh`, so the measurement taken before the resize can be wrong after it.
+
+    #[test]
+    fn a_document_that_fits_after_the_resize_is_captured() {
+        assert_eq!(after_settle(2748, 2748, 0), AfterSettle::Capture);
+        assert_eq!(after_settle(2000, 2748, 0), AfterSettle::Capture, "shorter fits too");
+        assert_eq!(after_settle(2750, 2748, 0), AfterSettle::Capture, "within the slack");
+    }
+
+    /// example.com, end to end: measured 2748 px at a 704 px viewport, then
+    /// 3259 px once the WebView was 2748 px tall, because its margins are in
+    /// `vh`. Capturing at 2748 cut the bottom off a "full page".
+    #[test]
+    fn a_document_that_grew_with_the_viewport_is_resized_again() {
+        assert_eq!(after_settle(3259, 2748, 0), AfterSettle::Regrow);
+        assert_eq!(after_settle(3259, 2748, MAX_REGROWS - 1), AfterSettle::Regrow);
+    }
+
+    /// `min-height: calc(100vh + 1px)` grows exactly as fast as the WebView, so
+    /// chasing it would only end at the overall timeout.
+    #[test]
+    fn a_document_that_never_stops_growing_is_captured_and_called_truncated() {
+        assert_eq!(after_settle(3259, 2748, MAX_REGROWS), AfterSettle::CaptureTruncated);
+    }
+
+    /// At the cap there is no taller WebView to resize to.
+    #[test]
+    fn a_document_that_grew_past_the_cap_is_not_chased() {
+        let cap = capture::MAX_FULL_PAGE_HEIGHT;
+        assert_eq!(after_settle(cap + 500, cap, 0), AfterSettle::CaptureTruncated);
+    }
+
+    /// A pure `vh` margin converges geometrically, so the bound on regrows has
+    /// to be enough to reach the slack for the case that was actually seen.
+    #[test]
+    fn the_regrow_bound_is_enough_for_a_quarter_viewport_margin() {
+        // content + 0.25 * viewport: the shape of example.com's layout.
+        let content = 2572.0_f64;
+        let height_at = |viewport: u32| (content + 0.25 * f64::from(viewport)).ceil() as u32;
+
+        let mut target = height_at(704);
+        let mut regrows = 0;
+        loop {
+            match after_settle(height_at(target), target, regrows) {
+                AfterSettle::Capture          => break,
+                AfterSettle::Regrow           => { target = height_at(target); regrows += 1; }
+                AfterSettle::CaptureTruncated => panic!("gave up at {target} px after {regrows}"),
+            }
+        }
+    }
+
+    // ── PendingCaptureMap ───────────────────────────────────────
+    //
+    // The generic routing is covered above; these cover what capture adds on
+    // top — turning bytes into the right response, applying the sizing the
+    // request asked for, and inheriting the same id-routing guarantee now that
+    // two maps share one implementation.
+
+    /// A real PNG of the given size. `complete` runs the bytes through
+    /// `capture::fit`, which reads the image header, so these tests cannot use
+    /// a made-up byte string the way they did before sizing existed.
+    fn png_of(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 128, 255, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("encode test PNG");
+        out.into_inner()
+    }
+
+    #[test]
+    fn capture_completion_becomes_a_png_image_response() {
+        let mut pending = PendingCaptureMap::default();
+        let (tx, rx) = oneshot::channel();
+        let id = pending.register(CaptureOptions::default(), tx);
+
+        let png = png_of(40, 20);
+        pending.complete(id, Ok(png.clone()));
+
+        match rx.blocking_recv() {
+            Ok(BrowserResponse::Image(image)) => {
+                assert_eq!(image.mime(), "image/png");
+                assert_eq!((image.width, image.height), (40, 20));
+                // Unchanged sizing means the exact capture bytes, not a re-encode.
+                assert_eq!(image.bytes, png);
+                assert!(!image.was_downscaled());
+            }
+            other => panic!("expected Image, got {other:?}"),
+        }
+    }
+
+    /// The options are per request, not global, so the map has to carry them
+    /// from `register` through to the completion that arrives later.
+    #[test]
+    fn capture_completion_applies_the_sizing_that_request_asked_for() {
+        let mut pending = PendingCaptureMap::default();
+        let (tx, rx) = oneshot::channel();
+        let id = pending.register(
+            CaptureOptions {
+                format:    ferrox_api::ImageFormat::Jpeg,
+                max_width: Some(20),
+                full_page: false,
+            },
+            tx,
+        );
+
+        pending.complete(id, Ok(png_of(80, 40)));
+
+        match rx.blocking_recv() {
+            Ok(BrowserResponse::Image(image)) => {
+                assert_eq!(image.mime(), "image/jpeg");
+                assert_eq!(image.width, 20);
+                assert_eq!((image.source_width, image.source_height), (80, 40));
+                assert!(image.was_downscaled());
+            }
+            other => panic!("expected Image, got {other:?}"),
+        }
+    }
+
+    /// Capture succeeded, sizing did not. The caller still has to be told
+    /// something rather than left on the 30-second expiry.
+    #[test]
+    fn undecodable_capture_bytes_become_an_error_response() {
+        let mut pending = PendingCaptureMap::default();
+        let (tx, rx) = oneshot::channel();
+        let id = pending.register(CaptureOptions::default(), tx);
+
+        pending.complete(id, Ok(b"not a PNG".to_vec()));
+
+        assert!(matches!(rx.blocking_recv(), Ok(BrowserResponse::Error(_))));
+    }
+
+    #[test]
+    fn capture_failure_becomes_an_error_response() {
+        let mut pending = PendingCaptureMap::default();
+        let (tx, rx) = oneshot::channel();
+        let id = pending.register(CaptureOptions::default(), tx);
+
+        pending.complete(id, Err("WebView2 controller unavailable".to_string()));
+
+        assert!(matches!(
+            rx.blocking_recv(),
+            Ok(BrowserResponse::Error(e)) if e.contains("controller unavailable")
+        ));
+    }
+
+    #[test]
+    fn capture_results_are_routed_by_id_not_by_arrival_order() {
+        let mut pending = PendingCaptureMap::default();
+        let (tx_a, rx_a) = oneshot::channel();
+        let (tx_b, rx_b) = oneshot::channel();
+
+        let id_a = pending.register(CaptureOptions::default(), tx_a);
+        let id_b = pending.register(CaptureOptions::default(), tx_b);
+
+        // Two captures in flight, the second one answering first. Distinguished
+        // by size, since that is what now survives the trip through `fit`.
+        pending.complete(id_b, Ok(png_of(2, 2)));
+        pending.complete(id_a, Ok(png_of(1, 1)));
+
+        assert!(matches!(rx_a.blocking_recv(), Ok(BrowserResponse::Image(i)) if i.width == 1));
+        assert!(matches!(rx_b.blocking_recv(), Ok(BrowserResponse::Image(i)) if i.width == 2));
+    }
+
+    #[test]
+    fn capture_expiry_releases_a_capture_that_never_completed() {
+        let mut pending = PendingCaptureMap::default();
+        let (tx, rx) = oneshot::channel();
+        pending.register(CaptureOptions::default(), tx);
+
+        pending.expire(Duration::ZERO);
+
+        assert!(pending.entries.is_empty());
+        assert!(rx.blocking_recv().is_err());
+    }
+
+    // ── Startup ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn startup_honours_an_explicit_profile() {
+        assert_eq!(
+            choose_startup(Some("work".into()), vec!["a".into(), "b".into()]),
+            StartupChoice::Open("work".into()),
+        );
+    }
+
+    #[test]
+    fn startup_creates_default_when_there_are_no_profiles() {
+        assert_eq!(choose_startup(None, Vec::new()), StartupChoice::Open("default".into()));
+    }
+
+    #[test]
+    fn startup_opens_the_only_profile_without_asking() {
+        assert_eq!(choose_startup(None, vec!["solo".into()]), StartupChoice::Open("solo".into()));
+    }
+
+    #[test]
+    fn startup_shows_the_picker_for_several_profiles() {
+        let profiles = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(choose_startup(None, profiles.clone()), StartupChoice::Pick(profiles));
+    }
 }

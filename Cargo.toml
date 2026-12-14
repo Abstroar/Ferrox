@@ -36,3 +36,22 @@ anyhow       = { workspace = true }
 serde_json   = { workspace = true }
 tracing      = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+# Screenshot sizing (`capture::fit`) decodes, Lanczos-resamples and re-encodes on
+# the main thread. Unoptimised, a full-page capture spends ~4 s there and the
+# window freezes for all of it; optimised, ~0.3 s. Only the image crates pay
+# the extra compile time.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3

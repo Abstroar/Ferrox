@@ -8,7 +8,10 @@
 //!         → BrowserState::dispatch_command() (main thread, AboutToWait poll)
 //!         → oneshot response → write_message() → stdout
 
-use ferrox_api::{BrowserCommand, BrowserResponse, CommandSender, ScrollDirection};
+use ferrox_api::{
+    BrowserCommand, BrowserResponse, CaptureOptions, CommandSender, ElementTarget, ImageFormat,
+    PageSnapshot, ScrollDirection,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -232,7 +235,183 @@ fn catalogue() -> Value {
               "url":   { "type": "string" },
               "title": { "type": "string" }
           }), &["url", "title"])),
+
+        t("browser_screenshot",
+          "Capture what the current page looks like and return it as an image. \
+           Captures the visible viewport by default; set full_page to take in \
+           the whole document at once. Use this to check layout, read text that \
+           is in images, or confirm an action had the effect you expected. A \
+           large capture is scaled down to stay affordable, and the reply says \
+           so when that happens.",
+          json!({ "type": "object", "properties": {
+              "format": {
+                  "type": "string",
+                  "enum": ["png", "jpeg"],
+                  "description": "png (default) is lossless and best for reading \
+                                  small text. jpeg is smaller only on image-heavy \
+                                  pages; on a page of text it is usually larger."
+              },
+              "max_width": {
+                  "type": "integer",
+                  "description": "Shrink the image to at most this many pixels \
+                                  wide. This is the knob that makes a capture \
+                                  cheap: cost scales with pixel count, so halving \
+                                  the width quarters it. Use it when the gist is \
+                                  enough. Never enlarges."
+              },
+              "full_page": {
+                  "type": "boolean",
+                  "description": "Capture the whole scrollable document instead \
+                                  of the viewport. Good for seeing a page's \
+                                  overall structure in one image; bad for \
+                                  reading it, because a tall capture is scaled \
+                                  down hard to stay affordable and small text \
+                                  will not survive. To read what is further \
+                                  down, use browser_get_page_text, or scroll \
+                                  and take an ordinary screenshot. Briefly \
+                                  resizes the real page, so it is slower and \
+                                  visible to the user; only one can run at a \
+                                  time. Very long documents are captured from \
+                                  the top and the reply says how much was left \
+                                  off."
+              }
+          }})),
+
+        t("browser_snapshot",
+          "List what can be interacted with on the current page: links, buttons, \
+           form fields, and anything else a user could click or type into, one \
+           per line with its role, its visible name, and its current value or \
+           state, plus the page's main headings for orientation. Each element \
+           gets a ref like e12 that keeps naming the same element until the page \
+           navigates, so a later snapshot can be compared with an earlier one, \
+           and the ref is what browser_click, browser_hover, browser_type, \
+           browser_select and browser_press_key take. Far cheaper \
+           than reading the HTML, and says what a screenshot cannot: which \
+           elements are real controls, and what they are called. Elements below \
+           the fold are included and marked offscreen.",
+          json!({ "type": "object", "properties": {
+              "limit": {
+                  "type": "integer",
+                  "description": "Most interactive elements to list, in document \
+                                  order (default 250, at most 1000). The reply \
+                                  says how many there were in total."
+              }
+          }})),
+
+        t("browser_click",
+          "Click an element, named by a ref from browser_snapshot (preferred) or \
+           by a CSS selector. Scrolls it into view first. Refuses, and says why, \
+           when the element is gone, hidden, disabled, or covered by something \
+           else such as a cookie banner or a dialog, rather than clicking \
+           whatever is on top. The page reacts after this returns, so take a new \
+           snapshot or screenshot to see what the click did. The click is \
+           simulated in the page: handlers run and links and buttons work, but \
+           a site that only trusts real input may ignore it.",
+          target_schema()),
+
+        t("browser_hover",
+          "Move the pointer onto an element, named by a ref from \
+           browser_snapshot (preferred) or by a CSS selector, without clicking. \
+           For menus and tooltips that open on mouseover. Simulated in the \
+           page, so it runs the page's hover handlers but does not apply CSS \
+           :hover styles; a menu that is pure CSS will not open.",
+          target_schema()),
+
+        t("browser_type",
+          "Type text into a text field, text area or editable region, named by \
+           a ref from browser_snapshot (preferred) or by a CSS selector. Replaces \
+           what is there unless clear is false. Types key by key, so \
+           autocomplete and validation react as they would to a person, and the \
+           page's framework sees the change. Set submit to press Enter afterwards, \
+           which submits a form the way a person pressing Enter would. Refuses, \
+           and says why, when the element is not a text field, or is gone, \
+           hidden, disabled or read-only. The reply says if the field ended up \
+           holding something other than what was typed, because the page limited \
+           or reformatted it. For a dropdown use browser_select; for a checkbox, \
+           browser_click.",
+          with_target(json!({
+              "text": {
+                  "type": "string",
+                  "description": "What to type. A newline is the Enter key."
+              },
+              "clear": {
+                  "type": "boolean",
+                  "description": "Replace the current contents (default true). \
+                                  False appends at the end."
+              },
+              "submit": {
+                  "type": "boolean",
+                  "description": "Press Enter after typing (default false)."
+              }
+          }), &["text"])),
+
+        t("browser_select",
+          "Choose options in a <select> dropdown or list, named by a ref from \
+           browser_snapshot (preferred) or by a CSS selector. Each option is \
+           matched by its value or by its visible text. Notifies the page as a \
+           real choice would. A dropdown the page built itself from other \
+           elements is not a <select>: open it with browser_click and click the \
+           option instead; the error says so when that is the case.",
+          with_target(json!({
+              "values": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "description": "The options to choose, by value or visible \
+                                  text. One for an ordinary dropdown; several only \
+                                  for a list that allows multiple choices."
+              }
+          }), &["values"])),
+
+        t("browser_press_key",
+          "Press a key, like Enter, Escape, Tab, ArrowDown or a single \
+           character, optionally with modifiers written as Control+, Shift+, \
+           Alt+ or Meta+ (Shift+Tab). Goes to the element named by ref or \
+           selector, which is focused first, or with neither to whatever has \
+           focus. The page's key handlers run, and the browser's usual effect \
+           follows unless the page cancels it: Enter submits a form or \
+           activates a link or button, Tab moves focus, a character is inserted \
+           into a text field. Other keys, such as Escape and the arrows, only \
+           reach the page's handlers, which is what menus and dialogs listen \
+           to. The reply says what the key did. Shortcuts like Control+C are \
+           sent to the page but not performed by the browser.",
+          with_target(json!({
+              "key": {
+                  "type": "string",
+                  "description": "The key, with any modifiers: Enter, Escape, \
+                                  Tab, Shift+Tab, ArrowDown, a, Control+a."
+              }
+          }), &["key"])),
     ])
+}
+
+/// [`target_schema`] plus a tool's own properties, `required` naming which of
+/// those must be given. The target itself is never listed as required — it is
+/// one of two, which JSON Schema cannot say simply, and for a key press it is
+/// optional.
+fn with_target(props: Value, required: &[&str]) -> Value {
+    let mut schema = target_schema();
+    if let (Some(all), Some(own)) = (schema["properties"].as_object_mut(), props.as_object()) {
+        all.extend(own.clone());
+    }
+    schema["required"] = json!(required);
+    schema
+}
+
+/// The input schema shared by the tools that act on one element: exactly one
+/// of `ref` and `selector`.
+fn target_schema() -> Value {
+    json!({ "type": "object", "properties": {
+        "ref": {
+            "type": "string",
+            "description": "A ref from the latest browser_snapshot of this page, like e12."
+        },
+        "selector": {
+            "type": "string",
+            "description": "A CSS selector, if there is no ref to use. The first \
+                            match in document order is used, and the reply says \
+                            if there were others."
+        }
+    }})
 }
 
 // ── tools/call ────────────────────────────────────────────────────────────────
@@ -246,14 +425,63 @@ async fn tools_call(params: &Value, sender: &CommandSender) -> Result<Value, (i6
     let resp = sender.send(cmd).await.map_err(|e| (-32000i64, e))?;
 
     Ok(match resp {
+        // `isError` is the tool-level failure signal — a JSON-RPC error would
+        // mean the *call* was malformed, which is a different thing.
         BrowserResponse::Error(e) => json!({
-            "content": [{ "type": "text", "text": e }],
-            "isError": true
+            "content":  [{ "type": "text", "text": e }],
+            "isError":  true
         }),
-        other => json!({
-            "content": [{ "type": "text", "text": response_text(other) }]
-        }),
+        other => json!({ "content": content_blocks(other) }),
     })
+}
+
+/// Render a browser response as MCP content blocks.
+///
+/// Most responses are one text block. An image has to stay an image — flattening
+/// it to a description would defeat the entire point of capturing pixels — so it
+/// becomes a real `image` block, base64-encoded here, at the transport edge,
+/// rather than anywhere the browser has to carry the inflated copy.
+///
+/// A capture also gets a one-line text block ahead of it. An `image` block has
+/// nowhere to put metadata, so without this there is no way for the model to
+/// learn that what it is looking at was scaled down — and a model measuring
+/// something in an image it believes is 1:1 with the page will be wrong.
+fn content_blocks(resp: BrowserResponse) -> Vec<Value> {
+    match resp {
+        BrowserResponse::Image(image) => vec![
+            json!({ "type": "text", "text": image.describe() }),
+            json!({
+                "type":     "image",
+                "data":     encode_base64(&image.bytes),
+                "mimeType": image.mime(),
+            }),
+        ],
+        other => vec![json!({ "type": "text", "text": response_text(other) })],
+    }
+}
+
+/// Read the optional sizing arguments off a `browser_screenshot` call.
+///
+/// An unknown format is rejected rather than quietly defaulted: a model that
+/// asked for `webp` and silently got PNG has no way to notice.
+fn capture_options(args: &Value) -> Result<CaptureOptions, (i64, String)> {
+    let format = match args["format"].as_str() {
+        None    => ImageFormat::default(),
+        Some(f) => ImageFormat::parse(f)
+            .ok_or_else(|| (-32602i64, format!("unknown image format: {f}")))?,
+    };
+    Ok(CaptureOptions {
+        format,
+        full_page: args["full_page"].as_bool().unwrap_or(false),
+        // Clamped rather than rejected: the value can only shrink the result, so
+        // an absurd one is harmless once it stops overflowing a u32.
+        max_width: args["max_width"].as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32),
+    })
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, String)> {
@@ -296,9 +524,92 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
             url:   req_str(args, "url")?,
             title: req_str(args, "title")?,
         },
+        "browser_screenshot"   => BrowserCommand::Screenshot {
+            options: capture_options(args)?,
+        },
+        // Clamped rather than rejected, like `max_width`: an oversized limit
+        // only means "all of them", and zero would be a request for nothing.
+        "browser_snapshot"     => BrowserCommand::Snapshot {
+            limit: args["limit"].as_u64()
+                .map_or(PageSnapshot::DEFAULT_LIMIT, |n| {
+                    usize::try_from(n).unwrap_or(usize::MAX).clamp(1, PageSnapshot::MAX_LIMIT)
+                }),
+        },
+        "browser_click" => BrowserCommand::Click { target: element_target(args)? },
+        "browser_hover" => BrowserCommand::Hover { target: element_target(args)? },
+        "browser_type"  => BrowserCommand::Type {
+            target: element_target(args)?,
+            text:   req_str(args, "text")?,
+            clear:  opt_bool(args, "clear")?.unwrap_or(true),
+            submit: opt_bool(args, "submit")?.unwrap_or(false),
+        },
+        "browser_select" => BrowserCommand::Select {
+            target: element_target(args)?,
+            values: option_values(args)?,
+        },
+        "browser_press_key" => BrowserCommand::PressKey {
+            target: optional_target(args)?,
+            key:    match args["key"].as_str() {
+                // A lone space is the space bar, not an empty argument.
+                Some(k) if k == " " || !k.trim().is_empty() => k.to_string(),
+                _ => return Err((-32602, "missing required argument: key".into())),
+            },
+        },
         other => return Err((-32602, format!("unknown tool: {other}"))),
     };
     Ok(cmd)
+}
+
+/// Read which element an action is aimed at: a `ref` or a `selector`, not both.
+///
+/// Both at once is rejected rather than one quietly preferred — if they
+/// disagree, the model believes it aimed at something it did not. A ref is
+/// accepted as it is printed in a snapshot, brackets and all.
+fn element_target(args: &Value) -> Result<ElementTarget, (i64, String)> {
+    let non_empty = |key| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    match (non_empty("ref"), non_empty("selector")) {
+        (Some(r), None) => Ok(ElementTarget::Ref(
+            r.trim_start_matches('[').trim_end_matches(']').to_string(),
+        )),
+        (None, Some(s)) => Ok(ElementTarget::Selector(s.to_string())),
+        (Some(_), Some(_)) => Err((-32602, "pass either ref or selector, not both".into())),
+        (None, None) => Err((-32602, "missing ref (from browser_snapshot) or selector".into())),
+    }
+}
+
+/// A target that may be absent — for a key press, which otherwise goes to
+/// whatever has focus. Both at once is still an error.
+fn optional_target(args: &Value) -> Result<Option<ElementTarget>, (i64, String)> {
+    let given = |key: &str| args[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    if given("ref") || given("selector") { element_target(args).map(Some) } else { Ok(None) }
+}
+
+/// An optional boolean. A wrong type is an error rather than the default, since
+/// `"false"` quietly read as true would do the opposite of what was asked.
+fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, (i64, String)> {
+    match &args[key] {
+        Value::Null    => Ok(None),
+        Value::Bool(b) => Ok(Some(*b)),
+        _ => Err((-32602, format!("{key} must be true or false"))),
+    }
+}
+
+/// The options to select: an array of strings, or one string, which a model
+/// choosing a single option will often send.
+fn option_values(args: &Value) -> Result<Vec<String>, (i64, String)> {
+    let values: Vec<String> = match &args["values"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a)  => a.iter()
+            .map(|v| v.as_str().map(String::from))
+            .collect::<Option<_>>()
+            .ok_or_else(|| (-32602i64, "values must be strings".to_string()))?,
+        Value::Null => return Err((-32602, "missing required argument: values".into())),
+        _ => return Err((-32602, "values must be an array of strings".into())),
+    };
+    if values.is_empty() {
+        return Err((-32602, "values is empty: name at least one option".into()));
+    }
+    Ok(values)
 }
 
 fn response_text(resp: BrowserResponse) -> String {
@@ -313,7 +624,17 @@ fn response_text(resp: BrowserResponse) -> String {
         BrowserResponse::History(v)   => serde_json::to_string(&v).unwrap_or_default(),
         BrowserResponse::Bookmarks(v) => serde_json::to_string(&v).unwrap_or_default(),
         BrowserResponse::JsResult(v)  => v.to_string(),
-        BrowserResponse::Screenshot(b)=> format!("[PNG {} bytes]", b.len()),
+        BrowserResponse::Snapshot(s)  => s.render(),
+        BrowserResponse::Action(a)    => a.render(),
+        // Only reached where a text block is structurally required — a resource
+        // read, which serves JSON. `content_block` handles the tool path and
+        // keeps the pixels; here, saying what was dropped beats emitting a
+        // megabyte of base64 into a field the client will parse as JSON.
+        BrowserResponse::Image(image) => format!(
+            "[{}, {} bytes — use the browser_screenshot tool to view it]",
+            image.mime(),
+            image.bytes.len(),
+        ),
     }
 }
 
@@ -363,4 +684,361 @@ fn req_str(args: &Value, key: &str) -> Result<String, (i64, String)> {
         .as_str()
         .map(String::from)
         .ok_or_else(|| (-32602i64, format!("missing required argument: {key}")))
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adding a `BrowserCommand` variant without a `catalogue()` entry is how
+    /// `TakeScreenshot` ended up unreachable and eventually deleted. This is the
+    /// half of that pairing a test can actually check: everything the catalogue
+    /// advertises must parse into a command.
+    #[test]
+    fn every_advertised_tool_parses_into_a_command() {
+        // Minimal valid arguments per tool, so `parse_command` sees required
+        // fields and the assertion is about reachability, not validation.
+        let args_for = |name: &str| match name {
+            "browser_navigate"      => json!({ "url": "https://example.com" }),
+            "browser_close_tab"     |
+            "browser_switch_tab"    => json!({ "tab_id": "tab-0" }),
+            "browser_execute_js"    => json!({ "code": "1" }),
+            "browser_scroll"        => json!({ "direction": "down" }),
+            "browser_find_text"     => json!({ "query": "x" }),
+            "browser_add_bookmark"  => json!({ "url": "https://e.com", "title": "E" }),
+            "browser_click"         |
+            "browser_hover"         => json!({ "ref": "e1" }),
+            "browser_type"          => json!({ "ref": "e1", "text": "x" }),
+            "browser_select"        => json!({ "ref": "e1", "values": ["x"] }),
+            "browser_press_key"     => json!({ "key": "Enter" }),
+            _                      => json!({}),
+        };
+
+        let tools = catalogue();
+        let tools = tools.as_array().expect("catalogue is an array");
+        assert!(!tools.is_empty());
+
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool has a name");
+            assert!(
+                parse_command(name, &args_for(name)).is_ok(),
+                "{name} is advertised by tools/list but parse_command rejects it",
+            );
+        }
+    }
+
+    #[test]
+    fn the_catalogue_advertises_screenshots() {
+        let tools = catalogue();
+        let names: Vec<&str> =
+            tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"browser_screenshot"), "got {names:?}");
+    }
+
+    /// A capture with known bytes and a known scale, so the assertions below
+    /// are about the encoding rather than about image processing.
+    fn sample_capture(width: u32, source_width: u32) -> ferrox_api::CapturedImage {
+        ferrox_api::CapturedImage {
+            format:        ImageFormat::Png,
+            // The PNG signature, so the encoding is exercised on bytes that are
+            // not valid UTF-8 — the case a text block could not carry at all.
+            bytes:         vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            width,
+            height:        100,
+            source_width,
+            source_height: 100,
+            scope:         ferrox_api::CaptureScope::Viewport,
+        }
+    }
+
+    #[test]
+    fn an_image_response_becomes_an_image_block_not_text() {
+        let image  = sample_capture(200, 200);
+        let blocks = content_blocks(BrowserResponse::Image(image.clone()));
+
+        let img = blocks.iter().find(|b| b["type"] == "image").expect("an image block");
+        assert_eq!(img["mimeType"], "image/png");
+        assert_eq!(img["data"],     "iVBORw0KGgo=");
+
+        // Round-trips: what the client decodes is byte-for-byte what we captured.
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(img["data"].as_str().unwrap())
+            .expect("valid base64");
+        assert_eq!(decoded, image.bytes);
+    }
+
+    /// The caption is the only channel for the scale factor, so a downscaled
+    /// capture must not arrive as pixels alone.
+    #[test]
+    fn a_capture_is_captioned_with_its_dimensions() {
+        let blocks = content_blocks(BrowserResponse::Image(sample_capture(100, 400)));
+
+        assert_eq!(blocks.len(), 2, "expected a caption and an image, got {blocks:?}");
+        assert_eq!(blocks[0]["type"], "text", "the caption comes first");
+        assert_eq!(blocks[1]["type"], "image");
+
+        let caption = blocks[0]["text"].as_str().unwrap();
+        assert!(caption.contains("100"), "got {caption}");
+        assert!(caption.contains("400"), "got {caption}");
+    }
+
+    #[test]
+    fn a_text_response_still_becomes_a_text_block() {
+        let blocks = content_blocks(BrowserResponse::Url("https://example.com".into()));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "https://example.com");
+    }
+
+    #[test]
+    fn an_image_in_a_text_only_context_describes_itself_rather_than_inlining() {
+        // `resources/read` serves JSON and has nowhere to put an image block.
+        // Better to say what was withheld than to inline a megabyte of base64.
+        let text = response_text(BrowserResponse::Image(ferrox_api::CapturedImage {
+            bytes: vec![0; 2048],
+            ..sample_capture(200, 200)
+        }));
+        assert!(text.contains("image/png"), "got {text}");
+        assert!(text.contains("2048"),      "got {text}");
+    }
+
+    // ── Screenshot arguments ──────────────────────────────────
+
+    #[test]
+    fn a_bare_screenshot_call_asks_for_a_full_size_png() {
+        match parse_command("browser_screenshot", &json!({})) {
+            Ok(BrowserCommand::Screenshot { options }) => {
+                assert_eq!(options, CaptureOptions::default());
+            }
+            other => panic!("expected a Screenshot command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn screenshot_sizing_arguments_reach_the_command() {
+        match parse_command(
+            "browser_screenshot",
+            &json!({ "format": "jpg", "max_width": 640 }),
+        ) {
+            Ok(BrowserCommand::Screenshot { options }) => {
+                assert_eq!(options.format,    ImageFormat::Jpeg);
+                assert_eq!(options.max_width, Some(640));
+            }
+            other => panic!("expected a Screenshot command, got {other:?}"),
+        }
+    }
+
+    /// Silently substituting PNG would hand back an image the caller cannot
+    /// tell apart from the one it asked for.
+    #[test]
+    fn an_unsupported_image_format_is_rejected_rather_than_defaulted() {
+        let err = parse_command("browser_screenshot", &json!({ "format": "webp" }))
+            .expect_err("should reject");
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("webp"), "got {}", err.1);
+    }
+
+    /// The schema says integer, but nothing enforces a schema on the way in.
+    #[test]
+    fn an_oversized_max_width_is_clamped_rather_than_overflowing() {
+        match parse_command("browser_screenshot", &json!({ "max_width": 99_999_999_999u64 })) {
+            Ok(BrowserCommand::Screenshot { options }) => {
+                assert_eq!(options.max_width, Some(u32::MAX));
+            }
+            other => panic!("expected a Screenshot command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_catalogue_advertises_snapshots() {
+        let tools = catalogue();
+        let names: Vec<&str> =
+            tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"browser_snapshot"), "got {names:?}");
+    }
+
+    fn snapshot_limit(args: Value) -> usize {
+        match parse_command("browser_snapshot", &args).unwrap() {
+            BrowserCommand::Snapshot { limit } => limit,
+            other => panic!("expected a snapshot command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bare_snapshot_call_uses_the_default_limit() {
+        assert_eq!(snapshot_limit(json!({})), PageSnapshot::DEFAULT_LIMIT);
+        assert_eq!(snapshot_limit(json!({ "limit": 40 })), 40);
+    }
+
+    #[test]
+    fn a_snapshot_limit_out_of_range_is_clamped() {
+        assert_eq!(snapshot_limit(json!({ "limit": 0 })), 1, "zero would ask for nothing");
+        assert_eq!(snapshot_limit(json!({ "limit": u64::MAX })), PageSnapshot::MAX_LIMIT);
+    }
+
+    #[test]
+    fn a_snapshot_response_is_rendered_as_text() {
+        let snap = PageSnapshot {
+            url: "https://e.com/".into(), title: "E".into(), total: 0, elements: vec![],
+        };
+        let blocks = content_blocks(BrowserResponse::Snapshot(snap));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(blocks[0]["text"].as_str().unwrap().starts_with("E \u{2014} https://e.com/"));
+    }
+
+    /// A description is read by the model as written. A continuation line that
+    /// lost its trailing `\` keeps its indentation as a run of spaces in the
+    /// middle of a sentence — which is how `browser_snapshot` first shipped.
+    #[test]
+    fn no_tool_description_has_a_broken_line_continuation() {
+        let cat = catalogue();
+        let mut texts = vec![];
+        for tool in cat.as_array().unwrap() {
+            texts.push((tool["name"].to_string(), tool["description"].as_str().unwrap().to_string()));
+            for (prop, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+                if let Some(d) = schema["description"].as_str() {
+                    texts.push((format!("{}.{prop}", tool["name"]), d.to_string()));
+                }
+            }
+        }
+        for (what, text) in texts {
+            assert!(!text.contains("  "), "{what} has a run of spaces: {text:?}");
+        }
+    }
+
+    #[test]
+    fn the_catalogue_advertises_element_actions() {
+        let cat = catalogue();
+        let names: Vec<&str> = cat.as_array().unwrap()
+            .iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"browser_click") && names.contains(&"browser_hover"), "got {names:?}");
+    }
+
+    fn click_target(args: Value) -> Result<ElementTarget, (i64, String)> {
+        match parse_command("browser_click", &args)? {
+            BrowserCommand::Click { target } => Ok(target),
+            other => panic!("expected a click command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_click_takes_a_ref_or_a_selector() {
+        assert_eq!(click_target(json!({ "ref": "e12" })), Ok(ElementTarget::Ref("e12".into())));
+        assert_eq!(
+            click_target(json!({ "selector": "#buy" })),
+            Ok(ElementTarget::Selector("#buy".into())),
+        );
+        match parse_command("browser_hover", &json!({ "ref": "e3" })).unwrap() {
+            BrowserCommand::Hover { target } => assert_eq!(target, ElementTarget::Ref("e3".into())),
+            other => panic!("expected a hover command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_ref_is_accepted_as_a_snapshot_prints_it() {
+        assert_eq!(click_target(json!({ "ref": " [e12] " })), Ok(ElementTarget::Ref("e12".into())));
+    }
+
+    /// If the two disagreed, using either would act on something the model
+    /// did not mean; neither is a call that can do anything at all.
+    #[test]
+    fn a_click_needs_exactly_one_target() {
+        for args in [json!({ "ref": "e1", "selector": "a" }), json!({}), json!({ "ref": "  " })] {
+            let err = click_target(args.clone()).expect_err("should reject");
+            assert_eq!(err.0, -32602, "{args}");
+        }
+    }
+
+    #[test]
+    fn typing_defaults_to_replacing_without_submitting() {
+        match parse_command("browser_type", &json!({ "ref": "e4", "text": "hello" })).unwrap() {
+            BrowserCommand::Type { target, text, clear, submit } => {
+                assert_eq!(target, ElementTarget::Ref("e4".into()));
+                assert_eq!(text, "hello");
+                assert!(clear && !submit);
+            }
+            other => panic!("expected a type command, got {other:?}"),
+        }
+        match parse_command("browser_type",
+            &json!({ "selector": "#q", "text": "", "clear": false, "submit": true })).unwrap() {
+            BrowserCommand::Type { text, clear, submit, .. } => {
+                assert_eq!(text, "", "typing nothing is a way to clear a field");
+                assert!(!clear && submit);
+            }
+            other => panic!("expected a type command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typing_needs_text_a_target_and_real_booleans() {
+        for args in [
+            json!({ "ref": "e4" }),
+            json!({ "text": "hi" }),
+            json!({ "ref": "e4", "text": "hi", "submit": "false" }),
+        ] {
+            let err = parse_command("browser_type", &args).expect_err("should reject");
+            assert_eq!(err.0, -32602, "{args}");
+        }
+    }
+
+    #[test]
+    fn select_takes_an_array_or_a_lone_string() {
+        let values = |args: Value| match parse_command("browser_select", &args) {
+            Ok(BrowserCommand::Select { values, .. }) => Ok(values),
+            Ok(other) => panic!("expected a select command, got {other:?}"),
+            Err(e) => Err(e.0),
+        };
+        assert_eq!(values(json!({ "ref": "e5", "values": ["IN", "Japan"] })),
+                   Ok(vec!["IN".to_string(), "Japan".to_string()]));
+        assert_eq!(values(json!({ "ref": "e5", "values": "India" })), Ok(vec!["India".to_string()]));
+        assert_eq!(values(json!({ "ref": "e5", "values": [] })), Err(-32602));
+        assert_eq!(values(json!({ "ref": "e5", "values": [1] })), Err(-32602));
+        assert_eq!(values(json!({ "ref": "e5" })), Err(-32602));
+    }
+
+    #[test]
+    fn a_key_press_may_go_to_whatever_has_focus() {
+        match parse_command("browser_press_key", &json!({ "key": "Escape" })).unwrap() {
+            BrowserCommand::PressKey { target, key } => {
+                assert_eq!(target, None);
+                assert_eq!(key, "Escape");
+            }
+            other => panic!("expected a key press, got {other:?}"),
+        }
+        match parse_command("browser_press_key", &json!({ "key": " ", "ref": "[e2]" })).unwrap() {
+            BrowserCommand::PressKey { target, key } => {
+                assert_eq!(target, Some(ElementTarget::Ref("e2".into())));
+                assert_eq!(key, " ");
+            }
+            other => panic!("expected a key press, got {other:?}"),
+        }
+        for args in [json!({}), json!({ "key": "" }), json!({ "key": "a", "ref": "e1", "selector": "b" })] {
+            let err = parse_command("browser_press_key", &args).expect_err("should reject");
+            assert_eq!(err.0, -32602, "{args}");
+        }
+    }
+
+    #[test]
+    fn keyboard_tools_list_their_own_arguments_as_required() {
+        let cat = catalogue();
+        let tool = |name: &str| cat.as_array().unwrap().iter()
+            .find(|t| t["name"] == name).cloned().unwrap_or_else(|| panic!("{name} is listed"));
+        for (name, req) in [("browser_type", "text"), ("browser_select", "values"), ("browser_press_key", "key")] {
+            let schema = &tool(name)["inputSchema"];
+            assert_eq!(schema["required"], json!([req]), "{name}");
+            assert!(schema["properties"]["ref"].is_object(), "{name} takes a ref");
+            assert!(schema["properties"]["selector"].is_object(), "{name} takes a selector");
+        }
+    }
+
+    #[test]
+    fn an_unknown_tool_is_rejected() {
+        let err = parse_command("browser_teleport", &json!({})).expect_err("should reject");
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("browser_teleport"));
+    }
 }

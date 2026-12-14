@@ -18,14 +18,17 @@ control surface over it.
 ```
 ferrox (bin)                     src/main.rs — CLI, logging, MCP installer
 └── ferrox-shell                 window, event loop, chrome, WebViews, MCP server
-    ├── ferrox-api               typed command bus  (leaf)
-    ├── ferrox-ai ── ferrox-net  Claude Messages API
+    ├── ferrox-api               typed command bus    (leaf)
+    ├── ferrox-ai                Claude Messages API  (leaf)
     ├── ferrox-config            profiles, TOML, sessions
     ├── ferrox-store             per-profile SQLite   (leaf)
     └── ferrox-net               HTTP for favicons    (leaf)
 
 ferrox-pdf                       dormant — in the workspace, depended on by nothing
 ```
+
+`ferrox-ai` builds its own `reqwest` client rather than going through
+`ferrox-net`; both use `native-tls`, so one binary links one TLS stack.
 
 **The dependency rule: a crate may only depend on crates below it in that list,
 and `ferrox-api` must stay a leaf.** `ferrox-api` defines the vocabulary the MCP
@@ -58,7 +61,7 @@ the one architectural invariant worth being strict about.
 The chrome and the page are **not composited together**. egui paints only the
 strips above, below, and beside the content area; the WebView is a native child
 window that Windows draws over that region. `apply_webview_bounds()` and
-`resize_webviews()` (`crates/ferrox-shell/src/lib.rs:497`, `:508`) keep the
+`resize_webviews()` (`crates/ferrox-shell/src/lib.rs:618`, `:629`) keep the
 child window's rectangle in sync with the egui layout. This is why opening the
 sidebar physically narrows the WebView rather than drawing on top of it — there
 is no "on top of" available.
@@ -93,7 +96,7 @@ main thread            channel              worker
     └─ apply result to state
 ```
 
-`BrowserState::poll()` (`lib.rs:521`) is called once per redraw and drains every
+`BrowserState::poll()` (`lib.rs:642`) is called once per redraw and drains every
 channel with `try_recv()` — it never blocks. `Event::AboutToWait` requests a
 redraw unconditionally, so ferrox renders continuously rather than on demand.
 That costs idle CPU (see [`_internal/known-issues.md`](_internal/known-issues.md))
@@ -105,7 +108,7 @@ but means a result is never left sitting in a channel.
 
 ```
 address bar / link click
-  └─► TabState::navigate()            lib.rs:213
+  └─► TabState::navigate()            lib.rs:295
         └─► wry webview.load_url()
               └─► WebView2 fetches and renders — ferrox is not involved
                     └─► with_navigation_handler   ─► PageEvent::NavStarted
@@ -115,7 +118,7 @@ address bar / link click
 ```
 
 ferrox never sees page bytes. The callbacks registered in `build_webview()`
-(`lib.rs:348`) are its only window into what the page is doing, which is why
+(`lib.rs:443`) are its only window into what the page is doing, which is why
 `PageEvent` has exactly three variants.
 
 ### 2. AI sidebar — browser asks the model
@@ -124,11 +127,11 @@ Two stages, because extracting page text is itself asynchronous:
 
 ```
 user types a question
-  └─► TabState::ask_ai()                        lib.rs:239
+  └─► TabState::ask_ai()                        lib.rs:321
         └─► evaluate_script_with_callback("document.body.innerText")
               └─► callback ─► page_text_tx ─► (page_text, question)
 
-poll() drains page_text_rx                      lib.rs:309
+poll() drains page_text_rx                      lib.rs:403
   └─► rt.spawn(AiClient::ask_stream(...))
         └─► SSE deltas ─► AiStreamEvent::Chunk ─► ai_reply_tx
 poll() drains ai_reply_rx ─► append to ai_response, redraw
@@ -150,10 +153,19 @@ ferrox-api command bus     tokio mpsc, capacity 64
   │
   ▼
 main thread, AboutToWait   lib.rs — rx.try_recv() in a loop
-  └─► BrowserState::dispatch_command()          lib.rs:635
+  └─► BrowserState::dispatch_command()          lib.rs:817
         ├─ synchronous commands  ─► oneshot reply immediately
-        └─ JS-injection commands ─► queue on mcp_pending_js, reply from poll()
+        ├─ JS-injection commands ─► inject_js() registers an id in
+        │                            mcp_pending_js; poll() routes the
+        │                            callback back to it by that id
+        └─ Screenshot            ─► capture_viewport() does the same through
+                                     mcp_pending_capture; the bytes come from
+                                     WebView2's CapturePreview (capture.rs)
 ```
+
+Both deferred paths share one implementation, `PendingMap<M>`, because they share
+the whole problem: a WebView2 callback that arrives later, on this same thread,
+and must reach the request that issued it or expire rather than strand it.
 
 This is the path that makes ferrox interesting, and it is documented in full in
 [llm-integration.md](llm-integration.md).
@@ -171,24 +183,26 @@ This is the path that makes ferrox interesting, and it is documented in full in
 ```
 
 Isolation is a filesystem guarantee, not a runtime flag. Each profile gets its
-own `wry::WebContext` (`lib.rs:418`), so two profiles can hold two different
+own `wry::WebContext` (`lib.rs:515`), so two profiles can hold two different
 logins to the same site simultaneously.
 
 ## Where the seams are
 
 Worth knowing before changing anything:
 
-- **`draw_chrome()` is 375 lines** (`lib.rs:804`) and does layout, input
+- **`draw_chrome()` is 375 lines** (`lib.rs:941`) and does layout, input
   handling, and state mutation together. Deferred-mutation patterns
   (`activate_idx`, `close_idx`, `toggle_group`) appear throughout because egui's
   borrow of `state` conflicts with mutating it mid-render. This is the first
   thing to split up.
-- **The software rasteriser** (`lib.rs:1265-1368`) draws egui by walking
+- **The software rasteriser** (`lib.rs:1400-1503`) draws egui by walking
   triangles in scalar Rust. It is correct and slow, and it exists because the
   GPU path was tied to the deleted render pipeline. See
   [roadmap.md](roadmap.md).
-- **`ferrox-shell` has no tests.** 1,700 lines, zero. The tested crates are
-  `ferrox-api` (14), `ferrox-config` (9), `ferrox-store` (2), `ferrox-pdf` (1).
+- **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
+  and needs a window and an event loop, so the 26 tests it does have cover only
+  what is reachable without one. Elsewhere: `ferrox-ai` (15), `ferrox-api` (14),
+  `ferrox-config` (10), `ferrox-net` (5), `ferrox-store` (2), `ferrox-pdf` (1).
 - **Back/forward/reload go through JavaScript** (`history.back()`), not wry's
   native navigation. It works and it is fragile — see
   [`modules/ferrox-shell.md`](modules/ferrox-shell.md).

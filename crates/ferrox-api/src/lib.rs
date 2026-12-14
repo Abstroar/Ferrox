@@ -43,6 +43,330 @@ pub enum ScrollDirection {
     Bottom,
 }
 
+// ── Capture ─────────────────────────────────────────────────────────────────
+
+/// Encoded format a capture is returned in.
+///
+/// PNG is lossless and the right default for reading text off a page. JPEG is
+/// for pages that are mostly imagery, where it is a fraction of the size; on a
+/// page of text it is often *larger* than the PNG, because flat colour is
+/// exactly what PNG compresses best.
+///
+/// Neither choice changes what a capture costs a model to look at. That is set
+/// by the pixel count, which is what `CaptureOptions::max_width` and the budget
+/// in `ferrox-shell`'s `capture::fit` control.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    /// MIME type for this format. Single definition, so the capture layer and
+    /// the MCP content block cannot label the same bytes differently.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png  => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+
+    /// Parse the wire spelling used by the `browser_screenshot` tool argument.
+    /// `jpg` is accepted alongside `jpeg` because a model will write both.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "png"          => Some(Self::Png),
+            "jpeg" | "jpg" => Some(Self::Jpeg),
+            _              => None,
+        }
+    }
+}
+
+/// What a screenshot request asks for beyond "capture the page".
+///
+/// `format` and `max_width` only ever make the result *cheaper*. `max_width`
+/// cannot enlarge a capture, and a budget is applied on top of it that the
+/// caller cannot raise - see `ferrox-shell`'s `capture::fit`.
+///
+/// `full_page` is the one field that makes a capture *more* expensive to
+/// produce - it resizes the live WebView - but not more expensive to look at:
+/// the same pixel budget applies afterwards, which is why a tall page comes
+/// back scaled well down. See [`CaptureScope`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureOptions {
+    pub format: ImageFormat,
+    /// Shrink the capture to at most this many pixels wide.
+    pub max_width: Option<u32>,
+    /// Capture the whole scrollable document rather than what is on screen.
+    pub full_page: bool,
+}
+
+/// How much of the page a capture covers.
+///
+/// This is an *outcome*, not a request: `CaptureOptions::full_page` asks, and
+/// the scope records what was actually possible. A document taller than ferrox
+/// will capture in one image comes back as `FullPageTruncated`, so the caller
+/// learns there is more page below rather than assuming it saw everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureScope {
+    /// What was on screen at the moment of capture.
+    #[default]
+    Viewport,
+    /// The whole document, top to bottom.
+    FullPage,
+    /// The top of a document too tall to capture whole. `document_height` is
+    /// what the full document measures, in CSS pixels.
+    FullPageTruncated { document_height: u32 },
+}
+
+/// A captured image, and what it cost to fit inside the response budget.
+///
+/// `source_*` is what was actually on screen; `width`/`height` is what the
+/// model receives. They differ when the capture was scaled down, and the
+/// difference is reported rather than hidden - a model reasoning about a
+/// position in the image needs to know the image is not 1:1 with the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedImage {
+    pub format:        ImageFormat,
+    pub bytes:         Vec<u8>,
+    pub width:         u32,
+    pub height:        u32,
+    pub source_width:  u32,
+    pub source_height: u32,
+    /// How much of the page these pixels cover.
+    pub scope:         CaptureScope,
+}
+
+impl CapturedImage {
+    pub fn mime(&self) -> &'static str {
+        self.format.mime()
+    }
+
+    /// Whether the delivered pixels are smaller than what was captured.
+    pub fn was_downscaled(&self) -> bool {
+        (self.width, self.height) != (self.source_width, self.source_height)
+    }
+
+    /// One line describing the image, sent alongside it as a text block.
+    ///
+    /// Cheap - a couple of dozen tokens against an image worth a thousand - and
+    /// it is the only place the scale factor is recoverable, since an `image`
+    /// content block carries no metadata of its own.
+    pub fn describe(&self) -> String {
+        let kind = match self.format {
+            ImageFormat::Png  => "PNG",
+            ImageFormat::Jpeg => "JPEG",
+        };
+        let of = match self.scope {
+            CaptureScope::Viewport                 => "the viewport".to_string(),
+            CaptureScope::FullPage                 => "the full page".to_string(),
+            CaptureScope::FullPageTruncated { .. } =>
+                format!("the top {} px of the page", self.source_height),
+        };
+
+        let mut line = if self.was_downscaled() {
+            format!(
+                "{kind} screenshot of {of}, {}\u{d7}{} \u{2014} scaled down from {}\u{d7}{}.",
+                self.width, self.height, self.source_width, self.source_height,
+            )
+        } else {
+            format!("{kind} screenshot of {of}, {}\u{d7}{}.", self.width, self.height)
+        };
+
+        // The one case where the image is not the whole story: handing back the
+        // top of a long document without saying so reads as "this is the page".
+        if let CaptureScope::FullPageTruncated { document_height } = self.scope {
+            line.push_str(&format!(
+                " The document is {document_height} px tall, so this is the top of it \u{2014} \
+                 scroll or read the page text to reach the rest.",
+            ));
+        }
+        line
+    }
+}
+
+// ── Page snapshot ─────────────────────────────────────────────────────────────
+
+/// One line of a [`PageSnapshot`]: something on the page the model can act on,
+/// or a heading that says whereabouts on the page it is.
+///
+/// Deserialised straight from what the page-side script returns, so field names
+/// follow its JSON; everything but `role` is optional there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotElement {
+    /// The handle for acting on this element, like `e12`. Stable for as long as
+    /// the document lives; `None` for headings, which are context, not targets.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference:   Option<String>,
+    /// ARIA role, explicit or implied by the tag: `link`, `button`, `textbox`…
+    pub role:        String,
+    /// Approximate accessible name — what a screen reader would announce.
+    #[serde(default)]
+    pub name:        String,
+    /// Current value of a control that holds one. Passwords arrive masked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value:       Option<String>,
+    /// `<input type>`, when it says more than the role does (`email`, `date`).
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub input_type:  Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href:        Option<String>,
+    /// Heading level, 1–3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level:       Option<u8>,
+    /// `checked`, `disabled`, `expanded`, `offscreen`, …
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states:      Vec<String>,
+}
+
+/// What on the current page can be acted on, in document order.
+///
+/// The model's alternative to guessing CSS selectors out of raw HTML: every
+/// visible interactive element gets a short `ref`, a role and a name, which is
+/// enough to say "click the second *Add to cart*" without reading markup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSnapshot {
+    pub url:      String,
+    #[serde(default)]
+    pub title:    String,
+    /// Interactive elements on the page, including any past the limit.
+    pub total:    usize,
+    pub elements: Vec<SnapshotElement>,
+}
+
+impl PageSnapshot {
+    /// How many interactive elements a snapshot lists unless asked otherwise.
+    /// Each line is ~15–25 tokens, so this is a few thousand at most.
+    pub const DEFAULT_LIMIT: usize = 250;
+    /// The most a caller can ask for. A page with more than this many controls
+    /// is better read in pieces than paid for in one reply.
+    pub const MAX_LIMIT: usize = 1000;
+
+    /// How many interactive elements this snapshot actually lists.
+    pub fn listed(&self) -> usize {
+        self.elements.iter().filter(|e| e.reference.is_some()).count()
+    }
+
+    /// The snapshot as the text the model reads: a header, then one line per
+    /// element, headings as `#` lines so the structure reads at a glance.
+    pub fn render(&self) -> String {
+        let mut out = if self.title.trim().is_empty() {
+            self.url.clone()
+        } else {
+            format!("{} \u{2014} {}", self.title.trim(), self.url)
+        };
+        out.push('\n');
+
+        let listed = self.listed();
+        if self.total == 0 {
+            out.push_str("No visible interactive elements on this page.\n");
+        } else if listed < self.total {
+            out.push_str(&format!(
+                "{} interactive elements; showing the first {listed} in document order \
+                 \u{2014} pass a larger limit to see the rest. Refs stay valid until the \
+                 page navigates.\n",
+                self.total,
+            ));
+        } else {
+            out.push_str(&format!(
+                "{} interactive element{}. Refs stay valid until the page navigates.\n",
+                self.total,
+                if self.total == 1 { "" } else { "s" },
+            ));
+        }
+
+        for el in &self.elements {
+            out.push('\n');
+            out.push_str(&el.render());
+        }
+        out
+    }
+}
+
+impl SnapshotElement {
+    fn render(&self) -> String {
+        let Some(reference) = &self.reference else {
+            let level = usize::from(self.level.unwrap_or(1).clamp(1, 6));
+            return format!("{} {}", "#".repeat(level), self.name);
+        };
+
+        let mut line = format!("[{reference}] {}", self.role);
+        if !self.name.is_empty() {
+            line.push(' ');
+            line.push_str(&quote(&self.name));
+        }
+        if let Some(t) = &self.input_type {
+            line.push_str(&format!(" type={t}"));
+        }
+        if let Some(v) = &self.value {
+            line.push_str(&format!(" value={}", quote(v)));
+        }
+        if let Some(p) = &self.placeholder {
+            line.push_str(&format!(" placeholder={}", quote(p)));
+        }
+        if let Some(h) = &self.href {
+            line.push_str(&format!(" \u{2192} {h}"));
+        }
+        if !self.states.is_empty() {
+            line.push_str(&format!(" ({})", self.states.join(", ")));
+        }
+        line
+    }
+}
+
+/// Quote a page-supplied string so a name containing `"` cannot be misread as
+/// the end of one. JSON's escaping, because a model reads it without effort.
+fn quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+}
+
+// ── Element actions ───────────────────────────────────────────────────────────
+
+/// Which element an action is aimed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElementTarget {
+    /// A ref from `browser_snapshot`, like `e12`. Resolved against the page's
+    /// own registry, so a ref from before a navigation cannot hit anything.
+    Ref(String),
+    /// A CSS selector, for when there is no snapshot to hand. The first match
+    /// in document order, open shadow roots included.
+    Selector(String),
+}
+
+/// What an element action did, as the page reports it. Failures do not come
+/// back as this — they are a [`BrowserResponse::Error`] with the page's reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReport {
+    /// What was done, as a past-tense phrase that reads before the element:
+    /// `clicked`, `hovered`, `typed into`, `selected in`, `pressed Enter on`.
+    pub did:     String,
+    /// The element it was done to — ref, role and name, as in a snapshot.
+    pub element: SnapshotElement,
+    /// Anything the model should know about how it went: a selector that
+    /// matched more than one element, a hit test that could not be made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes:   Vec<String>,
+}
+
+impl ActionReport {
+    /// `Clicked [e8] button "Pay now".`, then each note on its own line.
+    pub fn render(&self) -> String {
+        let mut chars = self.did.chars();
+        let did: String = chars.next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        let mut out = format!("{did} {}.", self.element.render());
+        for note in &self.notes {
+            out.push('\n');
+            out.push_str(note);
+        }
+        out
+    }
+}
+
 // ── Command ───────────────────────────────────────────────────────────────────
 
 /// Every action an MCP tool can ask the browser to perform.
@@ -65,12 +389,38 @@ pub enum BrowserCommand {
     GetHistory     { limit: Option<usize> },
     GetBookmarks,
     AddBookmark    { url: String, title: String },
-    TakeScreenshot,
+    /// Capture the active tab as an image, sized to fit the response budget.
+    /// The viewport by default, or the whole document when
+    /// `options.full_page` is set. Answered with [`BrowserResponse::Image`].
+    Screenshot     { options: CaptureOptions },
+    /// List the active tab's visible interactive elements, each with a `ref`,
+    /// up to `limit` of them. Answered with [`BrowserResponse::Snapshot`].
+    Snapshot       { limit: usize },
+    /// Click an element. Answered with [`BrowserResponse::Action`], or an
+    /// error saying why the click was refused.
+    Click          { target: ElementTarget },
+    /// Move the pointer onto an element without clicking.
+    Hover          { target: ElementTarget },
+    /// Type `text` into a text field or contenteditable, key by key, replacing
+    /// what is there unless `clear` is false, then press Enter if `submit`.
+    Type           { target: ElementTarget, text: String, clear: bool, submit: bool },
+    /// Choose options of a `<select>`, each named by value or visible label.
+    Select         { target: ElementTarget, values: Vec<String> },
+    /// Press a key combination like `Enter` or `Shift+Tab`, on `target` (which
+    /// is focused first) or, with none, on whatever has focus.
+    PressKey       { target: Option<ElementTarget>, key: String },
 }
 
 // ── Response ──────────────────────────────────────────────────────────────────
 
 /// Return value sent back over the oneshot channel after a `BrowserCommand`.
+///
+/// Every variant here is one the browser can actually produce. `Image` arrived
+/// with `ICoreWebView2::CapturePreview` — reached through `wry`'s
+/// `WebViewExtWindows::controller()`, since `wry 0.40` has no capture API of its
+/// own. It was absent until then rather than stubbed, because an enum that
+/// promises more than the browser delivers is worse than one that is honestly
+/// small.
 #[derive(Debug)]
 pub enum BrowserResponse {
     Ok,
@@ -82,7 +432,12 @@ pub enum BrowserResponse {
     JsResult(serde_json::Value),
     History(Vec<HistoryEntry>),
     Bookmarks(Vec<BookmarkEntry>),
-    Screenshot(Vec<u8>),
+    /// A capture, with the dimensions needed to interpret it. The bytes are
+    /// the encoded image — *not* base64. The MCP layer encodes at the transport
+    /// boundary, so nothing inside the browser carries an inflated copy.
+    Image(CapturedImage),
+    Snapshot(PageSnapshot),
+    Action(ActionReport),
     Error(String),
 }
 
@@ -334,6 +689,166 @@ mod tests {
         assert!(matches!(resp, BrowserResponse::TabId(id) if id == "tab-1"));
     }
 
+    /// A capture with plausible metadata, for the tests that only care that it
+    /// survives a trip somewhere.
+    fn sample_image() -> CapturedImage {
+        CapturedImage {
+            format:        ImageFormat::Png,
+            // The PNG magic number — enough to prove the bytes arrive intact.
+            bytes:         vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            width:         1280,
+            height:        704,
+            source_width:  1280,
+            source_height: 704,
+            scope:         CaptureScope::Viewport,
+        }
+    }
+
+    #[tokio::test]
+    async fn round_trip_screenshot() {
+        let (sender, mut rx) = command_bus();
+
+        let handle = tokio::spawn(async move {
+            sender
+                .send(BrowserCommand::Screenshot {
+                    options: CaptureOptions {
+                        format:    ImageFormat::Jpeg,
+                        max_width: Some(640),
+                        full_page: true,
+                    },
+                })
+                .await
+                .unwrap()
+        });
+
+        let (cmd, tx) = rx.recv().await.unwrap();
+        // The sizing the model asked for has to reach the browser, not just the
+        // fact that it wants a picture.
+        assert!(matches!(
+            cmd,
+            BrowserCommand::Screenshot {
+                options: CaptureOptions {
+                    format:    ImageFormat::Jpeg,
+                    max_width: Some(640),
+                    full_page: true,
+                }
+            }
+        ));
+        let image = sample_image();
+        let _ = tx.send(BrowserResponse::Image(image.clone()));
+
+        let resp = handle.await.unwrap();
+        match resp {
+            BrowserResponse::Image(got) => assert_eq!(got, image),
+            other => panic!("expected Image response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_can_fail_without_bytes() {
+        let (sender, mut rx) = command_bus();
+
+        let handle = tokio::spawn(async move {
+            sender
+                .send(BrowserCommand::Screenshot { options: CaptureOptions::default() })
+                .await
+                .unwrap()
+        });
+
+        let (_, tx) = rx.recv().await.unwrap();
+        let _ = tx.send(BrowserResponse::Error("capture failed".into()));
+
+        let resp = handle.await.unwrap();
+        assert!(matches!(resp, BrowserResponse::Error(m) if m == "capture failed"));
+    }
+
+    #[test]
+    fn a_capture_at_full_size_says_only_its_size() {
+        let d = sample_image().describe();
+        assert!(d.contains("PNG"),      "got {d}");
+        assert!(d.contains("1280"),     "got {d}");
+        assert!(d.contains("704"),      "got {d}");
+        assert!(!d.contains("scaled"),  "got {d}");
+    }
+
+    /// The scale factor is the whole reason the text block exists: a model that
+    /// measures something in the image has to be able to map it back to the page.
+    #[test]
+    fn a_downscaled_capture_reports_both_sizes() {
+        let image = CapturedImage {
+            format: ImageFormat::Jpeg,
+            width: 640,
+            height: 352,
+            ..sample_image()
+        };
+        assert!(image.was_downscaled());
+        let d = image.describe();
+        assert!(d.contains("JPEG"), "got {d}");
+        assert!(d.contains("640"),  "got {d}");
+        assert!(d.contains("1280"), "got {d}");
+        assert!(d.contains("scaled down"), "got {d}");
+    }
+
+    #[test]
+    fn image_formats_parse_from_their_wire_spelling() {
+        assert_eq!(ImageFormat::parse("png"),  Some(ImageFormat::Png));
+        assert_eq!(ImageFormat::parse("jpeg"), Some(ImageFormat::Jpeg));
+        assert_eq!(ImageFormat::parse("jpg"),  Some(ImageFormat::Jpeg));
+        assert_eq!(ImageFormat::parse("webp"), None);
+        assert_eq!(ImageFormat::parse("PNG"),  None, "the schema enum is lowercase");
+    }
+
+    #[test]
+    fn mime_types_match_the_format() {
+        assert_eq!(ImageFormat::Png.mime(),  "image/png");
+        assert_eq!(ImageFormat::Jpeg.mime(), "image/jpeg");
+        assert_eq!(sample_image().mime(),    "image/png");
+    }
+
+    /// Omitting both arguments has to mean "an ordinary screenshot", since that
+    /// is what `browser_screenshot` with no arguments turns into.
+    #[test]
+    fn default_capture_options_are_a_full_size_png() {
+        let o = CaptureOptions::default();
+        assert_eq!(o.format, ImageFormat::Png);
+        assert_eq!(o.max_width, None);
+        assert!(!o.full_page, "full_page has to be opt-in: it resizes the live WebView");
+    }
+
+    // ── describe(), across the three scopes ──────────────────────────────────
+
+    #[test]
+    fn a_full_page_capture_says_so_rather_than_claiming_the_viewport() {
+        let image = CapturedImage {
+            height:        3000,
+            source_height: 3000,
+            scope:         CaptureScope::FullPage,
+            ..sample_image()
+        };
+        let d = image.describe();
+        assert!(d.contains("full page"), "got {d}");
+        assert!(!d.contains("viewport"), "got {d}");
+        assert!(!d.contains("top of it"), "an untruncated page has no rest to warn about: {d}");
+    }
+
+    /// The truncation notice is the point of the scope: an image that looks
+    /// like a whole page but is not would be read as one.
+    #[test]
+    fn a_truncated_capture_names_both_what_it_shows_and_what_it_missed() {
+        let image = CapturedImage {
+            width:         490,
+            height:        1568,
+            source_width:  1280,
+            source_height: 4096,
+            scope:         CaptureScope::FullPageTruncated { document_height: 12_000 },
+            ..sample_image()
+        };
+        let d = image.describe();
+        assert!(d.contains("top 4096 px"), "what it shows: {d}");
+        assert!(d.contains("12000 px"),    "what it missed: {d}");
+        assert!(d.contains("scaled down"), "the scale still matters: {d}");
+    }
+
     #[tokio::test]
     async fn round_trip_execute_js() {
         let (sender, mut rx) = command_bus();
@@ -351,5 +866,114 @@ mod tests {
 
         let resp = handle.await.unwrap();
         assert!(matches!(resp, BrowserResponse::JsResult(v) if v == serde_json::json!(2)));
+    }
+
+    // ── Page snapshot ────────────────────────────────────────────────────────
+
+    /// The shape `snapshot.js` actually returns: optional fields absent rather
+    /// than null, headings with no ref.
+    const PAGE_JSON: &str = r#"{
+        "url": "https://shop.example/cart", "title": "Your cart", "total": 4,
+        "elements": [
+            {"role": "heading", "name": "Your cart", "level": 1},
+            {"ref": "e1", "role": "link", "name": "Home", "href": "https://shop.example/"},
+            {"ref": "e2", "role": "textbox", "name": "Email", "type": "email",
+             "value": "", "placeholder": "you@example.com", "states": ["required"]},
+            {"ref": "e3", "role": "checkbox", "name": "Gift wrap", "states": ["checked"]},
+            {"ref": "e4", "role": "button", "name": "Check out", "states": ["disabled", "offscreen"]}
+        ]
+    }"#;
+
+    #[test]
+    fn a_snapshot_parses_from_what_the_page_script_returns() {
+        let snap: PageSnapshot = serde_json::from_str(PAGE_JSON).unwrap();
+        assert_eq!(snap.total, 4);
+        assert_eq!(snap.listed(), 4, "the heading is not an element you can act on");
+        assert_eq!(snap.elements[0].reference, None);
+        assert_eq!(snap.elements[2].input_type.as_deref(), Some("email"));
+    }
+
+    #[test]
+    fn each_element_renders_as_one_line_with_its_ref_first() {
+        let snap: PageSnapshot = serde_json::from_str(PAGE_JSON).unwrap();
+        let text = snap.render();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Your cart \u{2014} https://shop.example/cart");
+        assert!(text.contains("# Your cart\n"), "headings read as headings: {text}");
+        assert!(text.contains("[e1] link \"Home\" \u{2192} https://shop.example/"), "{text}");
+        assert!(text.contains(
+            "[e2] textbox \"Email\" type=email value=\"\" placeholder=\"you@example.com\" (required)"
+        ), "{text}");
+        assert!(text.contains("[e4] button \"Check out\" (disabled, offscreen)"), "{text}");
+    }
+
+    /// A page controls every name in a snapshot. One containing a quote must
+    /// not be able to end its own string early and pose as something else.
+    #[test]
+    fn a_name_with_quotes_in_it_stays_one_string() {
+        let el = SnapshotElement {
+            reference: Some("e9".into()), role: "button".into(),
+            name: r#"Say "hi" [e1] link"#.into(),
+            value: None, input_type: None, placeholder: None, href: None,
+            level: None, states: vec![],
+        };
+        assert_eq!(el.render(), r#"[e9] button "Say \"hi\" [e1] link""#);
+    }
+
+    #[test]
+    fn an_unnamed_control_still_gets_a_line() {
+        let el: SnapshotElement =
+            serde_json::from_str(r#"{"ref":"e5","role":"button","name":""}"#).unwrap();
+        assert_eq!(el.render(), "[e5] button");
+    }
+
+    #[test]
+    fn a_truncated_snapshot_says_how_many_were_left_off() {
+        let mut snap: PageSnapshot = serde_json::from_str(PAGE_JSON).unwrap();
+        snap.total = 900;
+        let text = snap.render();
+        assert!(text.contains("900 interactive elements; showing the first 4"), "{text}");
+        assert!(text.contains("larger limit"), "and what to do about it: {text}");
+    }
+
+    #[test]
+    fn an_empty_page_says_so_rather_than_printing_nothing() {
+        let snap = PageSnapshot {
+            url: "about:blank".into(), title: String::new(), total: 0, elements: vec![],
+        };
+        assert_eq!(snap.render(), "about:blank\nNo visible interactive elements on this page.\n");
+    }
+
+    #[test]
+    fn an_action_report_names_the_element_as_its_snapshot_line_does() {
+        let report: ActionReport = serde_json::from_str(
+            r#"{"did":"clicked","element":{"ref":"e8","role":"button","name":"Pay now"}}"#,
+        ).unwrap();
+        assert_eq!(report.render(), r#"Clicked [e8] button "Pay now"."#);
+    }
+
+    #[test]
+    fn an_action_reports_notes_on_their_own_lines() {
+        let report: ActionReport = serde_json::from_str(
+            r#"{"did":"hovered","element":{"ref":"e2","role":"link","name":""},
+                "notes":[".nav a matched 7 elements; this was the first."]}"#,
+        ).unwrap();
+        assert_eq!(
+            report.render(),
+            "Hovered [e2] link.\n.nav a matched 7 elements; this was the first.",
+        );
+    }
+
+    #[test]
+    fn a_keyboard_report_reads_as_a_sentence() {
+        let report: ActionReport = serde_json::from_str(
+            r#"{"did":"pressed Enter on","element":{"ref":"e4","role":"searchbox","name":"Search"},
+                "notes":["Enter submitted the form through [e5] button \"Go\"."]}"#,
+        ).unwrap();
+        assert_eq!(
+            report.render(),
+            "Pressed Enter on [e4] searchbox \"Search\".\n\
+             Enter submitted the form through [e5] button \"Go\".",
+        );
     }
 }

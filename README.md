@@ -19,11 +19,13 @@ Working, early, Windows-only in practice.
 
 **What works:** multi-tab browsing with per-profile isolation (cookies, cache,
 history, bookmarks, theme), tab groups, find-in-page, session restore, favicons,
-address-bar history suggestions, a streaming Claude sidebar, and a 17-tool MCP
+address-bar history suggestions, a streaming Claude sidebar, and a 24-tool MCP
 server.
 
-**What doesn't yet:** no screenshots, so a model driving ferrox works blind. No
-structured clicking — interaction goes through raw JavaScript. No tool
+**What doesn't yet:** no element-cropped screenshots. A model can snapshot the
+page and click, hover, type, select and press keys by element ref, but cannot
+yet wait for the page to react. No page-change notifications, so a model waiting on a
+load can only poll. No tool
 allowlists or confirmation prompts, which is why you should give a model its own
 profile rather than the one signed into your bank.
 
@@ -88,12 +90,12 @@ WebView may only be touched from the main thread.
 ## Tests
 
 ```bash
-cargo test --workspace              # 31, all offline
+cargo test --workspace              # 73, all offline
 cargo test --workspace -- --ignored # + 2 that hit the network
 ```
 
-Coverage is uneven and the docs say so: `ferrox-api` is well tested,
-`ferrox-shell` has no tests at all.
+Coverage is uneven and the docs say so: `ferrox-api` is well tested, while most
+of `ferrox-shell` holds a live WebView and cannot be tested without a window.
 
 ## License
 

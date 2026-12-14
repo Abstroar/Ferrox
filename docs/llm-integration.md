@@ -57,17 +57,17 @@ validation are ours to maintain.
 
 | Method | Handler | Notes |
 |---|---|---|
-| `initialize` | `mcp.rs:122` | Advertises protocol `2024-11-05`, tools + resources |
-| `tools/list` | `mcp.rs:135` | The 17-tool catalogue |
-| `tools/call` | `mcp.rs:240` | Maps tool name → `BrowserCommand` |
-| `resources/list` | `mcp.rs:322` | Three `browser://` resources |
-| `resources/read` | `mcp.rs:336` | |
+| `initialize` | `mcp.rs:124` | Advertises protocol `2024-11-05`, tools + resources |
+| `tools/list` | `mcp.rs:137` | The 24-tool catalogue |
+| `tools/call` | `mcp.rs:267` | Maps tool name → `BrowserCommand` |
+| `resources/list` | `mcp.rs:408` | Three `browser://` resources |
+| `resources/read` | `mcp.rs:422` | |
 | `ping` | — | Returns `{}` |
 
 Notifications (messages with no `id`) are consumed and not answered, as the spec
-requires (`mcp.rs:93`).
+requires (`mcp.rs:95`).
 
-### The 17 tools
+### The 24 tools
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -76,7 +76,7 @@ requires (`mcp.rs:93`).
 | `browser_get_page_text` | — | `document.body.innerText` |
 | `browser_get_page_html` | — | `documentElement.outerHTML` |
 | `browser_list_tabs` | — | JSON array of `{id, url, title, active}` |
-| `browser_new_tab` | `url?` | The new tab's id |
+| `browser_new_tab` | `url?` | The new tab's id (no `url` opens the profile homepage) |
 | `browser_close_tab` | `tab_id` | OK |
 | `browser_switch_tab` | `tab_id` | OK |
 | `browser_go_back` | — | OK |
@@ -88,15 +88,26 @@ requires (`mcp.rs:93`).
 | `browser_get_history` | `limit?` | JSON array of history entries |
 | `browser_get_bookmarks` | — | JSON array of bookmarks |
 | `browser_add_bookmark` | `url`, `title` | OK |
+| `browser_screenshot` | `format?`, `max_width?`, `full_page?` | The viewport or whole document as an MCP `image` block, captioned with its size |
+| `browser_snapshot` | `limit?` | Visible interactive elements, one per line, each with a `ref` — see [Snapshots](#snapshots) |
+| `browser_click` | `ref` or `selector` | `Clicked [e8] button "Pay now".`, or why it refused — see [Acting on elements](#acting-on-elements) |
+| `browser_hover` | `ref` or `selector` | `Hovered [e3] generic "Products".`, or why it refused |
+| `browser_type` | `ref` or `selector`, `text`, `clear?`, `submit?` | `Typed into [e4] textbox "Email".`, plus what Enter did and whether the field holds what was typed — see [Typing, selecting, keys](#typing-selecting-keys) |
+| `browser_select` | `ref` or `selector`, `values` | `Selected in [e5] combobox "Country".` and what is now selected |
+| `browser_press_key` | `key`, `ref?` or `selector?` | `Pressed Enter on [e4] searchbox "Search".` and what the key did |
 
-`browser_execute_js` is the escape hatch — anything not covered above (clicking a
-selector, reading a specific element, filling a field) is one `evaluate_script`
-away. That is deliberate for now, but it means the model reaches for raw JS where
-a first-class `browser_click` tool would be safer and more legible. See
-[roadmap.md](roadmap.md).
+`browser_execute_js` is the escape hatch — anything not covered above is one
+`evaluate_script` away. The element tools — snapshot, click, hover, type,
+select, press_key — exist so that the ordinary work of using a page does not
+need it: they are narrower, they refuse instead of guessing, and their replies
+say what happened. See [roadmap.md](roadmap.md) for what is still missing.
+
+`browser_get_url` and `browser_list_tabs` report the URL WebView2 has *now*, not
+the one the last page load finished on, so a `#hash` link or a `pushState`
+router that a click set off shows up straight away.
 
 Tabs are addressed by **session-scoped** ids (`tab-0`, `tab-1`, …) assigned from
-a counter that only increases (`lib.rs:460`). Ids are not reused within a run and
+a counter that only increases (`lib.rs:615`). Ids are not reused within a run and
 do not survive a restart, so a model should call `browser_list_tabs` rather than
 assume an id it saw earlier is still valid.
 
@@ -124,7 +135,7 @@ mcp.rs  tools_call()
 main thread, Event::AboutToWait                lib.rs
    │  while let Some((cmd, tx)) = rx.try_recv()
    ▼
-BrowserState::dispatch_command(cmd, tx)        lib.rs:635
+BrowserState::dispatch_command(cmd, tx)        lib.rs:816
 ```
 
 `try_recv()` is deliberate: a blocking receive here would stall the event loop
@@ -138,45 +149,265 @@ From `dispatch_command`, commands split in two:
 
 **JS-injection** — `GetPageText`, `GetPageHtml`, `ExecuteJs` cannot answer
 immediately. WebView2 returns script results through a callback, so
-`dispatch_command` starts the script, pushes `(JsTransformer, oneshot::Sender)`
-onto the `mcp_pending_js` queue, and returns. The callback pushes its raw string
-onto `mcp_js_result_rx`; the next `poll()` (`lib.rs:530`) pops the queue front
-and pairs them:
+`inject_js` registers the request in `PendingJsMap`, which hands back an **id**,
+starts the script with a callback closure that carries that id, and returns. The
+callback sends `(id, raw)` on `mcp_js_result_rx`; the next `poll()` routes each
+result to the request that asked for it:
 
 ```rust
-while let Ok(raw) = self.mcp_js_result_rx.try_recv() {
-    if let Some((transformer, tx)) = self.mcp_pending_js.pop_front() {
-        let _ = tx.send(transformer.apply(raw));
-    }
+while let Ok((id, raw)) = self.mcp_js_result_rx.try_recv() {
+    self.mcp_pending_js.complete(id, raw);
 }
+self.mcp_pending_js.expire(JS_CALLBACK_TIMEOUT);
 ```
 
-`JsTransformer` (`lib.rs:63`) is what turns one untyped string into the right
-`BrowserResponse` — `Text`, `Html`, or `JsResult` with the string parsed as JSON.
+This used to pair results with requests strictly FIFO, which WebView2 does not
+guarantee: two JS commands in flight could have their answers swapped. The id
+lives in the Rust closure rather than in the injected script, so nothing about
+the page changes and no escaping or `eval` is involved — a result can only reach
+the command that issued it, and an id with no entry is dropped rather than
+answered to the wrong caller.
 
-> **Known limitation.** Pairing is strictly FIFO: the *n*-th result is matched to
-> the *n*-th pending request. WebView2 gives no ordering guarantee across
-> concurrent `evaluate_script_with_callback` calls, so two JS commands in flight
-> at once can have their answers swapped. Today the MCP client sends one tool
-> call at a time and this does not bite; it is a correctness bug waiting for the
-> first parallel caller. The fix is a request id carried through the injected
-> script. Tracked in [`_internal/known-issues.md`](_internal/known-issues.md).
+A callback that never fires — a navigation mid-script, a crashed renderer —
+would otherwise strand its caller forever. `expire` drops entries after 30
+seconds, which closes the `oneshot` and surfaces as `"browser did not respond"`.
+
+`JsTransformer` is what turns one untyped string into the right
+`BrowserResponse`. WebView2 hands back the script result **JSON-encoded**, so
+`Text` and `Html` decode it back to real characters; `JsResult` keeps the JSON
+value.
+
+The map is generic — `PendingMap<M>`, where `M` is whatever the completion needs
+to build a response. JS injection uses `M = JsTransformer`; viewport capture uses
+`M = ()`, since its bytes arrive ready to send. Both get the same id routing and
+the same 30-second expiry from one implementation.
+
+## Screenshots
+
+`browser_screenshot` returns the active tab's viewport — or, with `full_page`,
+the whole document — as an MCP `image` content block. The path is `crates/ferrox-shell/src/capture.rs`:
+
+```
+BrowserCommand::Screenshot { options }
+  → capture_viewport()          registers in PendingMap<CaptureOptions>, gets an id
+  → capture::capture_png()      wry's WebViewExtWindows::controller()
+                                  → ICoreWebView2::CapturePreview(PNG, IStream)
+  → completion handler          fires on the main thread, sends (id, bytes)
+  → poll()                      routes by id, then capture::fit() sizes and
+                                  encodes → BrowserResponse::Image
+  → mcp.rs content_blocks()     a caption, then base64 at the transport edge
+```
+
+`wry 0.40` has no capture API; this reaches past it to WebView2's own, which is
+why `ferrox-shell` depends on `windows` and `webview2-com` directly. Versions
+track wry's so there is one copy of each in the tree.
+
+**By default it captures the viewport, not the document.** The WebView is sized
+to the content area, so a capture contains the page and none of ferrox's toolbar,
+tab strip, or sidebar — the frame a model driving the page should be reasoning
+about.
+
+### Full-page capture
+
+`full_page: true` photographs the whole document by briefly *making the viewport
+the document*: measure `scrollHeight`, stretch the WebView to it, wait for the
+page to confirm the new size, capture, then put the WebView and the scroll
+position back. It is several WebView2 round trips rather than one, so it runs as
+a small state machine driven from `poll()` — see
+[modules/ferrox-shell.md](modules/ferrox-shell.md#full-page-capture).
+
+What the model should know about the result:
+
+- **It is capped at 4096 px of document.** Anything taller comes back as the top
+  4096 px, and the caption says so and gives the real document height. Past that
+  point the image would arrive too narrow to read once the pixel budget scales it.
+- **It is visible to the page.** The page sees a resize event and a scroll to the
+  top and back. `position: fixed` headers appear once, at the top; content laid
+  out in `vh` is laid out against the stretched viewport, so a `100vh` hero is
+  document-tall in the picture. That is the trade for not stitching.
+- **It is not free.** A 3,400 px page arrives at about 590×1568 — the same ~1,150k
+  pixel budget as any capture, so roughly the same token cost as a viewport shot,
+  spread thinner. Small text will not survive; `browser_get_page_text` is the
+  tool for reading.
+- **One at a time.** A second full-page request while one runs is refused rather
+  than queued, because both would be resizing the same WebView.
+
+Encoding happens in `content_blocks`, at the boundary, so no part of the browser
+carries the ~33%-inflated base64 copy. `response_text` — the text-only path that
+`resources/read` uses — describes the image rather than inlining it.
+
+### What a capture costs, and the two knobs
+
+A screenshot is the most expensive thing a tool call can return, and the cost is
+**pixels, not bytes**: 1280×704 is ~1,200 image tokens whatever it compresses to.
+
+- **`max_width`** is the knob that matters. Cost scales with pixel count, so
+  halving the width quarters it — a 400 px shot of the standard viewport costs
+  about a tenth of a full one.
+- **`format`** is situational. `png` (the default) is lossless and right for
+  reading small text. `jpeg` is smaller only on image-heavy pages; on a page of
+  text it is usually *larger* than the PNG, because flat colour is exactly what
+  PNG compresses best. Either way the token cost is identical, since the
+  dimensions are.
+
+On top of whatever is asked for, a capture is scaled to fit a budget the caller
+cannot raise: a 1568 px long edge (past which the Claude API resizes it anyway)
+and ~1.15M pixels total. The ordinary viewport is under both, so a viewport shot
+is untouched; a full-page capture almost always hits it, which is what keeps one
+from arriving as a five-figure token bill. The rules are in `capture::fit_within` and documented in
+[modules/ferrox-shell.md](modules/ferrox-shell.md#sizing).
+
+Every capture is preceded by a one-line text block naming its dimensions, and
+saying what it was scaled down *from* when that happened. An `image` block has
+nowhere to put metadata, so this is the only way the model can learn the picture
+is not 1:1 with the page — which it needs before measuring anything in it.
 
 ### What the model cannot do yet
 
 Honest gaps, not planned features dressed up as limitations:
 
-- **No screenshots.** `BrowserCommand::TakeScreenshot` exists in the enum and
-  returns `"Screenshot not yet implemented"` — and it is not in the tool
-  catalogue at all, so the model cannot even reach that error. Vision-based
-  interaction is the single largest missing capability.
-- **No structured clicking.** No `browser_click`, no accessibility tree, no
-  element handles. `browser_execute_js` covers it, unsafely.
+- **No waiting.** After a click the model cannot ask to be told when the page
+  has reacted; it snapshots again and hopes, or sleeps.
+- **No element capture.** A screenshot is the viewport or the whole document;
+  there is no way to crop to one element. See [roadmap.md](roadmap.md).
 - **No page-change notification.** MCP is strictly request/response here; the
   model cannot subscribe to navigations or DOM mutations.
-- **No form filling** beyond raw JS.
+- **No file uploads, and no custom dropdowns in one call.** A file input
+  cannot be filled from the page; a dropdown a page builds from `div`s is
+  clicked open and then clicked, not selected.
 - **No profile control.** A model cannot list or switch profiles; the profile is
   fixed at launch. This is arguably correct as a safety boundary.
+
+## Snapshots
+
+`browser_snapshot` answers "what can I do on this page?" without the model
+reading HTML. It returns one line per visible interactive element — links,
+buttons, form controls, ARIA widgets, `onclick`/`tabindex` divs — with h1–h3
+headings interleaved for orientation:
+
+```
+Your cart — https://shop.example/cart
+4 interactive elements. Refs stay valid until the page navigates.
+
+# Your cart
+[e1] link "Home" → https://shop.example/
+[e2] textbox "Email" type=email value="" placeholder="you@example.com" (required)
+[e3] checkbox "Gift wrap" (checked)
+[e4] button "Check out" (disabled, offscreen)
+```
+
+- **Refs are stable within a document.** The page keeps a registry
+  (`window.__ferroxRefs`, non-enumerable) mapping elements to refs, so the same
+  element keeps its ref across snapshots and a newly inserted one gets the next
+  number rather than renumbering the rest. A navigation replaces the window and
+  the registry with it, so a ref from the previous page cannot resolve to
+  something on this one.
+- **Names approximate the accessible name**: `aria-label`, `aria-labelledby`,
+  `<label>`, visible text, `title`, then whatever an icon-only control contains
+  (`img[alt]`, a child's `aria-label`/`title`, an SVG `<title>`). Not the full
+  accname algorithm — enough to tell two buttons apart.
+- **Values are shown; passwords are not.** A filled password reads `"••••"`, an
+  empty one `""`, so the model can tell whether to fill it without seeing it.
+- **What is skipped**: anything with no box or hidden by CSS, `type=hidden`
+  inputs, and a clickable wrapper whose only job is to contain a real control.
+  Elements below the fold are kept and marked `offscreen`.
+- **What cannot be reached**: closed shadow roots and iframes. Open shadow roots
+  are walked.
+- **Cost**: ~20 tokens a line. `limit` (default 250, max 1000) caps the listed
+  elements in document order and the header says how many there were — Hacker
+  News is ~227, a Wikipedia article ~1,700.
+
+The script is `crates/ferrox-shell/src/snapshot.js`; it returns JSON, and
+`PageSnapshot::render` in `ferrox-api` turns that into the text above, where it
+can be unit-tested.
+
+## Acting on elements
+
+`browser_click` and `browser_hover` take either a `ref` from the latest snapshot
+or a CSS `selector` — exactly one; both, or neither, is an invalid call. A ref is
+accepted as a snapshot prints it, so `[e8]` works as well as `e8`.
+
+A click does what a person's would, in the same order: scroll the element into
+the middle of the viewport, then `pointerover` … `mousemove`, `pointerdown`,
+`mousedown`, focus, `pointerup`, `mouseup`, `click`, all at the element's centre.
+A hover stops after `mousemove`. The reply names what was acted on in snapshot
+form — `Clicked [e8] button "Pay now".` — so a selector also gets the element a
+ref.
+
+**It refuses rather than guess**, with a reason the model can act on:
+
+| Situation | Reply |
+|---|---|
+| A ref and no snapshot since the page loaded | no snapshot has been taken since it loaded; refs do not survive a navigation |
+| A ref the page never issued | there is no `e999` on this page |
+| The element was removed after the snapshot | `e6` is stale — take a new snapshot |
+| Hidden or zero-size | not visible; open the menu or section it is in first |
+| Disabled (click only) | disabled, so clicking would do nothing |
+| Something else is on top at its centre | covered by `[e14] generic "cookie banner"`; dismiss that first |
+| The selector is invalid, or matches nothing | says which |
+
+A selector that matches several elements acts on the first and **says so** in
+the reply. A covering element that is one of the target's own `<label>`s is not
+a refusal — that is how custom checkboxes are drawn.
+
+**The events are synthetic** (`isTrusted` is false). Page handlers run, links
+follow, checkboxes toggle and submit buttons submit, including through React's
+root listener — verified on react.dev, where a click routes the app to `/learn`.
+What does not happen: CSS `:hover` styles, so a menu that only opens in CSS will
+not open on hover, and anything a site gates on `isTrusted`. The page reacts
+after the reply is sent; take a new snapshot or screenshot to see the result.
+
+The script is `crates/ferrox-shell/src/action.js`, sharing `page.js` with the
+snapshot so a ref is resolved and described by the code that issued it.
+
+### Typing, selecting, keys
+
+`browser_type`, `browser_select` and `browser_press_key` take a target the same
+way, resolved by the same code, with the same stale, hidden and disabled
+refusals. They do **not** refuse a covered element: they act through focus, not
+the pointer, and a person can Tab into a field a banner happens to overlap.
+
+**Typing** replaces the field's contents unless `clear` is false, then goes in
+key by key: `keydown`, `keypress`, the insertion, `keyup`. The insertion is
+`document.execCommand("insertText")` — the browser's own editing path, so the
+page gets `beforeinput` and `input` events that are **trusted**, and React,
+Vue and the rest see a real edit. Verified on a React 18 controlled input and
+select. If editing commands do nothing, the value is set through the native
+setter with an `input` event, which frameworks also notice. A `change` event
+follows. Text over 200 characters goes in as one insertion rather than key by
+key. A newline is Enter. `submit: true` presses Enter afterwards.
+
+The reply says when the field does not hold what was typed — a `maxlength`, an
+input mask, keys the page cancelled — and quotes what it does hold, except in a
+password field. Refused: anything that is not a text field (with a pointer to
+`browser_select` or `browser_click`), read-only, disabled.
+
+**Selecting** works only on a `<select>`. Each value matches an option by
+`value`, then by visible label, then by label ignoring case. No match lists the
+options; a disabled option, or several values for a single select, is refused.
+`input` and `change` fire only if something changed. A `div`-built dropdown
+with role `combobox` or `listbox` gets an error saying to click it open
+instead.
+
+**Keys** are a single character or a name — `Enter`, `Escape`, `Tab`,
+`Backspace`, `Delete`, arrows, `Home`, `End`, `PageUp`, `PageDown`, `F1`–`F12`,
+`Space` — with `Control+`, `Shift+`, `Alt+`, `Meta+` in front. Events carry
+`key`, `code`, and the legacy `keyCode`/`which` that many sites still test. A
+synthetic keydown has no default action, so the defaults a model relies on are
+performed by the script — and only when the page did not cancel the keydown:
+
+| Key | Default performed |
+|---|---|
+| Enter in a one-line field | Implicit submission: the form's submit button is clicked; with none, the form is submitted only if it has a single text field |
+| Enter in a text area / editable | A line break / new paragraph |
+| Enter on a link or button | Activates it, as a click |
+| Space on a button, checkbox or radio | Activates it, after keyup |
+| Tab / Shift+Tab | Moves focus in tab order (shadow roots and iframes not entered) |
+| A character, Backspace, Delete in a text field | Edits it |
+| Anything else, any Control/Alt/Meta chord | Events only — the reply says so |
+
+With no target, the key goes to whatever has focus. The reply always says what
+the key did, including when the page cancelled it.
 
 ## Browser → model: the AI sidebar
 
@@ -198,7 +429,7 @@ history — asking a follow-up gives the model no memory of the previous answer.
 
 ### API keys
 
-Resolution order, decided in `poll()` (`lib.rs:311`):
+Resolution order, decided in `poll()` (`lib.rs:447`):
 
 1. The profile's stored key — `settings.anthropic_api_key` in that profile's
    `data.db`
