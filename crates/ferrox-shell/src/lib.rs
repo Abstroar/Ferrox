@@ -2576,10 +2576,30 @@ fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
 
 // ── egui chrome ───────────────────────────────────────────────────────────────
 
+/// The browser chrome around the WebView: one function per panel, in the order
+/// egui must lay them out — top panels, then the overlays, then the side and
+/// bottom panels.
 fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
     ctx.set_visuals(build_visuals(&state.profile.theme));
 
-    // ── Toolbar ───────────────────────────────────────────────────────────────
+    let addr_has_focus = draw_toolbar(ctx, state);
+    if addr_has_focus {
+        draw_address_suggestions(ctx, state);
+    }
+    draw_tab_strip(ctx, state);
+    if state.tab().find_bar_open {
+        draw_find_bar(ctx, state);
+    }
+    if state.tab().show_sidebar {
+        draw_sidebar(ctx, state);
+    }
+    draw_status_bar(ctx, state);
+}
+
+/// Back, forward, the sidebar and bookmark toggles, and the address bar.
+/// Returns whether the address bar has focus, which is when its history
+/// suggestions show.
+fn draw_toolbar(ctx: &egui::Context, state: &mut BrowserState) -> bool {
     let mut addr_has_focus = false;
     egui::TopBottomPanel::top("toolbar")
         .exact_height(TOOLBAR_H as f32)
@@ -2651,49 +2671,52 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                 }
             });
         });
+    addr_has_focus
+}
 
-    // ── Address bar history suggestions ──────────────────────────────────────
-    if addr_has_focus {
-        let query = state.tab().url_input.clone();
-        let suggestions: Vec<ferrox_store::HistoryEntry> = if query.is_empty() {
-            Vec::new()
-        } else {
-            // Best effort, and run every frame while typing: a failure here
-            // only means no suggestions, and recording it would log each frame.
-            state
-                .store
-                .as_ref()
-                .and_then(|s| s.search_history(&query, 8).ok())
-                .unwrap_or_default()
-        };
-        if !suggestions.is_empty() {
-            egui::Area::new(egui::Id::new("addr_suggestions"))
-                .fixed_pos(egui::pos2(70.0, TOOLBAR_H as f32))
-                .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(320.0);
-                        let mut chosen: Option<String> = None;
-                        for entry in &suggestions {
-                            let label = entry
-                                .title
-                                .as_deref()
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or(&entry.url);
-                            let text = format!("{label}  —  {}", entry.url);
-                            if ui.selectable_label(false, text).clicked() {
-                                chosen = Some(entry.url.clone());
-                            }
+/// History matches for what is typed in the address bar, under it.
+fn draw_address_suggestions(ctx: &egui::Context, state: &mut BrowserState) {
+    let query = state.tab().url_input.clone();
+    let suggestions: Vec<ferrox_store::HistoryEntry> = if query.is_empty() {
+        Vec::new()
+    } else {
+        // Best effort, and run every frame while typing: a failure here
+        // only means no suggestions, and recording it would log each frame.
+        state
+            .store
+            .as_ref()
+            .and_then(|s| s.search_history(&query, 8).ok())
+            .unwrap_or_default()
+    };
+    if !suggestions.is_empty() {
+        egui::Area::new(egui::Id::new("addr_suggestions"))
+            .fixed_pos(egui::pos2(70.0, TOOLBAR_H as f32))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(320.0);
+                    let mut chosen: Option<String> = None;
+                    for entry in &suggestions {
+                        let label = entry
+                            .title
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or(&entry.url);
+                        let text = format!("{label}  —  {}", entry.url);
+                        if ui.selectable_label(false, text).clicked() {
+                            chosen = Some(entry.url.clone());
                         }
-                        if let Some(url) = chosen {
-                            state.tab_mut().url_input = url.clone();
-                            state.navigate_push(url);
-                        }
-                    });
+                    }
+                    if let Some(url) = chosen {
+                        state.tab_mut().url_input = url.clone();
+                        state.navigate_push(url);
+                    }
                 });
-        }
+            });
     }
+}
 
-    // ── Tab strip ─────────────────────────────────────────────────────────────
+/// Tabs, grouped and ungrouped, the new-tab button and the group-name input.
+fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
     egui::TopBottomPanel::top("tabstrip")
         .exact_height(TABSTRIP_H as f32)
         .show(ctx, |ui| {
@@ -2838,234 +2861,241 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                 }
             });
         });
+}
 
-    // ── Find-in-page bar (Ctrl+F) ────────────────────────────────────────────
-    if state.tab().find_bar_open {
-        egui::Area::new(egui::Id::new("find_bar"))
-            .anchor(
-                egui::Align2::RIGHT_TOP,
-                egui::vec2(-12.0, TOP_CHROME as f32 + 6.0),
-            )
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let tab = state.tab_mut();
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut tab.find_query)
-                                .hint_text("Find in page…")
-                                .desired_width(160.0),
-                        );
-                        if tab.focus_find_bar {
-                            resp.request_focus();
-                            tab.focus_find_bar = false;
-                        }
-                        let enter =
-                            resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                        let find_next = ui.button("Find").clicked() || enter;
-                        let close = ui.button("✕").clicked();
+/// The Ctrl+F find-in-page bar.
+fn draw_find_bar(ctx: &egui::Context, state: &mut BrowserState) {
+    egui::Area::new(egui::Id::new("find_bar"))
+        .anchor(
+            egui::Align2::RIGHT_TOP,
+            egui::vec2(-12.0, TOP_CHROME as f32 + 6.0),
+        )
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tab = state.tab_mut();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut tab.find_query)
+                            .hint_text("Find in page…")
+                            .desired_width(160.0),
+                    );
+                    if tab.focus_find_bar {
+                        resp.request_focus();
+                        tab.focus_find_bar = false;
+                    }
+                    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    let find_next = ui.button("Find").clicked() || enter;
+                    let close = ui.button("✕").clicked();
 
-                        if find_next {
-                            let query = state.tab().find_query.clone();
-                            state.find_in_page(&query, false);
-                        }
-                        if close {
-                            state.tab_mut().find_bar_open = false;
-                        }
-                    });
+                    if find_next {
+                        let query = state.tab().find_query.clone();
+                        state.find_in_page(&query, false);
+                    }
+                    if close {
+                        state.tab_mut().find_bar_open = false;
+                    }
                 });
             });
+        });
+}
+
+/// The right sidebar: the AI and Bookmarks panes.
+fn draw_sidebar(ctx: &egui::Context, state: &mut BrowserState) {
+    if state.bookmarks_dirty && state.tab().sidebar_tab == SidebarTab::Bookmarks {
+        state.refresh_bookmarks();
     }
-
-    // ── Right sidebar (AI + Bookmarks) ───────────────────────────────────────
-    if state.tab().show_sidebar {
-        if state.bookmarks_dirty && state.tab().sidebar_tab == SidebarTab::Bookmarks {
-            state.refresh_bookmarks();
-        }
-        egui::SidePanel::right("sidebar")
-            .min_width(SIDEBAR_W as f32)
-            .max_width(500.0)
-            .show(ctx, |ui| {
-                // Tab selector
-                ui.horizontal(|ui| {
-                    let ai_sel = state.tab().sidebar_tab == SidebarTab::Ai;
-                    if ui.selectable_label(ai_sel, "AI").clicked() {
-                        state.tab_mut().sidebar_tab = SidebarTab::Ai;
-                    }
-                    if ui.selectable_label(!ai_sel, "Bookmarks").clicked() {
-                        state.tab_mut().sidebar_tab = SidebarTab::Bookmarks;
-                        if state.bookmarks_dirty {
-                            state.refresh_bookmarks();
-                        }
-                    }
-                });
-                ui.separator();
-
-                match state.tab().sidebar_tab {
-                    SidebarTab::Ai => {
-                        ui.heading("Claude AI");
-                        ui.separator();
-
-                        let has_key = state
-                            .store
-                            .as_ref()
-                            .and_then(|s| s.get_api_key().ok().flatten())
-                            .is_some()
-                            || std::env::var("ANTHROPIC_API_KEY").is_ok();
-
-                        if !has_key {
-                            ui.label("No Claude API key configured for this profile.");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.tab_mut().api_key_input)
-                                        .password(true)
-                                        .hint_text("sk-ant-…")
-                                        .desired_width(ui.available_width() - 60.0),
-                                );
-                                if ui.button("Save").clicked() {
-                                    let key = state.tab().api_key_input.trim().to_string();
-                                    if !key.is_empty() {
-                                        if let Some(store) = &state.store {
-                                            state
-                                                .storage
-                                                .check("save the API key", store.set_api_key(&key));
-                                        }
-                                        state.tab_mut().api_key_input.clear();
-                                    }
-                                }
-                            });
-                            ui.separator();
-                        }
-
-                        // Model picker and "New chat". Changes are collected and
-                        // applied after the row, outside the borrow of `state`.
-                        let current_model = state.ai_model().to_string();
-                        let mut chosen_model: Option<&str> = None;
-                        let mut new_chat = false;
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("ai_model")
-                                .selected_text(ferrox_ai::model_name(&current_model))
-                                .show_ui(ui, |ui| {
-                                    for (id, name) in ferrox_ai::MODELS {
-                                        if ui.selectable_label(current_model == *id, *name).clicked() {
-                                            chosen_model = Some(id);
-                                        }
-                                    }
-                                });
-                            let t = state.tab();
-                            new_chat = ui
-                                .add_enabled(
-                                    !t.ai_loading && !t.ai_chat.is_empty(),
-                                    egui::Button::new("New chat"),
-                                )
-                                .on_hover_text("Forget this tab's conversation")
-                                .clicked();
-                        });
-                        if let Some(model) = chosen_model.filter(|m| *m != current_model) {
-                            state.set_ai_model(model);
-                        }
-                        if new_chat {
-                            state.tab_mut().ai_chat.clear();
-                        }
-
-                        let page_title = state.tab().page_title.clone();
-                        if !page_title.is_empty() {
-                            ui.label(format!("Page: {page_title}"));
-                            ui.separator();
-                        }
-                        let ir = ui.add(
-                            egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
-                                .hint_text("Ask about this page…")
-                                .desired_width(ui.available_width()),
-                        );
-                        let ask = ui.button("Ask").clicked();
-                        let enter =
-                            ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                        let (ai_ready, q) = {
-                            let t = state.tab();
-                            (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
-                        };
-                        if (ask || enter) && ai_ready {
-                            state.tab_mut().ai_input.clear();
-                            state.ask_ai(q);
-                        }
-                        ui.separator();
-                        let tab = state.tab();
-                        if tab.ai_chat.is_empty() {
-                            ui.label("Ask a question about this page. Follow-ups remember the conversation.");
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    for entry in &tab.ai_chat {
-                                        ui.label(egui::RichText::new(&entry.question).strong());
-                                        match entry.status {
-                                            ChatStatus::Streaming if entry.answer.is_empty() => {
-                                                ui.horizontal(|ui| {
-                                                    ui.spinner();
-                                                    ui.label("Asking Claude…");
-                                                });
-                                            }
-                                            ChatStatus::Streaming => {
-                                                ui.label(&entry.answer);
-                                                ui.spinner();
-                                            }
-                                            ChatStatus::Answered => {
-                                                ui.label(&entry.answer);
-                                            }
-                                            ChatStatus::Failed => {
-                                                ui.colored_label(ui.visuals().warn_fg_color, &entry.answer);
-                                            }
-                                        }
-                                        ui.add_space(8.0);
-                                    }
-                                });
-                        }
-                    }
-                    SidebarTab::Bookmarks => {
-                        ui.heading("Bookmarks");
-                        ui.separator();
-                        let bookmarks = state.bookmarks_cache.clone();
-                        if bookmarks.is_empty() {
-                            ui.label("No bookmarks yet.  Press ★ or Ctrl+D to add one.");
-                        } else {
-                            let mut navigate_url: Option<String> = None;
-                            let mut remove_url: Option<String> = None;
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                for bm in &bookmarks {
-                                    let label = bm.title.as_deref().unwrap_or(&bm.url);
-                                    ui.horizontal(|ui| {
-                                        if ui.link(label).on_hover_text(&bm.url).clicked() {
-                                            navigate_url = Some(bm.url.clone());
-                                        }
-                                        if ui.small_button("✕").clicked() {
-                                            remove_url = Some(bm.url.clone());
-                                        }
-                                    });
-                                }
-                            });
-                            if let Some(url) = navigate_url {
-                                state.tab_mut().url_input = url.clone();
-                                state.navigate_push(url);
-                            }
-                            if let Some(url) = remove_url {
-                                if let Some(store) = &state.store {
-                                    state
-                                        .storage
-                                        .check("remove the bookmark", store.remove_bookmark(&url));
-                                }
-                                if state.tab().current_url == url {
-                                    state.tab_mut().is_bookmarked = false;
-                                }
-                                state.bookmarks_dirty = true;
-                                state.refresh_bookmarks();
-                            }
-                        }
+    egui::SidePanel::right("sidebar")
+        .min_width(SIDEBAR_W as f32)
+        .max_width(500.0)
+        .show(ctx, |ui| {
+            // Tab selector
+            ui.horizontal(|ui| {
+                let ai_sel = state.tab().sidebar_tab == SidebarTab::Ai;
+                if ui.selectable_label(ai_sel, "AI").clicked() {
+                    state.tab_mut().sidebar_tab = SidebarTab::Ai;
+                }
+                if ui.selectable_label(!ai_sel, "Bookmarks").clicked() {
+                    state.tab_mut().sidebar_tab = SidebarTab::Bookmarks;
+                    if state.bookmarks_dirty {
+                        state.refresh_bookmarks();
                     }
                 }
             });
+            ui.separator();
+
+            match state.tab().sidebar_tab {
+                SidebarTab::Ai => draw_ai_pane(ctx, ui, state),
+                SidebarTab::Bookmarks => draw_bookmarks_pane(ui, state),
+            }
+        });
+}
+
+/// The AI pane: API key entry, model picker, the question box and the
+/// conversation.
+fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut BrowserState) {
+    ui.heading("Claude AI");
+    ui.separator();
+
+    let has_key = state
+        .store
+        .as_ref()
+        .and_then(|s| s.get_api_key().ok().flatten())
+        .is_some()
+        || std::env::var("ANTHROPIC_API_KEY").is_ok();
+
+    if !has_key {
+        ui.label("No Claude API key configured for this profile.");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.tab_mut().api_key_input)
+                    .password(true)
+                    .hint_text("sk-ant-…")
+                    .desired_width(ui.available_width() - 60.0),
+            );
+            if ui.button("Save").clicked() {
+                let key = state.tab().api_key_input.trim().to_string();
+                if !key.is_empty() {
+                    if let Some(store) = &state.store {
+                        state
+                            .storage
+                            .check("save the API key", store.set_api_key(&key));
+                    }
+                    state.tab_mut().api_key_input.clear();
+                }
+            }
+        });
+        ui.separator();
     }
 
-    // ── Status bar ────────────────────────────────────────────────────────────
+    // Model picker and "New chat". Changes are collected and
+    // applied after the row, outside the borrow of `state`.
+    let current_model = state.ai_model().to_string();
+    let mut chosen_model: Option<&str> = None;
+    let mut new_chat = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("ai_model")
+            .selected_text(ferrox_ai::model_name(&current_model))
+            .show_ui(ui, |ui| {
+                for (id, name) in ferrox_ai::MODELS {
+                    if ui.selectable_label(current_model == *id, *name).clicked() {
+                        chosen_model = Some(id);
+                    }
+                }
+            });
+        let t = state.tab();
+        new_chat = ui
+            .add_enabled(
+                !t.ai_loading && !t.ai_chat.is_empty(),
+                egui::Button::new("New chat"),
+            )
+            .on_hover_text("Forget this tab's conversation")
+            .clicked();
+    });
+    if let Some(model) = chosen_model.filter(|m| *m != current_model) {
+        state.set_ai_model(model);
+    }
+    if new_chat {
+        state.tab_mut().ai_chat.clear();
+    }
+
+    let page_title = state.tab().page_title.clone();
+    if !page_title.is_empty() {
+        ui.label(format!("Page: {page_title}"));
+        ui.separator();
+    }
+    let ir = ui.add(
+        egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
+            .hint_text("Ask about this page…")
+            .desired_width(ui.available_width()),
+    );
+    let ask = ui.button("Ask").clicked();
+    let enter = ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let (ai_ready, q) = {
+        let t = state.tab();
+        (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
+    };
+    if (ask || enter) && ai_ready {
+        state.tab_mut().ai_input.clear();
+        state.ask_ai(q);
+    }
+    ui.separator();
+    let tab = state.tab();
+    if tab.ai_chat.is_empty() {
+        ui.label("Ask a question about this page. Follow-ups remember the conversation.");
+    } else {
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for entry in &tab.ai_chat {
+                    ui.label(egui::RichText::new(&entry.question).strong());
+                    match entry.status {
+                        ChatStatus::Streaming if entry.answer.is_empty() => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Asking Claude…");
+                            });
+                        }
+                        ChatStatus::Streaming => {
+                            ui.label(&entry.answer);
+                            ui.spinner();
+                        }
+                        ChatStatus::Answered => {
+                            ui.label(&entry.answer);
+                        }
+                        ChatStatus::Failed => {
+                            ui.colored_label(ui.visuals().warn_fg_color, &entry.answer);
+                        }
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+    }
+}
+
+/// The Bookmarks pane: each bookmark as a link, with a remove button.
+fn draw_bookmarks_pane(ui: &mut egui::Ui, state: &mut BrowserState) {
+    ui.heading("Bookmarks");
+    ui.separator();
+    let bookmarks = state.bookmarks_cache.clone();
+    if bookmarks.is_empty() {
+        ui.label("No bookmarks yet.  Press ★ or Ctrl+D to add one.");
+    } else {
+        let mut navigate_url: Option<String> = None;
+        let mut remove_url: Option<String> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for bm in &bookmarks {
+                let label = bm.title.as_deref().unwrap_or(&bm.url);
+                ui.horizontal(|ui| {
+                    if ui.link(label).on_hover_text(&bm.url).clicked() {
+                        navigate_url = Some(bm.url.clone());
+                    }
+                    if ui.small_button("✕").clicked() {
+                        remove_url = Some(bm.url.clone());
+                    }
+                });
+            }
+        });
+        if let Some(url) = navigate_url {
+            state.tab_mut().url_input = url.clone();
+            state.navigate_push(url);
+        }
+        if let Some(url) = remove_url {
+            if let Some(store) = &state.store {
+                state
+                    .storage
+                    .check("remove the bookmark", store.remove_bookmark(&url));
+            }
+            if state.tab().current_url == url {
+                state.tab_mut().is_bookmarked = false;
+            }
+            state.bookmarks_dirty = true;
+            state.refresh_bookmarks();
+        }
+    }
+}
+
+/// The URL of the active tab, or a storage failure until it is dismissed.
+fn draw_status_bar(ctx: &egui::Context, state: &mut BrowserState) {
     egui::TopBottomPanel::bottom("statusbar")
         .exact_height(STATUSBAR_H as f32)
         .show(ctx, |ui| {

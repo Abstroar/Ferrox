@@ -105,9 +105,6 @@ one, and it should not be the only one.
 
 Not urgent, but it compounds.
 
-- **Split `draw_chrome`.** 375 lines doing layout, input, and mutation together,
-  with deferred-mutation dances throughout to satisfy the borrow checker. One
-  function per panel would make the whole file navigable.
 - **Migrate to winit's `ApplicationHandler`.** `EventLoop::create_window` and
   `EventLoop::run` are deprecated; these are the last two warnings in the build.
 - **A GPU chrome path.** egui is rasterised by scalar CPU code
@@ -197,6 +194,7 @@ For context on how the current shape came about.
   exist, `--mcp-install --profile <name>` installs a server for one profile,
   and `--mcp-install` no longer doubles path separators or replaces a config
   file it cannot parse.
+- **`draw_chrome` split** into one function per panel.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

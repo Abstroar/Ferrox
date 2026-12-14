@@ -190,11 +190,14 @@ logins to the same site simultaneously.
 
 Worth knowing before changing anything:
 
-- **`draw_chrome()` is 375 lines** (`lib.rs:941`) and does layout, input
-  handling, and state mutation together. Deferred-mutation patterns
-  (`activate_idx`, `close_idx`, `toggle_group`) appear throughout because egui's
-  borrow of `state` conflicts with mutating it mid-render. This is the first
-  thing to split up.
+- **The chrome is one function per panel**: `draw_chrome` calls
+  `draw_toolbar`, `draw_address_suggestions`, `draw_tab_strip`, `draw_find_bar`,
+  `draw_sidebar` (which calls `draw_ai_pane` or `draw_bookmarks_pane`) and
+  `draw_status_bar`, in the order egui must lay them out. Each still does
+  layout, input and state mutation together, and deferred-mutation patterns
+  (`activate_idx`, `close_idx`, `toggle_group`) remain where egui's borrow of
+  `state` conflicts with mutating it mid-render. `draw_tab_strip` is the
+  largest, at about 145 lines.
 - **The software rasteriser** (`lib.rs:1400-1503`) draws egui by walking
   triangles in scalar Rust. It is correct and slow, and it exists because the
   GPU path was tied to the deleted render pipeline. See

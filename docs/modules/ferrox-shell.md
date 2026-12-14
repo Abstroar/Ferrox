@@ -41,7 +41,7 @@ belong to WebView2.
 | `BrowserState` | 525–966 | Session state, tabs, groups, bookmarks, MCP dispatch |
 | `capture_viewport`, `inject_js` | 939, 951 | The two paths that answer from a WebView2 callback |
 | `build_visuals` | 992 | `ThemeConfig` → `egui::Visuals` |
-| `draw_chrome` | 1018–1397 | The whole UI, in one function |
+| `draw_chrome` and `draw_*` | — | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI and Bookmarks panes, status bar) |
 | `page_origin`, `normalise_url` | 1401, 1411 | URL helpers |
 | Software rasteriser | 1421–1580 | egui triangles → pixel buffer |
 | Profile picker, `choose_startup`, `handle_escape` | 1582–1657 | Startup resolution, splash, Escape |
