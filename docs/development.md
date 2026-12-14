@@ -20,7 +20,7 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 216 tests, all offline
+cargo test --workspace             # 222 tests, all offline
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -61,8 +61,9 @@ These are the rules the code actually follows. Where it does not, it is noted.
 - **Errors: `anyhow` for applications, `thiserror` for libraries.** `ConfigError`
   is the only typed error enum; everything else uses `anyhow::Result` with
   `.context()`.
-- **Logging is `tracing`. No `println!`** — except in `--mcp-install`, which
-  prints user-facing installer output before any server starts. Logs go to
+- **Logging is `tracing`. No `println!`** — except `--help`, `--version` and
+  `--mcp-install`, which print user-facing output and exit without starting
+  any server. Logs go to
   stderr; see [modules/ferrox-bin.md](modules/ferrox-bin.md) for why that matters.
 - **No `unwrap()` outside tests.** Mostly held. The exceptions are the winit /
   softbuffer setup path in `ferrox-shell::run`, where `expect()` is used for
@@ -94,7 +95,7 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-216 offline tests, unevenly distributed:
+222 offline tests, unevenly distributed:
 
 | Crate | Tests | |
 |---|---:|---|
@@ -105,6 +106,7 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 | `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |
 | `ferrox-store` | 3 | Thin |
 | `ferrox-pdf` | 1 | Rejects invalid input; no fixture PDF |
+| `ferrox` (binary) | 6 | Command-line parsing, installed server arguments |
 
 Most of `ferrox-shell` still cannot be tested — it holds a `wry::WebView` and
 needs a window and an event loop. What is testable is anything reachable without

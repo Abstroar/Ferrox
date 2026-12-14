@@ -121,8 +121,6 @@ Not urgent, but it compounds.
   — so the buttons are always enabled whether or not they do anything.
 - **Schema versioning in `ferrox-store`.** No `user_version`, so nothing can be
   renamed or dropped without hand-written upgrade logic.
-- **Real CLI parsing.** Hand-rolled scanning silently ignores unknown flags and
-  offers no `--help`.
 
 ---
 
@@ -195,6 +193,10 @@ For context on how the current shape came about.
 - **Storage failures are visible.** Logged, shown in the status bar until
   dismissed, and returned to the model as errors by the MCP history and
   bookmark tools instead of `OK` or an empty list.
+- **Command-line parsing.** Unknown flags are errors, `--help` and `--version`
+  exist, `--mcp-install --profile <name>` installs a server for one profile,
+  and `--mcp-install` no longer doubles path separators or replaces a config
+  file it cannot parse.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

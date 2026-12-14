@@ -25,14 +25,18 @@ window.
 
 | Flag | Effect |
 |---|---|
-| `--profile <name>` | Open that profile, creating it if it does not exist. Skips the picker. |
+| `--profile <name>` / `--profile=<name>` | Open that profile, creating it if it does not exist. Skips the picker. |
 | `--mcp` | Also run the MCP stdio server. Opens the browser window as usual. |
-| `--mcp-install` | Write the Claude Desktop config entry and exit. Windows only. |
+| `--mcp-install` | Write the Claude Desktop config entry and exit. Windows only. With `--profile`, the installed server opens that profile. |
+| `-h`, `--help` | Print usage and exit. |
+| `-V`, `--version` | Print the version and exit. |
 
-Argument parsing is hand-rolled `Vec<String>` scanning (`flag_value`, `:81`) —
-no `clap`. It is 4 lines and adequate at three flags, with two consequences worth
-knowing: unrecognised flags are **silently ignored**, and there is no `--help`
-or `--version`.
+Parsing is `parse_args` in `src/main.rs`, hand-written rather than `clap` for
+five flags, and tested. An unknown argument, a `--profile` with no name, a
+repeated `--profile`, or `--mcp-install` with `--mcp` prints the error and the
+usage to stderr and exits with status 2 — a mistyped flag used to be ignored
+silently. Help, version and `--mcp-install` print to stdout; none of them runs
+the MCP server, so the stdout rule below is not at risk.
 
 ## Profile resolution
 
@@ -58,12 +62,16 @@ preserving any other servers already configured:
 { "mcpServers": { "ferrox": { "command": "<current exe>", "args": ["--mcp"] } } }
 ```
 
-Details worth knowing: the current executable path is resolved at install time
-and backslash-escaped for JSON, so **moving or rebuilding the binary to a
-different path breaks the entry** and it must be re-run. An existing `ferrox`
-entry is overwritten. A config file that exists but does not parse as JSON is
-replaced with a fresh object — the only genuinely destructive path in the
-program, and it is silent.
+`--mcp-install --profile agent` writes `"args": ["--mcp", "--profile", "agent"]`,
+which is how to give the model its own profile.
+
+Details worth knowing: the current executable path is resolved at install time,
+so **moving or rebuilding the binary to a different path breaks the entry** and
+it must be re-run. (It used to be backslash-escaped by hand and then again by
+`serde_json`, writing every separator doubled.) An existing `ferrox` entry is
+overwritten. A config file that exists but is not a JSON object is left alone
+and the install fails with a message saying so — it used to be silently
+replaced, losing every other server in it.
 
 It is Windows-only: it requires `%APPDATA%` and errors out elsewhere.
 
