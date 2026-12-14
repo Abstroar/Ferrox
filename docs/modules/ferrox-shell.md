@@ -467,7 +467,18 @@ and `windows 0.56`, for `capture.rs`. Both versions deliberately match wry's, so
 the tree holds one copy of each rather than two — check `cargo tree -d` if you
 bump either.
 
-Two deprecation warnings remain from the winit 0.29→0.30 migration:
-`EventLoop::create_window` and `EventLoop::run` should become
-`ActiveEventLoop::create_window` and `run_app`, which means moving to the
-`ApplicationHandler` trait. Roadmapped, not urgent.
+## Event loop
+
+`run` resolves the startup profile, starts the MCP thread if asked, and hands
+an `App` to winit's `run_app`. `App` implements `ApplicationHandler`:
+
+- `resumed` builds the `Ui` — window, softbuffer surface, egui state, and the
+  `BrowserState` or the profile picker — the first time it is called. winit
+  creates windows only from inside the running loop, through
+  `ActiveEventLoop::create_window`. A failure there is kept in `App::failed`,
+  the loop exits, and `run` returns it.
+- `window_event` handles input, resizing, closing and drawing.
+- `about_to_wait` drains the MCP command bus with `try_recv` and requests a
+  redraw.
+
+The build has no compiler warnings.

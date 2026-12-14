@@ -105,8 +105,6 @@ one, and it should not be the only one.
 
 Not urgent, but it compounds.
 
-- **Migrate to winit's `ApplicationHandler`.** `EventLoop::create_window` and
-  `EventLoop::run` are deprecated; these are the last two warnings in the build.
 - **A GPU chrome path.** egui is rasterised by scalar CPU code
   (`paint_egui_software`). The old wgpu backend was welded to the deleted render
   pipeline and has been removed — a new one via `egui-wgpu` would be a clean
@@ -195,6 +193,8 @@ For context on how the current shape came about.
   and `--mcp-install` no longer doubles path separators or replaces a config
   file it cannot parse.
 - **`draw_chrome` split** into one function per panel.
+- **winit `ApplicationHandler`.** The event loop is an `App` run by `run_app`,
+  clearing the last two compiler warnings.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

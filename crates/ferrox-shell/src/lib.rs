@@ -32,8 +32,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use winit::{
-    event::{ElementState, Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop},
+    application::ApplicationHandler,
+    event::{ElementState, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, NamedKey},
 };
 use wry::{
@@ -3502,7 +3503,7 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
 pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
     // Create the MCP command bus and launch the server thread if requested.
     // The bus is created here (inside the shell) so MCP is not a separate layer.
-    let mut cmd_rx: Option<CommandReceiver> = if mcp {
+    let cmd_rx: Option<CommandReceiver> = if mcp {
         let (sender, receiver) = ferrox_api::command_bus();
         std::thread::Builder::new()
             .name("ferrox-mcp".into())
@@ -3525,237 +3526,331 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
     };
 
     let event_loop = EventLoop::new()?;
-
-    let window = Arc::new(
-        event_loop.create_window(
-            winit::window::Window::default_attributes()
-                .with_title(window_title)
-                .with_inner_size(winit::dpi::LogicalSize::new(VIEWPORT_W, VIEWPORT_H)),
-        )?,
-    );
-
-    let sb_context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
-    let mut surface =
-        softbuffer::Surface::new(&sb_context, window.clone()).expect("softbuffer surface");
-
-    let egui_ctx = egui::Context::default();
-    let mut egui_state = egui_winit::State::new(
-        egui_ctx.clone(),
-        egui::ViewportId::ROOT,
-        &*window,
-        None,
-        None,
-        None,
-    );
-
-    let mut browser_state: Option<BrowserState> = initial_profile
-        .map(|p| BrowserState::new(p, window.clone()))
-        .transpose()?;
-    if let Some(st) = &mut browser_state {
-        st.restore_session();
-        st.open_startup_page();
+    let mut app = App {
+        startup: Some(Startup {
+            profile: initial_profile,
+            picker_profiles,
+            window_title,
+        }),
+        cmd_rx,
+        ui: None,
+        failed: None,
+    };
+    event_loop.run_app(&mut app)?;
+    match app.failed {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    let mut picker: Option<ProfilePickerState> =
-        picker_profiles.map(|profiles| ProfilePickerState {
+}
+
+/// What `run` resolved before the event loop started, for the first `resumed`.
+struct Startup {
+    profile: Option<ferrox_config::ProfileConfig>,
+    /// The picker's profiles, when there is no single profile to open.
+    picker_profiles: Option<Vec<String>>,
+    window_title: String,
+}
+
+/// Everything that needs the window. winit hands out windows only from inside
+/// the running event loop, so this is built on the first `resumed`.
+struct Ui {
+    window: Arc<winit::window::Window>,
+    /// Kept alive for as long as `surface`.
+    _sb_context: softbuffer::Context<Arc<winit::window::Window>>,
+    surface: softbuffer::Surface<Arc<winit::window::Window>, Arc<winit::window::Window>>,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    browser_state: Option<BrowserState>,
+    picker: Option<ProfilePickerState>,
+    atlas: CpuTexture,
+}
+
+impl Ui {
+    fn new(event_loop: &ActiveEventLoop, startup: Startup) -> Result<Self> {
+        let window = Arc::new(
+            event_loop.create_window(
+                winit::window::Window::default_attributes()
+                    .with_title(startup.window_title)
+                    .with_inner_size(winit::dpi::LogicalSize::new(VIEWPORT_W, VIEWPORT_H)),
+            )?,
+        );
+
+        let sb_context = softbuffer::Context::new(window.clone())
+            .map_err(|e| anyhow::anyhow!("softbuffer context: {e}"))?;
+        let surface = softbuffer::Surface::new(&sb_context, window.clone())
+            .map_err(|e| anyhow::anyhow!("softbuffer surface: {e}"))?;
+
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &*window,
+            None,
+            None,
+            None,
+        );
+
+        let mut browser_state: Option<BrowserState> = startup
+            .profile
+            .map(|p| BrowserState::new(p, window.clone()))
+            .transpose()?;
+        if let Some(st) = &mut browser_state {
+            st.restore_session();
+            st.open_startup_page();
+        }
+        let picker = startup.picker_profiles.map(|profiles| ProfilePickerState {
             profiles,
             new_name: String::new(),
             error: None,
             pending_selection: None,
         });
-    let mut atlas = CpuTexture::empty();
 
-    event_loop.run(move |event, elwt| {
-        elwt.set_control_flow(ControlFlow::Poll);
+        Ok(Ui {
+            window,
+            _sb_context: sb_context,
+            surface,
+            egui_ctx,
+            egui_state,
+            browser_state,
+            picker,
+            atlas: CpuTexture::empty(),
+        })
+    }
+}
 
-        match event {
-            Event::WindowEvent { event: ref wev, .. } => {
-                let resp = egui_state.on_window_event(&window, wev);
-                if resp.repaint {
-                    window.request_redraw();
+/// The winit application: the MCP command bus, and the window once it exists.
+struct App {
+    /// Taken by the first `resumed`.
+    startup: Option<Startup>,
+    cmd_rx: Option<CommandReceiver>,
+    ui: Option<Ui>,
+    /// A startup failure, returned from `run` once the loop has exited.
+    failed: Option<anyhow::Error>,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::Poll);
+        // Windows resumes once; this keeps a second resume from opening a
+        // second window.
+        let Some(startup) = self.startup.take() else {
+            return;
+        };
+        match Ui::new(event_loop, startup) {
+            Ok(ui) => self.ui = Some(ui),
+            Err(e) => {
+                self.failed = Some(e);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(Ui {
+            window,
+            surface,
+            egui_ctx,
+            egui_state,
+            browser_state,
+            picker,
+            atlas,
+            ..
+        }) = &mut self.ui
+        else {
+            return;
+        };
+        let wev = &event;
+        let resp = egui_state.on_window_event(window, wev);
+        if resp.repaint {
+            window.request_redraw();
+        }
+
+        match wev {
+            WindowEvent::CloseRequested => {
+                if let Some(st) = browser_state {
+                    st.save_session();
                 }
+                event_loop.exit();
+            }
 
-                match wev {
-                    WindowEvent::CloseRequested => {
-                        if let Some(st) = &browser_state {
-                            st.save_session();
-                        }
-                        elwt.exit();
-                    }
-
-                    WindowEvent::ModifiersChanged(mods) => {
-                        if let Some(st) = &mut browser_state {
-                            st.alt_held = mods.state().alt_key();
-                            st.ctrl_held = mods.state().control_key();
-                            st.shift_held = mods.state().shift_key();
-                        }
-                    }
-
-                    WindowEvent::KeyboardInput {
-                        event: key_event, ..
-                    } => {
-                        if key_event.state == ElementState::Pressed {
-                            if let Key::Named(NamedKey::Escape) = &key_event.logical_key {
-                                if handle_escape(browser_state.as_mut()) {
-                                    window.request_redraw();
-                                }
-                            }
-                            if let Some(st) = &mut browser_state {
-                                match &key_event.logical_key {
-                                    Key::Named(NamedKey::ArrowLeft) if st.alt_held => {
-                                        st.go_back();
-                                        window.request_redraw();
-                                    }
-                                    Key::Named(NamedKey::ArrowRight) if st.alt_held => {
-                                        st.go_forward();
-                                        window.request_redraw();
-                                    }
-                                    Key::Character(c) if st.ctrl_held => match c.as_str() {
-                                        "l" | "L" if !st.shift_held => {
-                                            st.tab_mut().focus_address_bar = true;
-                                            window.request_redraw();
-                                        }
-                                        "r" | "R" if !st.shift_held => {
-                                            st.reload();
-                                            window.request_redraw();
-                                        }
-                                        "t" | "T" if !st.shift_held => {
-                                            st.new_tab(None);
-                                            window.request_redraw();
-                                        }
-                                        "w" | "W" if !st.shift_held => {
-                                            st.close_tab();
-                                            window.request_redraw();
-                                        }
-                                        "d" | "D" if !st.shift_held => {
-                                            if !st.tab().current_url.is_empty() {
-                                                st.toggle_bookmark();
-                                                window.request_redraw();
-                                            }
-                                        }
-                                        "f" | "F" if !st.shift_held => {
-                                            st.tab_mut().find_bar_open = true;
-                                            st.tab_mut().focus_find_bar = true;
-                                            window.request_redraw();
-                                        }
-                                        "g" | "G" if st.shift_held => {
-                                            st.group_input = Some(String::new());
-                                            window.request_redraw();
-                                        }
-                                        _ => {}
-                                    },
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-
-                    WindowEvent::Resized(_) => {
-                        if let Some(st) = &browser_state {
-                            st.resize_webviews();
-                        }
-                        window.request_redraw();
-                    }
-
-                    WindowEvent::RedrawRequested => {
-                        if let Some(st) = &mut browser_state {
-                            st.poll();
-                        }
-
-                        if let Some(st) = &browser_state {
-                            let title = &st.tab().page_title;
-                            if title.is_empty() {
-                                window.set_title(&format!("ferrox — {}", st.profile.name));
-                            } else {
-                                window.set_title(&format!("{title} — ferrox"));
-                            }
-                        }
-
-                        let size = window.inner_size();
-                        let win_w = size.width.max(1);
-                        let win_h = size.height.max(1);
-
-                        let raw_input = egui_state.take_egui_input(&window);
-                        let full_output = egui_ctx.run(raw_input, |ctx| {
-                            if let Some(p) = &mut picker {
-                                draw_profile_picker(ctx, p);
-                            } else if let Some(st) = &mut browser_state {
-                                draw_chrome(ctx, st);
-                            }
-                        });
-                        egui_state.handle_platform_output(&window, full_output.platform_output);
-                        apply_texture_delta(&mut atlas, &full_output.textures_delta);
-
-                        // Profile picker → browser transition
-                        if let Some(chosen) =
-                            picker.as_mut().and_then(|p| p.pending_selection.take())
-                        {
-                            match ferrox_config::load_or_create_profile(&chosen)
-                                .and_then(|p| BrowserState::new(p, window.clone()))
-                            {
-                                Ok(mut bs) => {
-                                    window.set_title(&format!("ferrox — {}", bs.profile.name));
-                                    bs.restore_session();
-                                    bs.open_startup_page();
-                                    browser_state = Some(bs);
-                                    picker = None;
-                                    window.request_redraw();
-                                }
-                                Err(e) => {
-                                    tracing::error!("failed to start profile '{chosen}': {e}");
-                                    if let Some(p) = &mut picker {
-                                        p.error = Some(format!("{e}"));
-                                    }
-                                }
-                            }
-                        }
-
-                        // softbuffer — paints only the egui chrome; wry child window covers content
-                        surface
-                            .resize(
-                                NonZeroU32::new(win_w).unwrap(),
-                                NonZeroU32::new(win_h).unwrap(),
-                            )
-                            .expect("resize softbuffer");
-
-                        let mut buf = surface.buffer_mut().expect("softbuffer buffer");
-                        buf.fill(0xFF_F8_F8_F8_u32);
-
-                        let clipped =
-                            egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-                        paint_egui_software(
-                            &clipped,
-                            &atlas,
-                            &mut buf,
-                            win_w,
-                            win_h,
-                            full_output.pixels_per_point,
-                        );
-                        buf.present().expect("softbuffer present");
-                    }
-
-                    _ => {}
+            WindowEvent::ModifiersChanged(mods) => {
+                if let Some(st) = browser_state {
+                    st.alt_held = mods.state().alt_key();
+                    st.ctrl_held = mods.state().control_key();
+                    st.shift_held = mods.state().shift_key();
                 }
             }
 
-            Event::AboutToWait => {
-                // Poll the MCP command bus (non-blocking — never stalls the event loop)
-                if let Some(rx) = &mut cmd_rx {
-                    while let Some((cmd, tx)) = rx.try_recv() {
-                        if let Some(st) = &mut browser_state {
-                            st.dispatch_command(cmd, tx);
-                        } else {
-                            let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => {
+                if key_event.state == ElementState::Pressed {
+                    if let Key::Named(NamedKey::Escape) = &key_event.logical_key {
+                        if handle_escape(browser_state.as_mut()) {
+                            window.request_redraw();
                         }
                     }
+                    if let Some(st) = browser_state {
+                        match &key_event.logical_key {
+                            Key::Named(NamedKey::ArrowLeft) if st.alt_held => {
+                                st.go_back();
+                                window.request_redraw();
+                            }
+                            Key::Named(NamedKey::ArrowRight) if st.alt_held => {
+                                st.go_forward();
+                                window.request_redraw();
+                            }
+                            Key::Character(c) if st.ctrl_held => match c.as_str() {
+                                "l" | "L" if !st.shift_held => {
+                                    st.tab_mut().focus_address_bar = true;
+                                    window.request_redraw();
+                                }
+                                "r" | "R" if !st.shift_held => {
+                                    st.reload();
+                                    window.request_redraw();
+                                }
+                                "t" | "T" if !st.shift_held => {
+                                    st.new_tab(None);
+                                    window.request_redraw();
+                                }
+                                "w" | "W" if !st.shift_held => {
+                                    st.close_tab();
+                                    window.request_redraw();
+                                }
+                                "d" | "D" if !st.shift_held => {
+                                    if !st.tab().current_url.is_empty() {
+                                        st.toggle_bookmark();
+                                        window.request_redraw();
+                                    }
+                                }
+                                "f" | "F" if !st.shift_held => {
+                                    st.tab_mut().find_bar_open = true;
+                                    st.tab_mut().focus_find_bar = true;
+                                    window.request_redraw();
+                                }
+                                "g" | "G" if st.shift_held => {
+                                    st.group_input = Some(String::new());
+                                    window.request_redraw();
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            WindowEvent::Resized(_) => {
+                if let Some(st) = browser_state {
+                    st.resize_webviews();
                 }
                 window.request_redraw();
             }
 
+            WindowEvent::RedrawRequested => {
+                if let Some(st) = browser_state {
+                    st.poll();
+                }
+
+                if let Some(st) = browser_state {
+                    let title = &st.tab().page_title;
+                    if title.is_empty() {
+                        window.set_title(&format!("ferrox — {}", st.profile.name));
+                    } else {
+                        window.set_title(&format!("{title} — ferrox"));
+                    }
+                }
+
+                let size = window.inner_size();
+                let win_w = size.width.max(1);
+                let win_h = size.height.max(1);
+
+                let raw_input = egui_state.take_egui_input(window);
+                let full_output = egui_ctx.run(raw_input, |ctx| {
+                    if let Some(p) = picker {
+                        draw_profile_picker(ctx, p);
+                    } else if let Some(st) = browser_state {
+                        draw_chrome(ctx, st);
+                    }
+                });
+                egui_state.handle_platform_output(window, full_output.platform_output);
+                apply_texture_delta(atlas, &full_output.textures_delta);
+
+                // Profile picker → browser transition
+                if let Some(chosen) = picker.as_mut().and_then(|p| p.pending_selection.take()) {
+                    match ferrox_config::load_or_create_profile(&chosen)
+                        .and_then(|p| BrowserState::new(p, window.clone()))
+                    {
+                        Ok(mut bs) => {
+                            window.set_title(&format!("ferrox — {}", bs.profile.name));
+                            bs.restore_session();
+                            bs.open_startup_page();
+                            *browser_state = Some(bs);
+                            *picker = None;
+                            window.request_redraw();
+                        }
+                        Err(e) => {
+                            tracing::error!("failed to start profile '{chosen}': {e}");
+                            if let Some(p) = picker {
+                                p.error = Some(format!("{e}"));
+                            }
+                        }
+                    }
+                }
+
+                // softbuffer — paints only the egui chrome; wry child window covers content
+                surface
+                    .resize(
+                        NonZeroU32::new(win_w).unwrap(),
+                        NonZeroU32::new(win_h).unwrap(),
+                    )
+                    .expect("resize softbuffer");
+
+                let mut buf = surface.buffer_mut().expect("softbuffer buffer");
+                buf.fill(0xFF_F8_F8_F8_u32);
+
+                let clipped = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                paint_egui_software(
+                    &clipped,
+                    atlas,
+                    &mut buf,
+                    win_w,
+                    win_h,
+                    full_output.pixels_per_point,
+                );
+                buf.present().expect("softbuffer present");
+            }
+
             _ => {}
         }
-    })?;
+    }
 
-    Ok(())
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        let Some(Ui {
+            window,
+            browser_state,
+            ..
+        }) = &mut self.ui
+        else {
+            return;
+        };
+        // Poll the MCP command bus (non-blocking — never stalls the event loop)
+        if let Some(rx) = &mut self.cmd_rx {
+            while let Some((cmd, tx)) = rx.try_recv() {
+                if let Some(st) = browser_state {
+                    st.dispatch_command(cmd, tx);
+                } else {
+                    let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
+                }
+            }
+        }
+        window.request_redraw();
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

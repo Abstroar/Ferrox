@@ -97,7 +97,7 @@ main thread            channel              worker
 ```
 
 `BrowserState::poll()` (`lib.rs:642`) is called once per redraw and drains every
-channel with `try_recv()` — it never blocks. `Event::AboutToWait` requests a
+channel with `try_recv()` — it never blocks. `about_to_wait` requests a
 redraw unconditionally, so ferrox renders continuously rather than on demand.
 That costs idle CPU (see [`_internal/known-issues.md`](_internal/known-issues.md))
 but means a result is never left sitting in a channel.
@@ -152,7 +152,7 @@ ferrox-mcp thread          mcp.rs — parse, map tool name to BrowserCommand
 ferrox-api command bus     tokio mpsc, capacity 64
   │
   ▼
-main thread, AboutToWait   lib.rs — rx.try_recv() in a loop
+main thread, about_to_wait lib.rs — rx.try_recv() in a loop
   └─► BrowserState::dispatch_command()          lib.rs:817
         ├─ synchronous commands  ─► oneshot reply immediately
         ├─ JS-injection commands ─► inject_js() registers an id in
