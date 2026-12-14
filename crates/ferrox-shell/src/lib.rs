@@ -43,23 +43,26 @@ use wry::{
 
 // ── Layout constants ─────────────────────────────────────────────────────────
 
-const VIEWPORT_W:  u32 = 1280;
-const VIEWPORT_H:  u32 = 800;
+const VIEWPORT_W: u32 = 1280;
+const VIEWPORT_H: u32 = 800;
 /// Height of the address-bar / toolbar egui panel.
-const TOOLBAR_H:   u32 = 48;
+const TOOLBAR_H: u32 = 48;
 /// Height of the tab-strip egui panel.
-const TABSTRIP_H:  u32 = 28;
+const TABSTRIP_H: u32 = 28;
 /// Height of the status-bar egui panel at the bottom.
 const STATUSBAR_H: u32 = 20;
 /// Y-coordinate where the wry content area begins (below top chrome panels).
-const TOP_CHROME:  u32 = TOOLBAR_H + TABSTRIP_H;
+const TOP_CHROME: u32 = TOOLBAR_H + TABSTRIP_H;
 /// Minimum AI sidebar width — WebView is narrowed by this when the sidebar is open.
-const SIDEBAR_W:   u32 = 300;
+const SIDEBAR_W: u32 = 300;
 
 // ── Sidebar tabs ──────────────────────────────────────────────────────────────
 
 #[derive(PartialEq, Clone, Copy)]
-enum SidebarTab { Ai, Bookmarks }
+enum SidebarTab {
+    Ai,
+    Bookmarks,
+}
 
 // ── MCP JS transformer ────────────────────────────────────────────────────────
 
@@ -71,7 +74,13 @@ enum SidebarTab { Ai, Bookmarks }
 /// `Snapshot` and `Action` are parsed into the typed structures `snapshot.js`
 /// and `action.js` promise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JsTransformer { Text, Html, Exec, Snapshot, Action }
+enum JsTransformer {
+    Text,
+    Html,
+    Exec,
+    Snapshot,
+    Action,
+}
 
 impl JsTransformer {
     fn apply(self, raw: String) -> BrowserResponse {
@@ -79,8 +88,8 @@ impl JsTransformer {
             Self::Text => BrowserResponse::Text(decode_js_string(raw)),
             Self::Html => BrowserResponse::Html(decode_js_string(raw)),
             Self::Exec => {
-                let val = serde_json::from_str(&raw)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw));
+                let val =
+                    serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::String(raw));
                 BrowserResponse::JsResult(val)
             }
             // A script that threw comes back as `null`; a page that replaced a
@@ -145,11 +154,19 @@ fn action_script(op: &str, target: Option<&ElementTarget>, extra: serde_json::Va
     };
     args.insert("op".into(), op.into());
     match target {
-        Some(ElementTarget::Ref(r))      => { args.insert("ref".into(), r.as_str().into()); }
-        Some(ElementTarget::Selector(s)) => { args.insert("selector".into(), s.as_str().into()); }
+        Some(ElementTarget::Ref(r)) => {
+            args.insert("ref".into(), r.as_str().into());
+        }
+        Some(ElementTarget::Selector(s)) => {
+            args.insert("selector".into(), s.as_str().into());
+        }
         None => {}
     }
-    page_script("args", &serde_json::Value::Object(args).to_string(), ACTION_JS)
+    page_script(
+        "args",
+        &serde_json::Value::Object(args).to_string(),
+        ACTION_JS,
+    )
 }
 
 /// Decode a JSON-encoded string result from WebView2. Anything that is not a
@@ -185,35 +202,37 @@ fn wait_script(condition: &WaitCondition) -> String {
         WaitCondition::Element { target, visible } => {
             let mut args = serde_json::json!({ "kind": "element", "visible": visible });
             match target {
-                ElementTarget::Ref(r)      => args["ref"] = r.as_str().into(),
+                ElementTarget::Ref(r) => args["ref"] = r.as_str().into(),
                 ElementTarget::Selector(s) => args["selector"] = s.as_str().into(),
             }
             args
         }
-        WaitCondition::Text { text, visible } =>
-            serde_json::json!({ "kind": "text", "text": text, "visible": visible }),
-        WaitCondition::Settled { quiet } =>
-            serde_json::json!({ "kind": "settled", "quiet": quiet.as_millis() as u64 }),
+        WaitCondition::Text { text, visible } => {
+            serde_json::json!({ "kind": "text", "text": text, "visible": visible })
+        }
+        WaitCondition::Settled { quiet } => {
+            serde_json::json!({ "kind": "settled", "quiet": quiet.as_millis() as u64 })
+        }
     };
     page_script("args", &args.to_string(), WAIT_JS)
 }
 
 /// One `browser_wait_for` in progress.
 struct WaitJob {
-    id:        u64,
+    id: u64,
     /// By id, not index: a tab closed mid-wait must end the wait, not move it
     /// onto whichever tab slid into the index.
-    tab_id:    String,
-    script:    String,
-    reply:     oneshot::Sender<BrowserResponse>,
-    started:   Instant,
-    deadline:  Instant,
+    tab_id: String,
+    script: String,
+    reply: oneshot::Sender<BrowserResponse>,
+    started: Instant,
+    deadline: Instant,
     /// Where the tab was when the wait began, so the reply can say if it moved.
     start_url: String,
-    probe:     WaitProbe,
+    probe: WaitProbe,
     /// Probes answered "not yet". Zero when the condition is met means it
     /// already held when the wait was asked for.
-    misses:    u32,
+    misses: u32,
     /// What the latest probe saw — the substance of a timeout's reply.
     last_seen: Option<String>,
 }
@@ -227,7 +246,11 @@ enum WaitProbe {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum WaitAction { Wait, Probe, GiveUp }
+enum WaitAction {
+    Wait,
+    Probe,
+    GiveUp,
+}
 
 /// What `poll()` should do with a wait. Pure, so the timing can be tested.
 fn next_wait_action(probe: WaitProbe, deadline: Instant, now: Instant) -> WaitAction {
@@ -236,7 +259,9 @@ fn next_wait_action(probe: WaitProbe, deadline: Instant, now: Instant) -> WaitAc
     }
     match probe {
         WaitProbe::Due(at) if now >= at => WaitAction::Probe,
-        WaitProbe::InFlight(sent) if now.duration_since(sent) >= WAIT_PROBE_LOST => WaitAction::Probe,
+        WaitProbe::InFlight(sent) if now.duration_since(sent) >= WAIT_PROBE_LOST => {
+            WaitAction::Probe
+        }
         _ => WaitAction::Wait,
     }
 }
@@ -256,7 +281,7 @@ fn parse_wait_probe(raw: &str) -> ProbeResult {
         return ProbeResult::Failed(e.to_string());
     }
     match (v["met"].as_bool(), v["observed"].as_str()) {
-        (Some(true), Some(o))  => ProbeResult::Met(o.to_string()),
+        (Some(true), Some(o)) => ProbeResult::Met(o.to_string()),
         (Some(false), Some(o)) => ProbeResult::NotYet(o.to_string()),
         // `null` is what a probe caught by a navigation returns. The next probe
         // runs on the new document, so this is "not yet", not a failure.
@@ -267,14 +292,21 @@ fn parse_wait_probe(raw: &str) -> ProbeResult {
 }
 
 /// The reply to a wait that succeeded.
-fn wait_met_message(seen: &str, elapsed: Duration, already: bool, moved_to: Option<&str>) -> String {
+fn wait_met_message(
+    seen: &str,
+    elapsed: Duration,
+    already: bool,
+    moved_to: Option<&str>,
+) -> String {
     let mut out = if already {
         format!("Already so: {seen}")
     } else {
         format!("After {:.1} s: {seen}", elapsed.as_secs_f64())
     };
     if let Some(url) = moved_to {
-        out.push_str(&format!("\nThe tab navigated during the wait and is now at {url}"));
+        out.push_str(&format!(
+            "\nThe tab navigated during the wait and is now at {url}"
+        ));
     }
     out
 }
@@ -306,7 +338,7 @@ const ELEMENT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn element_capture_script(target: &ElementTarget) -> String {
     let args = match target {
-        ElementTarget::Ref(r)      => serde_json::json!({ "ref": r }),
+        ElementTarget::Ref(r) => serde_json::json!({ "ref": r }),
         ElementTarget::Selector(s) => serde_json::json!({ "selector": s }),
     };
     page_script("args", &args.to_string(), ELEMENT_JS)
@@ -316,9 +348,9 @@ fn element_capture_script(target: &ElementTarget) -> String {
 #[derive(Debug, PartialEq)]
 struct ElementMeasure {
     /// The element as a snapshot names it: `[e8] button "Pay now"`.
-    subject:  String,
-    notes:    Vec<String>,
-    bbox:     capture::ElementBox,
+    subject: String,
+    notes: Vec<String>,
+    bbox: capture::ElementBox,
     /// It was scrolled into view, so the page needs a moment to paint.
     scrolled: bool,
 }
@@ -329,9 +361,13 @@ fn parse_element_measure(raw: &str) -> Result<ElementMeasure, String> {
         return Err(e.to_string());
     }
     let num = |k: &str| v[k].as_f64();
-    let (Some(x), Some(y), Some(width), Some(height), Some(viewport_width)) =
-        (num("x"), num("y"), num("width"), num("height"), num("viewport_width"))
-    else {
+    let (Some(x), Some(y), Some(width), Some(height), Some(viewport_width)) = (
+        num("x"),
+        num("y"),
+        num("width"),
+        num("height"),
+        num("viewport_width"),
+    ) else {
         return Err(format!(
             "the page did not report where the element is; it answered: {}",
             raw.chars().take(200).collect::<String>(),
@@ -340,28 +376,41 @@ fn parse_element_measure(raw: &str) -> Result<ElementMeasure, String> {
     let element: ferrox_api::SnapshotElement = serde_json::from_value(v["element"].clone())
         .map_err(|e| format!("the page described the element unreadably ({e})"))?;
     Ok(ElementMeasure {
-        subject:  element.render(),
-        notes:    v["notes"].as_array().into_iter().flatten()
-            .filter_map(|n| n.as_str().map(String::from)).collect(),
-        bbox:     capture::ElementBox { x, y, width, height, viewport_width },
+        subject: element.render(),
+        notes: v["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(String::from))
+            .collect(),
+        bbox: capture::ElementBox {
+            x,
+            y,
+            width,
+            height,
+            viewport_width,
+        },
         scrolled: v["scrolled"].as_bool().unwrap_or(false),
     })
 }
 
 struct ElementShotJob {
-    id:        u64,
-    tab_id:    String,
-    options:   CaptureOptions,
-    reply:     oneshot::Sender<BrowserResponse>,
+    id: u64,
+    tab_id: String,
+    options: CaptureOptions,
+    reply: oneshot::Sender<BrowserResponse>,
     issued_at: Instant,
-    stage:     ElementShotStage,
+    stage: ElementShotStage,
 }
 
 enum ElementShotStage {
     /// Waiting on `element.js`.
     Measuring,
     /// Scrolled; letting the page paint until `until`.
-    Painting  { until: Instant, measure: ElementMeasure },
+    Painting {
+        until: Instant,
+        measure: ElementMeasure,
+    },
     /// `CapturePreview` is running.
     Capturing { measure: ElementMeasure },
 }
@@ -380,8 +429,8 @@ const JS_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 /// One command waiting for a WebView2 callback, with whatever the completion
 /// path needs to turn the raw result into a response (`M`).
 struct Pending<M> {
-    meta:      M,
-    reply:     oneshot::Sender<BrowserResponse>,
+    meta: M,
+    reply: oneshot::Sender<BrowserResponse>,
     issued_at: Instant,
 }
 
@@ -404,7 +453,10 @@ struct PendingMap<M> {
 /// `M: Default`, which the meta types have no reason to satisfy.
 impl<M> Default for PendingMap<M> {
     fn default() -> Self {
-        Self { next_id: 0, entries: std::collections::HashMap::new() }
+        Self {
+            next_id: 0,
+            entries: std::collections::HashMap::new(),
+        }
     }
 }
 
@@ -413,7 +465,14 @@ impl<M> PendingMap<M> {
     fn register(&mut self, meta: M, reply: oneshot::Sender<BrowserResponse>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.insert(id, Pending { meta, reply, issued_at: Instant::now() });
+        self.entries.insert(
+            id,
+            Pending {
+                meta,
+                reply,
+                issued_at: Instant::now(),
+            },
+        );
         id
     }
 
@@ -423,7 +482,10 @@ impl<M> PendingMap<M> {
     fn take(&mut self, id: u64) -> Option<(M, oneshot::Sender<BrowserResponse>)> {
         match self.entries.remove(&id) {
             Some(p) => Some((p.meta, p.reply)),
-            None    => { tracing::warn!("callback for unknown request {id} — dropped"); None }
+            None => {
+                tracing::warn!("callback for unknown request {id} — dropped");
+                None
+            }
         }
     }
 
@@ -477,7 +539,7 @@ impl PendingCaptureMap {
             let scoped = result.and_then(|png| capture::fit(&png, &opts, CaptureScope::Viewport));
             let _ = reply.send(match scoped {
                 Ok(image) => BrowserResponse::Image(image),
-                Err(e)    => BrowserResponse::Error(e),
+                Err(e) => BrowserResponse::Error(e),
             });
         }
     }
@@ -543,15 +605,15 @@ const MAX_REGROWS: u32 = 4;
 /// WebView, and two jobs racing to resize and restore the same one would leave
 /// the page whatever size the loser finished with.
 struct FullPageJob {
-    id:      u64,
+    id: u64,
     /// Which tab, by id rather than index - a tab closed mid-capture must be
     /// noticed, and an index would silently become a different tab.
-    tab_id:  String,
+    tab_id: String,
     options: CaptureOptions,
-    reply:   oneshot::Sender<BrowserResponse>,
+    reply: oneshot::Sender<BrowserResponse>,
     /// What the finished image will claim to cover. Provisional until the
     /// measurement comes back and `capture::full_page_target` rules on it.
-    scope:   CaptureScope,
+    scope: CaptureScope,
     /// Where the page was scrolled to when the capture was asked for.
     ///
     /// The capture scrolls to the top - otherwise a truncated capture of a long
@@ -561,8 +623,8 @@ struct FullPageJob {
     scroll_y: u32,
     /// Resizes made after the first, because the document grew with the
     /// viewport. Bounded by [`MAX_REGROWS`].
-    regrows:   u32,
-    stage:     FullPageStage,
+    regrows: u32,
+    stage: FullPageStage,
     issued_at: Instant,
 }
 
@@ -570,7 +632,12 @@ enum FullPageStage {
     /// Waiting on `MEASURE_JS`.
     Measuring,
     /// The WebView has been resized; asking the page whether it noticed yet.
-    Settling { target_h: u32, probe_inflight: bool, next_probe: Instant, deadline: Instant },
+    Settling {
+        target_h: u32,
+        probe_inflight: bool,
+        next_probe: Instant,
+        deadline: Instant,
+    },
     /// The page reported the new height. Letting it paint before capturing.
     Painting { until: Instant },
     /// `CapturePreview` is running.
@@ -609,7 +676,12 @@ fn next_full_page_action(job: &FullPageJob, now: Instant) -> FullPageAction {
         // Both are waiting on a WebView2 callback, which arrives on its own.
         FullPageStage::Measuring | FullPageStage::Capturing => FullPageAction::Wait,
 
-        FullPageStage::Settling { probe_inflight, next_probe, deadline, .. } => {
+        FullPageStage::Settling {
+            probe_inflight,
+            next_probe,
+            deadline,
+            ..
+        } => {
             if now >= *deadline {
                 // The page never acknowledged the resize. Capturing anyway is
                 // the better failure: at worst the image is the old size, and
@@ -623,7 +695,11 @@ fn next_full_page_action(job: &FullPageJob, now: Instant) -> FullPageAction {
         }
 
         FullPageStage::Painting { until } => {
-            if now >= *until { FullPageAction::Capture } else { FullPageAction::Wait }
+            if now >= *until {
+                FullPageAction::Capture
+            } else {
+                FullPageAction::Wait
+            }
         }
     }
 }
@@ -686,16 +762,21 @@ fn parse_js_length(raw: &str) -> Option<u32> {
 /// turns into an error rather than a capture of a guessed size.
 fn parse_length_pair(raw: &str) -> Option<(u32, u32)> {
     let parts: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
-    let [height, scroll_y] = parts.as_slice() else { return None };
-    Some((parse_js_length(&height.to_string())?, parse_js_length(&scroll_y.to_string())?))
+    let [height, scroll_y] = parts.as_slice() else {
+        return None;
+    };
+    Some((
+        parse_js_length(&height.to_string())?,
+        parse_js_length(&scroll_y.to_string())?,
+    ))
 }
 
 // ── Tab groups ────────────────────────────────────────────────────────────────
 
 struct TabGroup {
-    id:        usize,
-    name:      String,
-    color:     [u8; 3],
+    id: usize,
+    name: String,
+    color: [u8; 3],
     collapsed: bool,
 }
 
@@ -733,55 +814,59 @@ enum AiStreamEvent {
 
 struct TabState {
     /// The wry WebView2 child window for this tab's content area.
-    webview:   wry::WebView,
+    webview: wry::WebView,
     /// Receives `PageEvent`s from wry callbacks (title/nav changes).
-    event_rx:  mpsc::UnboundedReceiver<PageEvent>,
+    event_rx: mpsc::UnboundedReceiver<PageEvent>,
 
     // AI pipeline — two stages:
     //   Stage 1: ask_ai() calls evaluate_script_with_callback(innerText), result → page_text_rx
     //   Stage 2: poll() spawns a tokio task; reply → ai_reply_rx
-    page_text_tx: mpsc::UnboundedSender<(String, String)>,   // (page_text, question)
+    page_text_tx: mpsc::UnboundedSender<(String, String)>, // (page_text, question)
     page_text_rx: mpsc::UnboundedReceiver<(String, String)>,
-    ai_reply_tx:  mpsc::UnboundedSender<AiStreamEvent>,
-    ai_reply_rx:  mpsc::UnboundedReceiver<AiStreamEvent>,
+    ai_reply_tx: mpsc::UnboundedSender<AiStreamEvent>,
+    ai_reply_rx: mpsc::UnboundedReceiver<AiStreamEvent>,
 
-    url_input:         String,
-    current_url:       String,
-    page_title:        String,
+    url_input: String,
+    current_url: String,
+    page_title: String,
 
-    ai_input:          String,
-    ai_response:       String,
-    ai_loading:        bool,
+    ai_input: String,
+    ai_response: String,
+    ai_loading: bool,
     /// Buffer for the "enter your API key" field, shown when no key is configured.
-    api_key_input:     String,
-    show_sidebar:      bool,
-    sidebar_tab:       SidebarTab,
-    is_bookmarked:     bool,
+    api_key_input: String,
+    show_sidebar: bool,
+    sidebar_tab: SidebarTab,
+    is_bookmarked: bool,
 
-    nav_loading:       bool,
+    nav_loading: bool,
     focus_address_bar: bool,
-    group_id:          Option<usize>,
-    tab_id:            String,
+    group_id: Option<usize>,
+    tab_id: String,
 
-    find_bar_open:     bool,
-    find_query:        String,
-    focus_find_bar:    bool,
+    find_bar_open: bool,
+    find_query: String,
+    focus_find_bar: bool,
 
     /// Origin (scheme + host[:port]) the current favicon was fetched for —
     /// avoids re-fetching on every navigation within the same site.
-    favicon_origin:  Option<String>,
+    favicon_origin: Option<String>,
     /// Decoded favicon pixels, awaiting texture upload on the next redraw.
-    favicon_pixels:  Option<(Vec<u8>, u32, u32)>,
+    favicon_pixels: Option<(Vec<u8>, u32, u32)>,
     favicon_texture: Option<egui::TextureHandle>,
-    favicon_tx:      mpsc::UnboundedSender<(Vec<u8>, u32, u32)>,
-    favicon_rx:      mpsc::UnboundedReceiver<(Vec<u8>, u32, u32)>,
+    favicon_tx: mpsc::UnboundedSender<(Vec<u8>, u32, u32)>,
+    favicon_rx: mpsc::UnboundedReceiver<(Vec<u8>, u32, u32)>,
 }
 
 impl TabState {
-    fn new(webview: wry::WebView, event_rx: mpsc::UnboundedReceiver<PageEvent>, tab_id: String) -> Self {
+    fn new(
+        webview: wry::WebView,
+        event_rx: mpsc::UnboundedReceiver<PageEvent>,
+        tab_id: String,
+    ) -> Self {
         let (page_text_tx, page_text_rx) = mpsc::unbounded_channel();
-        let (ai_reply_tx,  ai_reply_rx)  = mpsc::unbounded_channel();
-        let (favicon_tx,   favicon_rx)   = mpsc::unbounded_channel();
+        let (ai_reply_tx, ai_reply_rx) = mpsc::unbounded_channel();
+        let (favicon_tx, favicon_rx) = mpsc::unbounded_channel();
         Self {
             webview,
             event_rx,
@@ -789,27 +874,27 @@ impl TabState {
             page_text_rx,
             ai_reply_tx,
             ai_reply_rx,
-            url_input:         String::new(),
-            current_url:       String::new(),
-            page_title:        String::new(),
-            ai_input:          String::new(),
-            ai_response:       String::new(),
-            ai_loading:        false,
-            api_key_input:     String::new(),
-            show_sidebar:      false,
-            sidebar_tab:       SidebarTab::Ai,
-            is_bookmarked:     false,
-            nav_loading:       false,
+            url_input: String::new(),
+            current_url: String::new(),
+            page_title: String::new(),
+            ai_input: String::new(),
+            ai_response: String::new(),
+            ai_loading: false,
+            api_key_input: String::new(),
+            show_sidebar: false,
+            sidebar_tab: SidebarTab::Ai,
+            is_bookmarked: false,
+            nav_loading: false,
             focus_address_bar: false,
-            group_id:          None,
+            group_id: None,
             tab_id,
 
-            find_bar_open:     false,
-            find_query:        String::new(),
-            focus_find_bar:    false,
+            find_bar_open: false,
+            find_query: String::new(),
+            focus_find_bar: false,
 
-            favicon_origin:  None,
-            favicon_pixels:  None,
+            favicon_origin: None,
+            favicon_pixels: None,
             favicon_texture: None,
             favicon_tx,
             favicon_rx,
@@ -818,7 +903,11 @@ impl TabState {
 
     fn title_short(&self) -> &str {
         if self.page_title.is_empty() {
-            if self.current_url.is_empty() { "New Tab" } else { &self.current_url }
+            if self.current_url.is_empty() {
+                "New Tab"
+            } else {
+                &self.current_url
+            }
         } else {
             &self.page_title
         }
@@ -837,7 +926,7 @@ impl TabState {
     }
 
     fn navigate(&mut self, url: String) {
-        self.url_input   = url.clone();
+        self.url_input = url.clone();
         self.nav_loading = true;
         let _ = self.webview.load_url(&url);
     }
@@ -863,10 +952,10 @@ impl TabState {
     /// pushes `(page_text, question)` onto `page_text_rx`, which `poll()` drains
     /// to spawn the actual Claude request.
     fn ask_ai(&mut self, question: String) {
-        self.ai_loading  = true;
+        self.ai_loading = true;
         self.ai_response = String::new();
         let tx = self.page_text_tx.clone();
-        let q  = question.clone();
+        let q = question.clone();
         let _ = self.webview.evaluate_script_with_callback(
             "document.body?.innerText ?? ''",
             move |result| {
@@ -881,7 +970,7 @@ impl TabState {
     /// outbound HTTP paths spawned here: favicons and the Claude request.
     fn poll(
         &mut self,
-        rt:    &tokio::runtime::Runtime,
+        rt: &tokio::runtime::Runtime,
         store: &Option<ferrox_store::Store>,
         proxy: Option<&str>,
     ) {
@@ -896,15 +985,18 @@ impl TabState {
                 }
                 PageEvent::NavStarted(url) => {
                     self.nav_loading = true;
-                    self.url_input   = url;
+                    self.url_input = url;
                 }
                 PageEvent::NavFinished(url) => {
                     self.nav_loading = false;
                     self.current_url = url.clone();
-                    self.url_input   = url.clone();
+                    self.url_input = url.clone();
                     if let Some(s) = store {
-                        let title = if self.page_title.is_empty() { None }
-                                    else { Some(self.page_title.as_str()) };
+                        let title = if self.page_title.is_empty() {
+                            None
+                        } else {
+                            Some(self.page_title.as_str())
+                        };
                         let _ = s.add_history(&url, title);
                         self.is_bookmarked = s.is_bookmarked(&url).unwrap_or(false);
                     }
@@ -912,21 +1004,33 @@ impl TabState {
                     // Fetch the favicon once per origin — skip if we already have one.
                     if let Some(origin) = page_origin(&url) {
                         if self.favicon_origin.as_deref() != Some(origin.as_str()) {
-                            self.favicon_origin  = Some(origin.clone());
-                            self.favicon_pixels  = None;
+                            self.favicon_origin = Some(origin.clone());
+                            self.favicon_pixels = None;
                             self.favicon_texture = None;
-                            let tx    = self.favicon_tx.clone();
+                            let tx = self.favicon_tx.clone();
                             let proxy = proxy.map(str::to_owned);
                             rt.spawn(async move {
                                 let favicon_url = format!("{origin}/favicon.ico");
-                                let opts = ferrox_net::NetOptions { proxy, ..Default::default() };
-                                let net = match ferrox_net::NetClient::with_options(&opts) {
-                                    Ok(n)  => n,
-                                    Err(e) => { tracing::warn!("favicon client: {e:#}"); return; }
+                                let opts = ferrox_net::NetOptions {
+                                    proxy,
+                                    ..Default::default()
                                 };
-                                let Ok(resp) = net.fetch(&favicon_url).await else { return; };
-                                if !resp.status.is_success() { return; }
-                                let Ok(img) = image::load_from_memory(&resp.body) else { return; };
+                                let net = match ferrox_net::NetClient::with_options(&opts) {
+                                    Ok(n) => n,
+                                    Err(e) => {
+                                        tracing::warn!("favicon client: {e:#}");
+                                        return;
+                                    }
+                                };
+                                let Ok(resp) = net.fetch(&favicon_url).await else {
+                                    return;
+                                };
+                                if !resp.status.is_success() {
+                                    return;
+                                }
+                                let Ok(img) = image::load_from_memory(&resp.body) else {
+                                    return;
+                                };
                                 let rgba = img.to_rgba8();
                                 let (w, h) = rgba.dimensions();
                                 let _ = tx.send((rgba.into_raw(), w, h));
@@ -939,32 +1043,42 @@ impl TabState {
 
         // Favicon: decoded pixels arrived — texture is (re)created lazily on redraw
         while let Ok((rgba, w, h)) = self.favicon_rx.try_recv() {
-            self.favicon_pixels  = Some((rgba, w, h));
+            self.favicon_pixels = Some((rgba, w, h));
             self.favicon_texture = None;
         }
 
         // Stage-1 AI: page text arrived → spawn a streaming Claude task
         while let Ok((page_text, question)) = self.page_text_rx.try_recv() {
-            let reply_tx   = self.ai_reply_tx.clone();
+            let reply_tx = self.ai_reply_tx.clone();
             let stored_key = store.as_ref().and_then(|s| s.get_api_key().ok().flatten());
-            let proxy      = proxy.map(str::to_owned);
+            let proxy = proxy.map(str::to_owned);
             rt.spawn(async move {
                 let client = match stored_key {
                     Some(key) => ferrox_ai::AiClient::new(key, proxy.as_deref()),
-                    None      => ferrox_ai::AiClient::from_env(proxy.as_deref()),
+                    None => ferrox_ai::AiClient::from_env(proxy.as_deref()),
                 };
                 match client {
                     Ok(client) => {
                         let chunk_tx = reply_tx.clone();
-                        let result = client.ask_stream(&page_text, &question, |chunk| {
-                            let _ = chunk_tx.send(AiStreamEvent::Chunk(chunk.to_string()));
-                        }).await;
+                        let result = client
+                            .ask_stream(&page_text, &question, |chunk| {
+                                let _ = chunk_tx.send(AiStreamEvent::Chunk(chunk.to_string()));
+                            })
+                            .await;
                         match result {
-                            Ok(())  => { let _ = reply_tx.send(AiStreamEvent::Done); }
-                            Err(e)  => { let _ = reply_tx.send(AiStreamEvent::Error(format!("Error: {e:#}"))); }
+                            Ok(()) => {
+                                let _ = reply_tx.send(AiStreamEvent::Done);
+                            }
+                            Err(e) => {
+                                let _ =
+                                    reply_tx.send(AiStreamEvent::Error(format!("Error: {e:#}")));
+                            }
                         }
                     }
-                    Err(e) => { let _ = reply_tx.send(AiStreamEvent::Error(format!("AI not available: {e:#}"))); }
+                    Err(e) => {
+                        let _ =
+                            reply_tx.send(AiStreamEvent::Error(format!("AI not available: {e:#}")));
+                    }
                 }
             });
         }
@@ -973,8 +1087,11 @@ impl TabState {
         while let Ok(evt) = self.ai_reply_rx.try_recv() {
             match evt {
                 AiStreamEvent::Chunk(text) => self.ai_response.push_str(&text),
-                AiStreamEvent::Done        => self.ai_loading = false,
-                AiStreamEvent::Error(msg)  => { self.ai_response = msg; self.ai_loading = false; }
+                AiStreamEvent::Done => self.ai_loading = false,
+                AiStreamEvent::Error(msg) => {
+                    self.ai_response = msg;
+                    self.ai_loading = false;
+                }
             }
         }
     }
@@ -985,22 +1102,22 @@ impl TabState {
 /// Build a child WebView with all lifecycle callbacks wired. Returns the WebView
 /// and a receiver that delivers `PageEvent`s on the main thread.
 fn build_webview(
-    window:  &Arc<winit::window::Window>,
+    window: &Arc<winit::window::Window>,
     web_ctx: &mut wry::WebContext,
 ) -> Result<(wry::WebView, mpsc::UnboundedReceiver<PageEvent>)> {
     let (event_tx, event_rx) = mpsc::unbounded_channel::<PageEvent>();
 
-    let size      = window.inner_size().to_logical::<u32>(window.scale_factor());
+    let size = window.inner_size().to_logical::<u32>(window.scale_factor());
     let content_h = size.height.saturating_sub(TOP_CHROME + STATUSBAR_H);
 
     let tx_title = event_tx.clone();
-    let tx_nav   = event_tx.clone();
-    let tx_load  = event_tx;
+    let tx_nav = event_tx.clone();
+    let tx_load = event_tx;
 
     let webview = WebViewBuilder::new_as_child(&**window)
         .with_bounds(Rect {
             position: LogicalPosition::new(0u32, TOP_CHROME).into(),
-            size:     LogicalSize::new(size.width, content_h).into(),
+            size: LogicalSize::new(size.width, content_h).into(),
         })
         .with_url("about:blank")
         .with_web_context(web_ctx)
@@ -1025,74 +1142,77 @@ fn build_webview(
 // ── Browser state ─────────────────────────────────────────────────────────────
 
 struct BrowserState {
-    rt:          tokio::runtime::Runtime,
-    store:       Option<ferrox_store::Store>,
-    profile:     ferrox_config::ProfileConfig,
+    rt: tokio::runtime::Runtime,
+    store: Option<ferrox_store::Store>,
+    profile: ferrox_config::ProfileConfig,
     /// One WebContext per profile — provides isolated cookies/cache/localStorage.
     web_context: wry::WebContext,
     /// Kept so new_tab() can create WebView children.
-    window:      Arc<winit::window::Window>,
+    window: Arc<winit::window::Window>,
 
-    tabs:       Vec<TabState>,
+    tabs: Vec<TabState>,
     active_tab: usize,
 
-    alt_held:  bool,
+    alt_held: bool,
     ctrl_held: bool,
     shift_held: bool,
 
-    groups:        Vec<TabGroup>,
+    groups: Vec<TabGroup>,
     next_group_id: usize,
-    group_input:   Option<String>,
+    group_input: Option<String>,
 
     bookmarks_cache: Vec<ferrox_store::Bookmark>,
     bookmarks_dirty: bool,
 
-    next_tab_id:      usize,
+    next_tab_id: usize,
     /// `(request id, raw JS result)` — the id is carried by the callback
     /// closure, which is what keeps concurrent results from being swapped.
     mcp_js_result_tx: mpsc::UnboundedSender<(u64, String)>,
     mcp_js_result_rx: mpsc::UnboundedReceiver<(u64, String)>,
-    mcp_pending_js:   PendingJsMap,
+    mcp_pending_js: PendingJsMap,
 
     /// `(request id, PNG bytes or why not)` from `capture::capture_png`. Same
     /// id-routed shape as the JS channel, for the same reason: two captures can
     /// be in flight and must not swap answers.
-    mcp_capture_tx:      mpsc::UnboundedSender<(u64, Result<Vec<u8>, String>)>,
-    mcp_capture_rx:      mpsc::UnboundedReceiver<(u64, Result<Vec<u8>, String>)>,
+    mcp_capture_tx: mpsc::UnboundedSender<(u64, Result<Vec<u8>, String>)>,
+    mcp_capture_rx: mpsc::UnboundedReceiver<(u64, Result<Vec<u8>, String>)>,
     mcp_pending_capture: PendingCaptureMap,
 
     /// Stage results for the full-page capture, if one is running. Not a
     /// `PendingMap`: a full-page capture is several round trips rather than
     /// one, and only ever one at a time, so it is a single job with a stage
     /// rather than a table of requests.
-    full_page_tx:      mpsc::UnboundedSender<(u64, FullPageEvent)>,
-    full_page_rx:      mpsc::UnboundedReceiver<(u64, FullPageEvent)>,
-    full_page:         Option<FullPageJob>,
+    full_page_tx: mpsc::UnboundedSender<(u64, FullPageEvent)>,
+    full_page_rx: mpsc::UnboundedReceiver<(u64, FullPageEvent)>,
+    full_page: Option<FullPageJob>,
     next_full_page_id: u64,
 
     /// Element captures in progress, and their callbacks tagged by job id.
-    element_tx:           mpsc::UnboundedSender<(u64, ElementShotEvent)>,
-    element_rx:           mpsc::UnboundedReceiver<(u64, ElementShotEvent)>,
-    element_shots:        Vec<ElementShotJob>,
+    element_tx: mpsc::UnboundedSender<(u64, ElementShotEvent)>,
+    element_rx: mpsc::UnboundedReceiver<(u64, ElementShotEvent)>,
+    element_shots: Vec<ElementShotJob>,
     next_element_shot_id: u64,
 
     /// Probe answers for `browser_wait_for`, tagged with their job's id.
-    wait_tx:      mpsc::UnboundedSender<(u64, String)>,
-    wait_rx:      mpsc::UnboundedReceiver<(u64, String)>,
-    waits:        Vec<WaitJob>,
+    wait_tx: mpsc::UnboundedSender<(u64, String)>,
+    wait_rx: mpsc::UnboundedReceiver<(u64, String)>,
+    waits: Vec<WaitJob>,
     next_wait_id: u64,
 }
 
 impl BrowserState {
-    fn new(profile: ferrox_config::ProfileConfig, window: Arc<winit::window::Window>) -> Result<Self> {
-        let rt    = tokio::runtime::Runtime::new()?;
+    fn new(
+        profile: ferrox_config::ProfileConfig,
+        window: Arc<winit::window::Window>,
+    ) -> Result<Self> {
+        let rt = tokio::runtime::Runtime::new()?;
         let store = open_store_for_profile(&profile.name);
 
-        let data_dir    = ferrox_config::profile_dir(&profile.name).ok();
+        let data_dir = ferrox_config::profile_dir(&profile.name).ok();
         let mut web_ctx = wry::WebContext::new(data_dir);
 
         let (webview, event_rx) = build_webview(&window, &mut web_ctx)?;
-        let (mcp_js_tx, mcp_js_rx)   = mpsc::unbounded_channel::<(u64, String)>();
+        let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
         let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
         let (wait_tx, wait_rx) = mpsc::unbounded_channel::<(u64, String)>();
@@ -1105,40 +1225,44 @@ impl BrowserState {
             profile,
             web_context: web_ctx,
             window,
-            tabs:          vec![initial_tab],
-            active_tab:    0,
-            alt_held:      false,
-            ctrl_held:     false,
-            shift_held:    false,
-            groups:        Vec::new(),
+            tabs: vec![initial_tab],
+            active_tab: 0,
+            alt_held: false,
+            ctrl_held: false,
+            shift_held: false,
+            groups: Vec::new(),
             next_group_id: 0,
-            group_input:   None,
+            group_input: None,
             bookmarks_cache: Vec::new(),
             bookmarks_dirty: true,
-            next_tab_id:      1,
+            next_tab_id: 1,
             mcp_js_result_tx: mcp_js_tx,
             mcp_js_result_rx: mcp_js_rx,
-            mcp_pending_js:   PendingJsMap::default(),
-            mcp_capture_tx:      mcp_cap_tx,
-            mcp_capture_rx:      mcp_cap_rx,
+            mcp_pending_js: PendingJsMap::default(),
+            mcp_capture_tx: mcp_cap_tx,
+            mcp_capture_rx: mcp_cap_rx,
             mcp_pending_capture: PendingCaptureMap::default(),
-            full_page_tx:        full_page_tx,
-            full_page_rx:        full_page_rx,
-            full_page:           None,
-            next_full_page_id:   0,
+            full_page_tx: full_page_tx,
+            full_page_rx: full_page_rx,
+            full_page: None,
+            next_full_page_id: 0,
             element_tx,
             element_rx,
-            element_shots:        Vec::new(),
+            element_shots: Vec::new(),
             next_element_shot_id: 0,
             wait_tx,
             wait_rx,
-            waits:        Vec::new(),
+            waits: Vec::new(),
             next_wait_id: 0,
         })
     }
 
-    fn tab(&self)         -> &TabState     { &self.tabs[self.active_tab] }
-    fn tab_mut(&mut self) -> &mut TabState { &mut self.tabs[self.active_tab] }
+    fn tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+    fn tab_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_tab]
+    }
 
     /// Open a new tab and make it active.
     ///
@@ -1147,7 +1271,10 @@ impl BrowserState {
     fn new_tab(&mut self, url: Option<String>) {
         let (webview, event_rx) = match build_webview(&self.window, &mut self.web_context) {
             Ok(pair) => pair,
-            Err(e)   => { tracing::error!("new tab: WebView creation failed: {e:#}"); return; }
+            Err(e) => {
+                tracing::error!("new tab: WebView creation failed: {e:#}");
+                return;
+            }
         };
         let tab_id = format!("tab-{}", self.next_tab_id);
         self.next_tab_id += 1;
@@ -1164,13 +1291,19 @@ impl BrowserState {
     /// goes through the same normalisation as the address bar.
     fn homepage_url(&self) -> Option<String> {
         let home = self.profile.startup.homepage.trim();
-        if home.is_empty() { None } else { Some(normalise_url(home)) }
+        if home.is_empty() {
+            None
+        } else {
+            Some(normalise_url(home))
+        }
     }
 
     /// Load the homepage into the first tab at launch, unless session restore
     /// has already put something there.
     fn open_startup_page(&mut self) {
-        if self.tabs.iter().any(|t| !t.url_input.is_empty()) { return; }
+        if self.tabs.iter().any(|t| !t.url_input.is_empty()) {
+            return;
+        }
         if let Some(url) = self.homepage_url() {
             self.navigate_push(url);
         }
@@ -1196,7 +1329,9 @@ impl BrowserState {
     }
 
     fn switch_tab(&mut self, new_idx: usize) {
-        if new_idx == self.active_tab { return; }
+        if new_idx == self.active_tab {
+            return;
+        }
         let _ = self.tabs[self.active_tab].webview.set_visible(false);
         self.active_tab = new_idx;
         self.apply_webview_bounds(new_idx, self.sidebar_width_for(new_idx));
@@ -1207,7 +1342,10 @@ impl BrowserState {
     /// Logical size of the content area a WebView fills: the window, less the
     /// chrome above and below it, less the sidebar when that is showing.
     fn content_size(&self, sidebar_w: u32) -> (u32, u32) {
-        let size = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
+        let size = self
+            .window
+            .inner_size()
+            .to_logical::<u32>(self.window.scale_factor());
         (
             size.width.saturating_sub(sidebar_w),
             size.height.saturating_sub(TOP_CHROME + STATUSBAR_H),
@@ -1217,7 +1355,11 @@ impl BrowserState {
     /// How wide the sidebar makes a given tab's WebView - which is only ever
     /// the active tab, since the sidebar is drawn over the content area.
     fn sidebar_width_for(&self, tab_idx: usize) -> u32 {
-        if tab_idx == self.active_tab && self.tabs[tab_idx].show_sidebar { SIDEBAR_W } else { 0 }
+        if tab_idx == self.active_tab && self.tabs[tab_idx].show_sidebar {
+            SIDEBAR_W
+        } else {
+            0
+        }
     }
 
     /// Place a WebView in the content area at a given height.
@@ -1228,7 +1370,7 @@ impl BrowserState {
     fn set_webview_bounds(&self, tab_idx: usize, width: u32, height: u32) {
         let _ = self.tabs[tab_idx].webview.set_bounds(Rect {
             position: LogicalPosition::new(0u32, TOP_CHROME).into(),
-            size:     LogicalSize::new(width, height).into(),
+            size: LogicalSize::new(width, height).into(),
         });
     }
 
@@ -1251,7 +1393,7 @@ impl BrowserState {
 
     fn poll(&mut self) {
         let store = &self.store;
-        let rt    = &self.rt;
+        let rt = &self.rt;
         let proxy = self.profile.network.proxy.as_deref();
         for tab in &mut self.tabs {
             tab.poll(rt, store, proxy);
@@ -1295,7 +1437,9 @@ impl BrowserState {
 
     /// Find `query` in the active tab's page via `window.find()` JS injection.
     fn find_in_page(&self, query: &str, backward: bool) {
-        if query.is_empty() { return; }
+        if query.is_empty() {
+            return;
+        }
         let escaped = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
         let js = format!("window.find({escaped}, false, {backward}, true)");
         let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
@@ -1310,7 +1454,9 @@ impl BrowserState {
     /// If `startup.restore_tabs` is enabled, load the profile's saved session
     /// and open its URLs (the first tab reuses the initial blank tab).
     fn restore_session(&mut self) {
-        if !self.profile.startup.restore_tabs { return; }
+        if !self.profile.startup.restore_tabs {
+            return;
+        }
         let urls = ferrox_config::load_session(&self.profile.name).unwrap_or_default();
         for (i, url) in urls.into_iter().enumerate() {
             if i == 0 {
@@ -1324,8 +1470,12 @@ impl BrowserState {
     /// If `startup.restore_tabs` is enabled, persist the currently open tab
     /// URLs so they can be restored on the next launch.
     fn save_session(&self) {
-        if !self.profile.startup.restore_tabs { return; }
-        let urls: Vec<String> = self.tabs.iter()
+        if !self.profile.startup.restore_tabs {
+            return;
+        }
+        let urls: Vec<String> = self
+            .tabs
+            .iter()
             .map(|t| t.current_url.clone())
             .filter(|u| !u.is_empty())
             .collect();
@@ -1335,9 +1485,14 @@ impl BrowserState {
     // ── Tab group management ──────────────────────────────────────────────────
 
     fn create_group(&mut self, name: &str) -> usize {
-        let id    = self.next_group_id;
+        let id = self.next_group_id;
         let color = GROUP_COLORS[id % GROUP_COLORS.len()];
-        self.groups.push(TabGroup { id, name: name.to_string(), color, collapsed: false });
+        self.groups.push(TabGroup {
+            id,
+            name: name.to_string(),
+            color,
+            collapsed: false,
+        });
         self.next_group_id += 1;
         id
     }
@@ -1356,9 +1511,12 @@ impl BrowserState {
     }
 
     fn toggle_bookmark(&mut self) {
-        let url   = self.tab().current_url.clone();
-        let title = if self.tab().page_title.is_empty() { None }
-                    else { Some(self.tab().page_title.clone()) };
+        let url = self.tab().current_url.clone();
+        let title = if self.tab().page_title.is_empty() {
+            None
+        } else {
+            Some(self.tab().page_title.clone())
+        };
         if let Some(store) = &self.store {
             if self.tab().is_bookmarked {
                 let _ = store.remove_bookmark(&url);
@@ -1384,11 +1542,14 @@ impl BrowserState {
                 let _ = tx.send(BrowserResponse::Url(self.tab().live_url()));
             }
             BrowserCommand::ListTabs => {
-                let tabs: Vec<ferrox_api::TabInfo> = self.tabs.iter().enumerate()
+                let tabs: Vec<ferrox_api::TabInfo> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
                     .map(|(i, t)| ferrox_api::TabInfo {
-                        id:     t.tab_id.clone(),
-                        url:    t.live_url(),
-                        title:  t.page_title.clone(),
+                        id: t.tab_id.clone(),
+                        url: t.live_url(),
+                        title: t.page_title.clone(),
                         active: i == self.active_tab,
                     })
                     .collect();
@@ -1430,42 +1591,50 @@ impl BrowserState {
             BrowserCommand::Scroll { direction, pixels } => {
                 let px = pixels.unwrap_or(200);
                 let js = match direction {
-                    ferrox_api::ScrollDirection::Up     => format!("window.scrollBy(0, -{})", px),
-                    ferrox_api::ScrollDirection::Down   => format!("window.scrollBy(0, {})", px),
-                    ferrox_api::ScrollDirection::Top    => "window.scrollTo(0, 0)".to_string(),
-                    ferrox_api::ScrollDirection::Bottom =>
-                        "window.scrollTo(0, document.body.scrollHeight)".to_string(),
+                    ferrox_api::ScrollDirection::Up => format!("window.scrollBy(0, -{})", px),
+                    ferrox_api::ScrollDirection::Down => format!("window.scrollBy(0, {})", px),
+                    ferrox_api::ScrollDirection::Top => "window.scrollTo(0, 0)".to_string(),
+                    ferrox_api::ScrollDirection::Bottom => {
+                        "window.scrollTo(0, document.body.scrollHeight)".to_string()
+                    }
                 };
                 let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
                 let _ = tx.send(BrowserResponse::Ok);
             }
             BrowserCommand::FindText { query } => {
-                let escaped = serde_json::to_string(&query)
-                    .unwrap_or_else(|_| format!("\"{}\"", query));
+                let escaped =
+                    serde_json::to_string(&query).unwrap_or_else(|_| format!("\"{}\"", query));
                 let js = format!("window.find({})", escaped);
                 let _ = self.tabs[self.active_tab].webview.evaluate_script(&js);
                 let _ = tx.send(BrowserResponse::Ok);
             }
             BrowserCommand::GetHistory { limit } => {
                 let n = limit.unwrap_or(50) as u32;
-                let entries = self.store.as_ref()
+                let entries = self
+                    .store
+                    .as_ref()
                     .and_then(|s| s.recent_history(n).ok())
                     .unwrap_or_default()
                     .into_iter()
                     .map(|e| ferrox_api::HistoryEntry {
-                        url:        e.url,
-                        title:      e.title,
+                        url: e.url,
+                        title: e.title,
                         visited_at: e.visited_at,
                     })
                     .collect();
                 let _ = tx.send(BrowserResponse::History(entries));
             }
             BrowserCommand::GetBookmarks => {
-                let entries = self.store.as_ref()
+                let entries = self
+                    .store
+                    .as_ref()
                     .and_then(|s| s.bookmarks().ok())
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|b| ferrox_api::BookmarkEntry { url: b.url, title: b.title })
+                    .map(|b| ferrox_api::BookmarkEntry {
+                        url: b.url,
+                        title: b.title,
+                    })
                     .collect();
                 let _ = tx.send(BrowserResponse::Bookmarks(entries));
             }
@@ -1480,7 +1649,11 @@ impl BrowserState {
                 self.inject_js("document.body?.innerText ?? ''", JsTransformer::Text, tx);
             }
             BrowserCommand::GetPageHtml => {
-                self.inject_js("document.documentElement.outerHTML", JsTransformer::Html, tx);
+                self.inject_js(
+                    "document.documentElement.outerHTML",
+                    JsTransformer::Html,
+                    tx,
+                );
             }
             BrowserCommand::ExecuteJs { code } => {
                 self.inject_js(&code, JsTransformer::Exec, tx);
@@ -1505,20 +1678,37 @@ impl BrowserState {
                 let js = action_script("hover", Some(&target), serde_json::Value::Null);
                 self.inject_js(&js, JsTransformer::Action, tx);
             }
-            BrowserCommand::Type { target, text, clear, submit } => {
+            BrowserCommand::Type {
+                target,
+                text,
+                clear,
+                submit,
+            } => {
                 let extra = serde_json::json!({ "text": text, "clear": clear, "submit": submit });
-                self.inject_js(&action_script("type", Some(&target), extra), JsTransformer::Action, tx);
+                self.inject_js(
+                    &action_script("type", Some(&target), extra),
+                    JsTransformer::Action,
+                    tx,
+                );
             }
             BrowserCommand::Select { target, values } => {
                 let extra = serde_json::json!({ "values": values });
-                self.inject_js(&action_script("select", Some(&target), extra), JsTransformer::Action, tx);
+                self.inject_js(
+                    &action_script("select", Some(&target), extra),
+                    JsTransformer::Action,
+                    tx,
+                );
             }
             BrowserCommand::WaitFor { condition, timeout } => {
                 self.start_wait(&condition, timeout, tx);
             }
             BrowserCommand::PressKey { target, key } => {
                 let extra = serde_json::json!({ "key": key });
-                self.inject_js(&action_script("press", target.as_ref(), extra), JsTransformer::Action, tx);
+                self.inject_js(
+                    &action_script("press", target.as_ref(), extra),
+                    JsTransformer::Action,
+                    tx,
+                );
             }
         }
     }
@@ -1530,7 +1720,7 @@ impl BrowserState {
     /// the handler only forwards down a channel — `poll()` does the answering,
     /// which keeps every response on one path.
     fn capture_viewport(&mut self, options: CaptureOptions, tx: oneshot::Sender<BrowserResponse>) {
-        let id     = self.mcp_pending_capture.register(options, tx);
+        let id = self.mcp_pending_capture.register(options, tx);
         let cap_tx = self.mcp_capture_tx.clone();
         capture::capture_png(&self.tabs[self.active_tab].webview, move |result| {
             let _ = cap_tx.send((id, result));
@@ -1561,14 +1751,14 @@ impl BrowserState {
         self.next_full_page_id += 1;
         self.full_page = Some(FullPageJob {
             id,
-            tab_id:    self.tab().tab_id.clone(),
+            tab_id: self.tab().tab_id.clone(),
             options,
-            reply:     tx,
+            reply: tx,
             // Corrected the moment the measurement lands; never read before then.
-            scope:     CaptureScope::FullPage,
-            scroll_y:  0,
-            regrows:   0,
-            stage:     FullPageStage::Measuring,
+            scope: CaptureScope::FullPage,
+            scroll_y: 0,
+            regrows: 0,
+            stage: FullPageStage::Measuring,
             issued_at: Instant::now(),
         });
 
@@ -1591,15 +1781,18 @@ impl BrowserState {
             }
         }
 
-        let Some(action) = self.full_page.as_ref().map(|j| next_full_page_action(j, Instant::now()))
+        let Some(action) = self
+            .full_page
+            .as_ref()
+            .map(|j| next_full_page_action(j, Instant::now()))
         else {
             return;
         };
         match action {
-            FullPageAction::Wait    => {}
-            FullPageAction::Probe   => self.probe_full_page(),
+            FullPageAction::Wait => {}
+            FullPageAction::Probe => self.probe_full_page(),
             FullPageAction::Capture => self.start_full_page_capture(),
-            FullPageAction::GiveUp  => self.finish_full_page(Err(
+            FullPageAction::GiveUp => self.finish_full_page(Err(
                 "the page did not finish rendering in time for a full-page capture".to_string(),
             )),
         }
@@ -1608,7 +1801,7 @@ impl BrowserState {
     fn advance_full_page(&mut self, event: FullPageEvent) {
         match event {
             FullPageEvent::Measured(raw) => self.resize_for_full_page(raw),
-            FullPageEvent::Probed(raw)   => self.record_settle_probe(raw),
+            FullPageEvent::Probed(raw) => self.record_settle_probe(raw),
             FullPageEvent::Captured(res) => self.finish_full_page(res),
         }
     }
@@ -1635,7 +1828,7 @@ impl BrowserState {
             return self.finish_full_page(Err("the tab was closed mid-capture".to_string()));
         };
 
-        let (w, viewport_h)   = self.content_size(self.sidebar_width_for(idx));
+        let (w, viewport_h) = self.content_size(self.sidebar_width_for(idx));
         let (target_h, scope) = capture::full_page_target(document_h, viewport_h);
 
         if let Some(job) = self.full_page.as_mut() {
@@ -1653,15 +1846,17 @@ impl BrowserState {
 
         // To the top, so a truncated capture really is of the top. Harmless when
         // the whole document fits, since then there is nowhere to scroll.
-        let _ = self.tabs[idx].webview.evaluate_script("window.scrollTo(0, 0)");
+        let _ = self.tabs[idx]
+            .webview
+            .evaluate_script("window.scrollTo(0, 0)");
 
         let now = Instant::now();
         if let Some(job) = self.full_page.as_mut() {
             job.stage = FullPageStage::Settling {
                 target_h,
                 probe_inflight: false,
-                next_probe:     now,
-                deadline:       now + SETTLE_TIMEOUT,
+                next_probe: now,
+                deadline: now + SETTLE_TIMEOUT,
             };
         }
     }
@@ -1684,11 +1879,18 @@ impl BrowserState {
     /// A probe answered. Either the page has caught up, or it gets asked again.
     fn record_settle_probe(&mut self, raw: String) {
         let probe = parse_length_pair(&raw);
-        let Some(job) = self.full_page.as_mut() else { return };
+        let Some(job) = self.full_page.as_mut() else {
+            return;
+        };
 
         // The job moved on - a deadline fired between the probe going out and
         // coming back. Its answer is stale either way.
-        let FullPageStage::Settling { target_h, probe_inflight, next_probe, .. } = &mut job.stage
+        let FullPageStage::Settling {
+            target_h,
+            probe_inflight,
+            next_probe,
+            ..
+        } = &mut job.stage
         else {
             return;
         };
@@ -1713,10 +1915,14 @@ impl BrowserState {
                 return self.resize_to_document(document_h);
             }
             AfterSettle::CaptureTruncated => {
-                job.scope = CaptureScope::FullPageTruncated { document_height: document_h };
+                job.scope = CaptureScope::FullPageTruncated {
+                    document_height: document_h,
+                };
             }
         }
-        job.stage = FullPageStage::Painting { until: Instant::now() + PAINT_GRACE };
+        job.stage = FullPageStage::Painting {
+            until: Instant::now() + PAINT_GRACE,
+        };
     }
 
     fn start_full_page_capture(&mut self) {
@@ -1742,8 +1948,14 @@ impl BrowserState {
     /// is left at the document's height until it does - a job that errored out
     /// without restoring would leave the browser visibly broken.
     fn finish_full_page(&mut self, result: Result<Vec<u8>, String>) {
-        let Some(job) = self.full_page.take() else { return };
-        tracing::debug!("full-page: job {} finished after {:?}", job.id, job.issued_at.elapsed());
+        let Some(job) = self.full_page.take() else {
+            return;
+        };
+        tracing::debug!(
+            "full-page: job {} finished after {:?}",
+            job.id,
+            job.issued_at.elapsed()
+        );
 
         if let Some(idx) = self.tab_index(&job.tab_id) {
             // Recomputed rather than remembered: the window can be resized or
@@ -1763,7 +1975,7 @@ impl BrowserState {
         let sized = result.and_then(|png| capture::fit(&png, &job.options, job.scope));
         let _ = job.reply.send(match sized {
             Ok(image) => BrowserResponse::Image(image),
-            Err(e)    => BrowserResponse::Error(e),
+            Err(e) => BrowserResponse::Error(e),
         });
     }
 
@@ -1775,10 +1987,15 @@ impl BrowserState {
     /// Run `js` in the job's tab, delivering the result as `wrap(raw)` tagged
     /// with the job id.
     fn full_page_eval(&self, js: &str, wrap: fn(String) -> FullPageEvent) -> Result<(), String> {
-        let job = self.full_page.as_ref().ok_or("no full-page capture is running")?;
-        let idx = self.full_page_tab().ok_or("the tab was closed mid-capture")?;
-        let id  = job.id;
-        let tx  = self.full_page_tx.clone();
+        let job = self
+            .full_page
+            .as_ref()
+            .ok_or("no full-page capture is running")?;
+        let idx = self
+            .full_page_tab()
+            .ok_or("the tab was closed mid-capture")?;
+        let id = job.id;
+        let tx = self.full_page_tx.clone();
         self.tabs[idx]
             .webview
             .evaluate_script_with_callback(js, move |raw| {
@@ -1792,34 +2009,40 @@ impl BrowserState {
     /// Begin capturing one element of the active tab.
     fn capture_element(
         &mut self,
-        target:  &ElementTarget,
+        target: &ElementTarget,
         options: CaptureOptions,
-        tx:      oneshot::Sender<BrowserResponse>,
+        tx: oneshot::Sender<BrowserResponse>,
     ) {
         let id = self.next_element_shot_id;
         self.next_element_shot_id += 1;
         let ev_tx = self.element_tx.clone();
         let sent = self.tab().webview.evaluate_script_with_callback(
             &element_capture_script(target),
-            move |raw| { let _ = ev_tx.send((id, ElementShotEvent::Measured(raw))); },
+            move |raw| {
+                let _ = ev_tx.send((id, ElementShotEvent::Measured(raw)));
+            },
         );
         if let Err(e) = sent {
-            let _ = tx.send(BrowserResponse::Error(format!("script evaluation failed: {e}")));
+            let _ = tx.send(BrowserResponse::Error(format!(
+                "script evaluation failed: {e}"
+            )));
             return;
         }
         self.element_shots.push(ElementShotJob {
             id,
-            tab_id:    self.tab().tab_id.clone(),
+            tab_id: self.tab().tab_id.clone(),
             options,
-            reply:     tx,
+            reply: tx,
             issued_at: Instant::now(),
-            stage:     ElementShotStage::Measuring,
+            stage: ElementShotStage::Measuring,
         });
     }
 
     fn poll_element_shots(&mut self) {
         while let Ok((id, event)) = self.element_rx.try_recv() {
-            let Some(i) = self.element_shots.iter().position(|j| j.id == id) else { continue };
+            let Some(i) = self.element_shots.iter().position(|j| j.id == id) else {
+                continue;
+            };
             match event {
                 ElementShotEvent::Measured(raw) => match parse_element_measure(&raw) {
                     Err(e) => self.finish_element_shot(i, Err(e)),
@@ -1834,14 +2057,18 @@ impl BrowserState {
                     let image = match job.stage {
                         ElementShotStage::Capturing { measure } => result.and_then(|png| {
                             capture::fit_element(
-                                &png, &job.options, &measure.bbox, measure.subject, measure.notes,
+                                &png,
+                                &job.options,
+                                &measure.bbox,
+                                measure.subject,
+                                measure.notes,
                             )
                         }),
                         _ => Err("internal error: a capture arrived before its measurement".into()),
                     };
                     let _ = job.reply.send(match image {
                         Ok(image) => BrowserResponse::Image(image),
-                        Err(e)    => BrowserResponse::Error(e),
+                        Err(e) => BrowserResponse::Error(e),
                     });
                 }
             }
@@ -1852,11 +2079,17 @@ impl BrowserState {
         while i < self.element_shots.len() {
             let job = &self.element_shots[i];
             if now.duration_since(job.issued_at) >= ELEMENT_CAPTURE_TIMEOUT {
-                self.finish_element_shot(i, Err("the element capture did not complete in time".into()));
+                self.finish_element_shot(
+                    i,
+                    Err("the element capture did not complete in time".into()),
+                );
                 continue;
             }
             if matches!(job.stage, ElementShotStage::Painting { until, .. } if now >= until) {
-                let stage = std::mem::replace(&mut self.element_shots[i].stage, ElementShotStage::Measuring);
+                let stage = std::mem::replace(
+                    &mut self.element_shots[i].stage,
+                    ElementShotStage::Measuring,
+                );
                 if let ElementShotStage::Painting { measure, .. } = stage {
                     self.start_element_capture(i, measure);
                     continue; // it may have finished, and moved another job into `i`
@@ -1894,21 +2127,21 @@ impl BrowserState {
     fn start_wait(
         &mut self,
         condition: &WaitCondition,
-        timeout:   Duration,
-        tx:        oneshot::Sender<BrowserResponse>,
+        timeout: Duration,
+        tx: oneshot::Sender<BrowserResponse>,
     ) {
         let now = Instant::now();
         let tab = self.tab();
         let job = WaitJob {
-            id:        self.next_wait_id,
-            tab_id:    tab.tab_id.clone(),
-            script:    wait_script(condition),
-            reply:     tx,
-            started:   now,
-            deadline:  now + timeout,
+            id: self.next_wait_id,
+            tab_id: tab.tab_id.clone(),
+            script: wait_script(condition),
+            reply: tx,
+            started: now,
+            deadline: now + timeout,
             start_url: tab.live_url(),
-            probe:     WaitProbe::Due(now),
-            misses:    0,
+            probe: WaitProbe::Due(now),
+            misses: 0,
             last_seen: None,
         };
         self.next_wait_id += 1;
@@ -1933,9 +2166,9 @@ impl BrowserState {
                 }
                 ProbeResult::NotYet(seen) => {
                     let job = &mut self.waits[i];
-                    job.misses   += 1;
+                    job.misses += 1;
                     job.last_seen = Some(seen);
-                    job.probe     = WaitProbe::Due(Instant::now() + WAIT_PROBE_INTERVAL);
+                    job.probe = WaitProbe::Due(Instant::now() + WAIT_PROBE_INTERVAL);
                 }
             }
         }
@@ -1966,13 +2199,15 @@ impl BrowserState {
                     let (id, tx) = (job.id, self.wait_tx.clone());
                     let sent = self.tabs[idx].webview.evaluate_script_with_callback(
                         &job.script,
-                        move |raw| { let _ = tx.send((id, raw)); },
+                        move |raw| {
+                            let _ = tx.send((id, raw));
+                        },
                     );
                     if let Err(e) = sent {
                         let job = self.waits.swap_remove(i);
-                        let _ = job.reply.send(BrowserResponse::Error(
-                            format!("script evaluation failed: {e}"),
-                        ));
+                        let _ = job.reply.send(BrowserResponse::Error(format!(
+                            "script evaluation failed: {e}"
+                        )));
                         continue;
                     }
                     self.waits[i].probe = WaitProbe::InFlight(now);
@@ -1983,7 +2218,9 @@ impl BrowserState {
     }
 
     fn finish_wait(&self, job: WaitJob, seen: &str) {
-        let now_url = self.tab_index(&job.tab_id).map(|idx| self.tabs[idx].live_url());
+        let now_url = self
+            .tab_index(&job.tab_id)
+            .map(|idx| self.tabs[idx].live_url());
         let moved_to = now_url.as_deref().filter(|u| *u != job.start_url);
         let message = wait_met_message(seen, job.started.elapsed(), job.misses == 0, moved_to);
         let _ = job.reply.send(BrowserResponse::Text(message));
@@ -1995,17 +2232,20 @@ impl BrowserState {
     /// reach the command that asked for it, however WebView2 orders them.
     fn inject_js(
         &mut self,
-        js:          &str,
+        js: &str,
         transformer: JsTransformer,
-        tx:          oneshot::Sender<BrowserResponse>,
+        tx: oneshot::Sender<BrowserResponse>,
     ) {
-        let id    = self.mcp_pending_js.register(transformer, tx);
+        let id = self.mcp_pending_js.register(transformer, tx);
         let js_tx = self.mcp_js_result_tx.clone();
-        if let Err(e) = self.tabs[self.active_tab].webview.evaluate_script_with_callback(
-            js,
-            move |raw| { let _ = js_tx.send((id, raw)); },
-        ) {
-            self.mcp_pending_js.fail(id, format!("script evaluation failed: {e}"));
+        if let Err(e) = self.tabs[self.active_tab]
+            .webview
+            .evaluate_script_with_callback(js, move |raw| {
+                let _ = js_tx.send((id, raw));
+            })
+        {
+            self.mcp_pending_js
+                .fail(id, format!("script evaluation failed: {e}"));
         }
     }
 }
@@ -2018,8 +2258,14 @@ fn open_store_for_profile(profile_name: &str) -> Option<ferrox_store::Store> {
         std::fs::create_dir_all(parent).ok()?;
     }
     match ferrox_store::Store::open(&path) {
-        Ok(s)  => { tracing::info!("store opened at {}", path.display()); Some(s) }
-        Err(e) => { tracing::warn!("could not open store: {e}"); None }
+        Ok(s) => {
+            tracing::info!("store opened at {}", path.display());
+            Some(s)
+        }
+        Err(e) => {
+            tracing::warn!("could not open store: {e}");
+            None
+        }
     }
 }
 
@@ -2035,17 +2281,21 @@ fn luminance(rgb: [u8; 3]) -> f32 {
 }
 
 fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
-    let bg  = theme.background_rgb();
+    let bg = theme.background_rgb();
     let pri = theme.primary_rgb();
     let txt = theme.text_rgb();
     let lum = luminance(bg);
-    let mut vis = if lum > 128.0 { egui::Visuals::light() } else { egui::Visuals::dark() };
-    let bg_c  = egui::Color32::from_rgb(bg[0],  bg[1],  bg[2]);
+    let mut vis = if lum > 128.0 {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    let bg_c = egui::Color32::from_rgb(bg[0], bg[1], bg[2]);
     let pri_c = egui::Color32::from_rgb(pri[0], pri[1], pri[2]);
-    vis.panel_fill              = bg_c;
-    vis.window_fill             = bg_c;
-    vis.selection.bg_fill       = pri_c.linear_multiply(0.5);
-    vis.widgets.active.bg_fill  = pri_c;
+    vis.panel_fill = bg_c;
+    vis.window_fill = bg_c;
+    vis.selection.bg_fill = pri_c.linear_multiply(0.5);
+    vis.widgets.active.bg_fill = pri_c;
     vis.widgets.hovered.bg_fill = pri_c.linear_multiply(0.7);
 
     // Apply `text_color` only when it is legible on this background. Someone
@@ -2065,61 +2315,76 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
 
     // ── Toolbar ───────────────────────────────────────────────────────────────
     let mut addr_has_focus = false;
-    egui::TopBottomPanel::top("toolbar").exact_height(TOOLBAR_H as f32).show(ctx, |ui| {
-        ui.horizontal_centered(|ui| {
-            if ui.button("◀").clicked() { state.go_back(); }
-            if ui.button("▶").clicked() { state.go_forward(); }
-            ui.separator();
+    egui::TopBottomPanel::top("toolbar")
+        .exact_height(TOOLBAR_H as f32)
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                if ui.button("◀").clicked() {
+                    state.go_back();
+                }
+                if ui.button("▶").clicked() {
+                    state.go_forward();
+                }
+                ui.separator();
 
-            let was_open = state.tab().show_sidebar;
-            let label = if was_open { "AI ▶" } else { "AI ◀" };
-            if ui.button(label).clicked() {
-                state.tab_mut().show_sidebar = !was_open;
-                let new_sidebar_w = if !was_open { SIDEBAR_W } else { 0 };
-                state.apply_webview_bounds(state.active_tab, new_sidebar_w);
-            }
+                let was_open = state.tab().show_sidebar;
+                let label = if was_open { "AI ▶" } else { "AI ◀" };
+                if ui.button(label).clicked() {
+                    state.tab_mut().show_sidebar = !was_open;
+                    let new_sidebar_w = if !was_open { SIDEBAR_W } else { 0 };
+                    state.apply_webview_bounds(state.active_tab, new_sidebar_w);
+                }
 
-            let star = if state.tab().is_bookmarked { "★" } else { "☆" };
-            if ui.button(star)
-                .on_hover_text(if state.tab().is_bookmarked { "Remove bookmark  (Ctrl+D)" } else { "Bookmark this page  (Ctrl+D)" })
-                .clicked()
-                && !state.tab().current_url.is_empty()
-            {
-                state.toggle_bookmark();
-            }
-            ui.separator();
+                let star = if state.tab().is_bookmarked {
+                    "★"
+                } else {
+                    "☆"
+                };
+                if ui
+                    .button(star)
+                    .on_hover_text(if state.tab().is_bookmarked {
+                        "Remove bookmark  (Ctrl+D)"
+                    } else {
+                        "Bookmark this page  (Ctrl+D)"
+                    })
+                    .clicked()
+                    && !state.tab().current_url.is_empty()
+                {
+                    state.toggle_bookmark();
+                }
+                ui.separator();
 
-            let tab = state.tab_mut();
-            let mut addr_edit = egui::TextEdit::singleline(&mut tab.url_input)
-                .hint_text("Enter URL…")
-                .desired_width(ui.available_width() - 70.0);
-            if tab.focus_address_bar {
-                addr_edit = addr_edit.cursor_at_end(true);
-            }
-            let resp = ui.add(addr_edit);
-            if tab.focus_address_bar {
-                resp.request_focus();
-                tab.focus_address_bar = false;
-            }
-            addr_has_focus = resp.has_focus();
+                let tab = state.tab_mut();
+                let mut addr_edit = egui::TextEdit::singleline(&mut tab.url_input)
+                    .hint_text("Enter URL…")
+                    .desired_width(ui.available_width() - 70.0);
+                if tab.focus_address_bar {
+                    addr_edit = addr_edit.cursor_at_end(true);
+                }
+                let resp = ui.add(addr_edit);
+                if tab.focus_address_bar {
+                    resp.request_focus();
+                    tab.focus_address_bar = false;
+                }
+                addr_has_focus = resp.has_focus();
 
-            if tab.nav_loading {
-                ui.spinner();
-                ctx.request_repaint();
-            } else {
-                let go    = ui.button("Go").clicked();
-                let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                if go || enter {
-                    let raw = state.tab().url_input.clone();
-                    if !raw.is_empty() {
-                        let url = normalise_url(&raw);
-                        state.tab_mut().url_input = url.clone();
-                        state.navigate_push(url);
+                if tab.nav_loading {
+                    ui.spinner();
+                    ctx.request_repaint();
+                } else {
+                    let go = ui.button("Go").clicked();
+                    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    if go || enter {
+                        let raw = state.tab().url_input.clone();
+                        if !raw.is_empty() {
+                            let url = normalise_url(&raw);
+                            state.tab_mut().url_input = url.clone();
+                            state.navigate_push(url);
+                        }
                     }
                 }
-            }
+            });
         });
-    });
 
     // ── Address bar history suggestions ──────────────────────────────────────
     if addr_has_focus {
@@ -2127,7 +2392,9 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
         let suggestions: Vec<ferrox_store::HistoryEntry> = if query.is_empty() {
             Vec::new()
         } else {
-            state.store.as_ref()
+            state
+                .store
+                .as_ref()
                 .and_then(|s| s.search_history(&query, 8).ok())
                 .unwrap_or_default()
         };
@@ -2139,7 +2406,10 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                         ui.set_min_width(320.0);
                         let mut chosen: Option<String> = None;
                         for entry in &suggestions {
-                            let label = entry.title.as_deref().filter(|t| !t.is_empty())
+                            let label = entry
+                                .title
+                                .as_deref()
+                                .filter(|t| !t.is_empty())
                                 .unwrap_or(&entry.url);
                             let text = format!("{label}  —  {}", entry.url);
                             if ui.selectable_label(false, text).clicked() {
@@ -2156,120 +2426,158 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
     }
 
     // ── Tab strip ─────────────────────────────────────────────────────────────
-    egui::TopBottomPanel::top("tabstrip").exact_height(TABSTRIP_H as f32).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            let mut activate_idx: Option<usize> = None;
-            let mut close_idx:    Option<usize> = None;
-            let mut toggle_group: Option<usize> = None;
+    egui::TopBottomPanel::top("tabstrip")
+        .exact_height(TABSTRIP_H as f32)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let mut activate_idx: Option<usize> = None;
+                let mut close_idx: Option<usize> = None;
+                let mut toggle_group: Option<usize> = None;
 
-            let group_snap: Vec<(usize, String, [u8; 3], bool)> = state.groups.iter()
-                .map(|g| (g.id, g.name.clone(), g.color, g.collapsed))
-                .collect();
-            let n = state.tabs.len();
+                let group_snap: Vec<(usize, String, [u8; 3], bool)> = state
+                    .groups
+                    .iter()
+                    .map(|g| (g.id, g.name.clone(), g.color, g.collapsed))
+                    .collect();
+                let n = state.tabs.len();
 
-            // Grouped tabs
-            for (gid, gname, gcolor, gcollapsed) in &group_snap {
-                let [r, gc, b] = *gcolor;
-                let col   = egui::Color32::from_rgb(r, gc, b);
-                let arrow = if *gcollapsed { "▶" } else { "▼" };
-                let lbl   = egui::RichText::new(format!("{arrow} {gname}")).color(col).small();
-                if ui.small_button(lbl).on_hover_text("Collapse/expand group").clicked() {
-                    toggle_group = Some(*gid);
-                }
-                if !gcollapsed {
-                    let indices: Vec<usize> = state.tabs.iter().enumerate()
-                        .filter(|(_, t)| t.group_id == Some(*gid))
-                        .map(|(i, _)| i)
-                        .collect();
-                    for i in indices {
-                        ensure_favicon_texture(ctx, &mut state.tabs[i]);
-                        if let Some(tex) = &state.tabs[i].favicon_texture {
-                            ui.image((tex.id(), egui::vec2(14.0, 14.0)));
-                        }
-                        let title = state.tabs[i].title_short().chars().take(16).collect::<String>();
-                        let label = if state.tabs[i].nav_loading { format!("⏳ {title}") } else { title };
-                        if ui.selectable_label(i == state.active_tab, &label).clicked() {
-                            activate_idx = Some(i);
-                        }
-                        if n > 1 && ui.small_button("⊗").clicked() {
-                            close_idx = Some(i);
-                            break;
+                // Grouped tabs
+                for (gid, gname, gcolor, gcollapsed) in &group_snap {
+                    let [r, gc, b] = *gcolor;
+                    let col = egui::Color32::from_rgb(r, gc, b);
+                    let arrow = if *gcollapsed { "▶" } else { "▼" };
+                    let lbl = egui::RichText::new(format!("{arrow} {gname}"))
+                        .color(col)
+                        .small();
+                    if ui
+                        .small_button(lbl)
+                        .on_hover_text("Collapse/expand group")
+                        .clicked()
+                    {
+                        toggle_group = Some(*gid);
+                    }
+                    if !gcollapsed {
+                        let indices: Vec<usize> = state
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| t.group_id == Some(*gid))
+                            .map(|(i, _)| i)
+                            .collect();
+                        for i in indices {
+                            ensure_favicon_texture(ctx, &mut state.tabs[i]);
+                            if let Some(tex) = &state.tabs[i].favicon_texture {
+                                ui.image((tex.id(), egui::vec2(14.0, 14.0)));
+                            }
+                            let title = state.tabs[i]
+                                .title_short()
+                                .chars()
+                                .take(16)
+                                .collect::<String>();
+                            let label = if state.tabs[i].nav_loading {
+                                format!("⏳ {title}")
+                            } else {
+                                title
+                            };
+                            if ui.selectable_label(i == state.active_tab, &label).clicked() {
+                                activate_idx = Some(i);
+                            }
+                            if n > 1 && ui.small_button("⊗").clicked() {
+                                close_idx = Some(i);
+                                break;
+                            }
                         }
                     }
+                    ui.separator();
                 }
-                ui.separator();
-            }
 
-            // Ungrouped tabs
-            let ungrouped: Vec<usize> = state.tabs.iter().enumerate()
-                .filter(|(_, t)| t.group_id.is_none())
-                .map(|(i, _)| i)
-                .collect();
-            for i in ungrouped {
-                ensure_favicon_texture(ctx, &mut state.tabs[i]);
-                if let Some(tex) = &state.tabs[i].favicon_texture {
-                    ui.image((tex.id(), egui::vec2(14.0, 14.0)));
-                }
-                let title = state.tabs[i].title_short().chars().take(20).collect::<String>();
-                let label = if state.tabs[i].nav_loading { format!("⏳ {title}") } else { title };
-                if ui.selectable_label(i == state.active_tab, &label).clicked() {
-                    activate_idx = Some(i);
-                }
-                if n > 1 && ui.small_button("⊗").clicked() {
-                    close_idx = Some(i);
-                    break;
-                }
-            }
-
-            if ui.small_button("＋").clicked() {
-                state.new_tab(None);
-            }
-
-            // Inline group-name input. Escape cancels it, but that is handled
-            // once for the whole window in `run` — see `handle_escape`.
-            if let Some(ref mut name) = state.group_input {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(name)
-                        .hint_text("Group name…")
-                        .desired_width(100.0),
-                );
-                resp.request_focus();
-                let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                if enter {
-                    let n = name.trim().to_string();
-                    if !n.is_empty() {
-                        let gid = state.create_group(&n);
-                        let ai  = state.active_tab;
-                        state.assign_tab_to_group(ai, Some(gid));
+                // Ungrouped tabs
+                let ungrouped: Vec<usize> = state
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.group_id.is_none())
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in ungrouped {
+                    ensure_favicon_texture(ctx, &mut state.tabs[i]);
+                    if let Some(tex) = &state.tabs[i].favicon_texture {
+                        ui.image((tex.id(), egui::vec2(14.0, 14.0)));
                     }
-                    state.group_input = None;
+                    let title = state.tabs[i]
+                        .title_short()
+                        .chars()
+                        .take(20)
+                        .collect::<String>();
+                    let label = if state.tabs[i].nav_loading {
+                        format!("⏳ {title}")
+                    } else {
+                        title
+                    };
+                    if ui.selectable_label(i == state.active_tab, &label).clicked() {
+                        activate_idx = Some(i);
+                    }
+                    if n > 1 && ui.small_button("⊗").clicked() {
+                        close_idx = Some(i);
+                        break;
+                    }
                 }
-            } else if ui.small_button("⊞")
-                .on_hover_text("Add current tab to a new group  (Ctrl+Shift+G)")
-                .clicked()
-            {
-                state.group_input = Some(String::new());
-            }
 
-            // Apply deferred mutations (avoids mid-render borrow conflicts)
-            if let Some(i) = activate_idx { state.switch_tab(i); }
-            if let Some(id) = toggle_group {
-                if let Some(g) = state.groups.iter_mut().find(|g| g.id == id) {
-                    g.collapsed = !g.collapsed;
+                if ui.small_button("＋").clicked() {
+                    state.new_tab(None);
                 }
-            }
-            if let Some(i) = close_idx {
-                state.tabs[i].group_id = None;
-                state.active_tab = i;
-                state.close_tab();
-            }
+
+                // Inline group-name input. Escape cancels it, but that is handled
+                // once for the whole window in `run` — see `handle_escape`.
+                if let Some(ref mut name) = state.group_input {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(name)
+                            .hint_text("Group name…")
+                            .desired_width(100.0),
+                    );
+                    resp.request_focus();
+                    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    if enter {
+                        let n = name.trim().to_string();
+                        if !n.is_empty() {
+                            let gid = state.create_group(&n);
+                            let ai = state.active_tab;
+                            state.assign_tab_to_group(ai, Some(gid));
+                        }
+                        state.group_input = None;
+                    }
+                } else if ui
+                    .small_button("⊞")
+                    .on_hover_text("Add current tab to a new group  (Ctrl+Shift+G)")
+                    .clicked()
+                {
+                    state.group_input = Some(String::new());
+                }
+
+                // Apply deferred mutations (avoids mid-render borrow conflicts)
+                if let Some(i) = activate_idx {
+                    state.switch_tab(i);
+                }
+                if let Some(id) = toggle_group {
+                    if let Some(g) = state.groups.iter_mut().find(|g| g.id == id) {
+                        g.collapsed = !g.collapsed;
+                    }
+                }
+                if let Some(i) = close_idx {
+                    state.tabs[i].group_id = None;
+                    state.active_tab = i;
+                    state.close_tab();
+                }
+            });
         });
-    });
 
     // ── Find-in-page bar (Ctrl+F) ────────────────────────────────────────────
     if state.tab().find_bar_open {
         egui::Area::new(egui::Id::new("find_bar"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, TOP_CHROME as f32 + 6.0))
+            .anchor(
+                egui::Align2::RIGHT_TOP,
+                egui::vec2(-12.0, TOP_CHROME as f32 + 6.0),
+            )
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -2283,9 +2591,10 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                             resp.request_focus();
                             tab.focus_find_bar = false;
                         }
-                        let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter =
+                            resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                         let find_next = ui.button("Find").clicked() || enter;
-                        let close     = ui.button("✕").clicked();
+                        let close = ui.button("✕").clicked();
 
                         if find_next {
                             let query = state.tab().find_query.clone();
@@ -2304,152 +2613,190 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
         if state.bookmarks_dirty && state.tab().sidebar_tab == SidebarTab::Bookmarks {
             state.refresh_bookmarks();
         }
-        egui::SidePanel::right("sidebar").min_width(SIDEBAR_W as f32).max_width(500.0).show(ctx, |ui| {
-            // Tab selector
-            ui.horizontal(|ui| {
-                let ai_sel = state.tab().sidebar_tab == SidebarTab::Ai;
-                if ui.selectable_label(ai_sel,      "AI").clicked()        { state.tab_mut().sidebar_tab = SidebarTab::Ai; }
-                if ui.selectable_label(!ai_sel,     "Bookmarks").clicked() {
-                    state.tab_mut().sidebar_tab = SidebarTab::Bookmarks;
-                    if state.bookmarks_dirty { state.refresh_bookmarks(); }
-                }
-            });
-            ui.separator();
-
-            match state.tab().sidebar_tab {
-                SidebarTab::Ai => {
-                    ui.heading("Claude AI");
-                    ui.separator();
-
-                    let has_key = state.store.as_ref()
-                        .and_then(|s| s.get_api_key().ok().flatten())
-                        .is_some()
-                        || std::env::var("ANTHROPIC_API_KEY").is_ok();
-
-                    if !has_key {
-                        ui.label("No Claude API key configured for this profile.");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.tab_mut().api_key_input)
-                                    .password(true)
-                                    .hint_text("sk-ant-…")
-                                    .desired_width(ui.available_width() - 60.0),
-                            );
-                            if ui.button("Save").clicked() {
-                                let key = state.tab().api_key_input.trim().to_string();
-                                if !key.is_empty() {
-                                    if let Some(store) = &state.store {
-                                        let _ = store.set_api_key(&key);
-                                    }
-                                    state.tab_mut().api_key_input.clear();
-                                }
-                            }
-                        });
-                        ui.separator();
+        egui::SidePanel::right("sidebar")
+            .min_width(SIDEBAR_W as f32)
+            .max_width(500.0)
+            .show(ctx, |ui| {
+                // Tab selector
+                ui.horizontal(|ui| {
+                    let ai_sel = state.tab().sidebar_tab == SidebarTab::Ai;
+                    if ui.selectable_label(ai_sel, "AI").clicked() {
+                        state.tab_mut().sidebar_tab = SidebarTab::Ai;
                     }
-
-                    let page_title = state.tab().page_title.clone();
-                    if !page_title.is_empty() {
-                        ui.label(format!("Page: {page_title}"));
-                        ui.separator();
-                    }
-                    let ir = ui.add(
-                        egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
-                            .hint_text("Ask about this page…")
-                            .desired_width(ui.available_width()),
-                    );
-                    let ask   = ui.button("Ask").clicked();
-                    let enter = ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    let (ai_ready, q) = {
-                        let t = state.tab();
-                        (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
-                    };
-                    if (ask || enter) && ai_ready {
-                        state.tab_mut().ai_input.clear();
-                        state.ask_ai(q);
-                    }
-                    ui.separator();
-                    let tab = state.tab();
-                    if !tab.ai_response.is_empty() {
-                        let resp = tab.ai_response.clone();
-                        egui::ScrollArea::vertical().show(ui, |ui| { ui.label(&resp); });
-                        if tab.ai_loading { ui.spinner(); }
-                    } else if tab.ai_loading {
-                        ui.spinner();
-                        ui.label("Asking Claude…");
-                    } else {
-                        ui.label("No response yet.");
-                    }
-                }
-                SidebarTab::Bookmarks => {
-                    ui.heading("Bookmarks");
-                    ui.separator();
-                    let bookmarks = state.bookmarks_cache.clone();
-                    if bookmarks.is_empty() {
-                        ui.label("No bookmarks yet.  Press ★ or Ctrl+D to add one.");
-                    } else {
-                        let mut navigate_url: Option<String> = None;
-                        let mut remove_url:   Option<String> = None;
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for bm in &bookmarks {
-                                let label = bm.title.as_deref().unwrap_or(&bm.url);
-                                ui.horizontal(|ui| {
-                                    if ui.link(label).on_hover_text(&bm.url).clicked() {
-                                        navigate_url = Some(bm.url.clone());
-                                    }
-                                    if ui.small_button("✕").clicked() {
-                                        remove_url = Some(bm.url.clone());
-                                    }
-                                });
-                            }
-                        });
-                        if let Some(url) = navigate_url {
-                            state.tab_mut().url_input = url.clone();
-                            state.navigate_push(url);
-                        }
-                        if let Some(url) = remove_url {
-                            if let Some(store) = &state.store {
-                                let _ = store.remove_bookmark(&url);
-                            }
-                            if state.tab().current_url == url {
-                                state.tab_mut().is_bookmarked = false;
-                            }
-                            state.bookmarks_dirty = true;
+                    if ui.selectable_label(!ai_sel, "Bookmarks").clicked() {
+                        state.tab_mut().sidebar_tab = SidebarTab::Bookmarks;
+                        if state.bookmarks_dirty {
                             state.refresh_bookmarks();
                         }
                     }
+                });
+                ui.separator();
+
+                match state.tab().sidebar_tab {
+                    SidebarTab::Ai => {
+                        ui.heading("Claude AI");
+                        ui.separator();
+
+                        let has_key = state
+                            .store
+                            .as_ref()
+                            .and_then(|s| s.get_api_key().ok().flatten())
+                            .is_some()
+                            || std::env::var("ANTHROPIC_API_KEY").is_ok();
+
+                        if !has_key {
+                            ui.label("No Claude API key configured for this profile.");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.tab_mut().api_key_input)
+                                        .password(true)
+                                        .hint_text("sk-ant-…")
+                                        .desired_width(ui.available_width() - 60.0),
+                                );
+                                if ui.button("Save").clicked() {
+                                    let key = state.tab().api_key_input.trim().to_string();
+                                    if !key.is_empty() {
+                                        if let Some(store) = &state.store {
+                                            let _ = store.set_api_key(&key);
+                                        }
+                                        state.tab_mut().api_key_input.clear();
+                                    }
+                                }
+                            });
+                            ui.separator();
+                        }
+
+                        let page_title = state.tab().page_title.clone();
+                        if !page_title.is_empty() {
+                            ui.label(format!("Page: {page_title}"));
+                            ui.separator();
+                        }
+                        let ir = ui.add(
+                            egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
+                                .hint_text("Ask about this page…")
+                                .desired_width(ui.available_width()),
+                        );
+                        let ask = ui.button("Ask").clicked();
+                        let enter =
+                            ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                        let (ai_ready, q) = {
+                            let t = state.tab();
+                            (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
+                        };
+                        if (ask || enter) && ai_ready {
+                            state.tab_mut().ai_input.clear();
+                            state.ask_ai(q);
+                        }
+                        ui.separator();
+                        let tab = state.tab();
+                        if !tab.ai_response.is_empty() {
+                            let resp = tab.ai_response.clone();
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.label(&resp);
+                            });
+                            if tab.ai_loading {
+                                ui.spinner();
+                            }
+                        } else if tab.ai_loading {
+                            ui.spinner();
+                            ui.label("Asking Claude…");
+                        } else {
+                            ui.label("No response yet.");
+                        }
+                    }
+                    SidebarTab::Bookmarks => {
+                        ui.heading("Bookmarks");
+                        ui.separator();
+                        let bookmarks = state.bookmarks_cache.clone();
+                        if bookmarks.is_empty() {
+                            ui.label("No bookmarks yet.  Press ★ or Ctrl+D to add one.");
+                        } else {
+                            let mut navigate_url: Option<String> = None;
+                            let mut remove_url: Option<String> = None;
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for bm in &bookmarks {
+                                    let label = bm.title.as_deref().unwrap_or(&bm.url);
+                                    ui.horizontal(|ui| {
+                                        if ui.link(label).on_hover_text(&bm.url).clicked() {
+                                            navigate_url = Some(bm.url.clone());
+                                        }
+                                        if ui.small_button("✕").clicked() {
+                                            remove_url = Some(bm.url.clone());
+                                        }
+                                    });
+                                }
+                            });
+                            if let Some(url) = navigate_url {
+                                state.tab_mut().url_input = url.clone();
+                                state.navigate_push(url);
+                            }
+                            if let Some(url) = remove_url {
+                                if let Some(store) = &state.store {
+                                    let _ = store.remove_bookmark(&url);
+                                }
+                                if state.tab().current_url == url {
+                                    state.tab_mut().is_bookmarked = false;
+                                }
+                                state.bookmarks_dirty = true;
+                                state.refresh_bookmarks();
+                            }
+                        }
+                    }
                 }
-            }
-        });
+            });
     }
 
     // ── Status bar ────────────────────────────────────────────────────────────
-    egui::TopBottomPanel::bottom("statusbar").exact_height(STATUSBAR_H as f32).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            let url = &state.tab().current_url;
-            if url.is_empty() { ui.label("Ready"); } else { ui.label(url.as_str()); }
+    egui::TopBottomPanel::bottom("statusbar")
+        .exact_height(STATUSBAR_H as f32)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let url = &state.tab().current_url;
+                if url.is_empty() {
+                    ui.label("Ready");
+                } else {
+                    ui.label(url.as_str());
+                }
+            });
         });
-    });
 }
 
 /// Upload the tab's decoded favicon pixels to a GPU texture, if not done already.
 fn ensure_favicon_texture(ctx: &egui::Context, tab: &mut TabState) {
-    if tab.favicon_texture.is_some() { return; }
-    let Some((rgba, w, h)) = &tab.favicon_pixels else { return; };
+    if tab.favicon_texture.is_some() {
+        return;
+    }
+    let Some((rgba, w, h)) = &tab.favicon_pixels else {
+        return;
+    };
     let image = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
-    let tex = ctx.load_texture(format!("favicon-{}", tab.tab_id), image, egui::TextureOptions::default());
+    let tex = ctx.load_texture(
+        format!("favicon-{}", tab.tab_id),
+        image,
+        egui::TextureOptions::default(),
+    );
     tab.favicon_texture = Some(tex);
 }
 
 /// Extract `scheme://host[:port]` from a page URL, for building a
 /// `/favicon.ico` request. Returns `None` for non-http(s) schemes.
 fn page_origin(url: &str) -> Option<String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) { return None; }
-    let scheme_end   = url.find("://")?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let scheme_end = url.find("://")?;
     let after_scheme = &url[scheme_end + 3..];
-    let host_end     = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
-    if host_end == 0 { return None; }
-    Some(format!("{}{}", &url[..scheme_end + 3], &after_scheme[..host_end]))
+    let host_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if host_end == 0 {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        &url[..scheme_end + 3],
+        &after_scheme[..host_end]
+    ))
 }
 
 /// Turn a bare user input string into a full URL.
@@ -2467,16 +2814,22 @@ fn normalise_url(raw: &str) -> String {
 
 struct CpuTexture {
     pixels: Vec<[u8; 4]>,
-    width:  usize,
+    width: usize,
     height: usize,
 }
 
 impl CpuTexture {
-    fn empty() -> Self { Self { pixels: vec![[255, 255, 255, 255]], width: 1, height: 1 } }
+    fn empty() -> Self {
+        Self {
+            pixels: vec![[255, 255, 255, 255]],
+            width: 1,
+            height: 1,
+        }
+    }
 
     #[inline]
     fn sample(&self, u: f32, v: f32) -> [u8; 4] {
-        let x = (u * self.width  as f32).clamp(0.0, self.width  as f32 - 1.0) as usize;
+        let x = (u * self.width as f32).clamp(0.0, self.width as f32 - 1.0) as usize;
         let y = (v * self.height as f32).clamp(0.0, self.height as f32 - 1.0) as usize;
         self.pixels[y * self.width + x]
     }
@@ -2484,13 +2837,15 @@ impl CpuTexture {
 
 fn apply_texture_delta(atlas: &mut CpuTexture, delta: &egui::TexturesDelta) {
     for (id, image_delta) in &delta.set {
-        if *id != egui::TextureId::default() { continue; }
+        if *id != egui::TextureId::default() {
+            continue;
+        }
         let [w, h] = image_delta.image.size();
         let (ox, oy) = if let Some(pos) = image_delta.pos {
             (pos[0], pos[1])
         } else {
             atlas.pixels = vec![[0, 0, 0, 0]; w * h];
-            atlas.width  = w;
+            atlas.width = w;
             atlas.height = h;
             (0, 0)
         };
@@ -2498,16 +2853,18 @@ fn apply_texture_delta(atlas: &mut CpuTexture, delta: &egui::TexturesDelta) {
             egui::ImageData::Font(font_img) => {
                 for py in 0..h {
                     for px in 0..w {
-                        let a   = (font_img.pixels[py * w + px] * 255.0) as u8;
+                        let a = (font_img.pixels[py * w + px] * 255.0) as u8;
                         let dst = (oy + py) * atlas.width + (ox + px);
-                        if dst < atlas.pixels.len() { atlas.pixels[dst] = [255, 255, 255, a]; }
+                        if dst < atlas.pixels.len() {
+                            atlas.pixels[dst] = [255, 255, 255, a];
+                        }
                     }
                 }
             }
             egui::ImageData::Color(color_img) => {
                 for py in 0..h {
                     for px in 0..w {
-                        let c   = color_img.pixels[py * w + px];
+                        let c = color_img.pixels[py * w + px];
                         let dst = (oy + py) * atlas.width + (ox + px);
                         if dst < atlas.pixels.len() {
                             atlas.pixels[dst] = [c.r(), c.g(), c.b(), c.a()];
@@ -2520,35 +2877,47 @@ fn apply_texture_delta(atlas: &mut CpuTexture, delta: &egui::TexturesDelta) {
 }
 
 fn paint_egui_software(
-    prims:         &[egui::ClippedPrimitive],
-    atlas:         &CpuTexture,
-    buf:           &mut softbuffer::Buffer<'_, Arc<winit::window::Window>, Arc<winit::window::Window>>,
-    win_w:         u32,
-    win_h:         u32,
+    prims: &[egui::ClippedPrimitive],
+    atlas: &CpuTexture,
+    buf: &mut softbuffer::Buffer<'_, Arc<winit::window::Window>, Arc<winit::window::Window>>,
+    win_w: u32,
+    win_h: u32,
     pixels_per_pt: f32,
 ) {
     for cp in prims {
-        let clip    = &cp.clip_rect;
+        let clip = &cp.clip_rect;
         let clip_x0 = (clip.min.x * pixels_per_pt) as i32;
         let clip_y0 = (clip.min.y * pixels_per_pt) as i32;
         let clip_x1 = (clip.max.x * pixels_per_pt) as i32;
         let clip_y1 = (clip.max.y * pixels_per_pt) as i32;
         if let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive {
             let use_atlas = mesh.texture_id == egui::TextureId::default();
-            let indices   = &mesh.indices;
-            let verts     = &mesh.vertices;
+            let indices = &mesh.indices;
+            let verts = &mesh.vertices;
             for tri in 0..indices.len() / 3 {
-                let i0 = indices[tri * 3]     as usize;
+                let i0 = indices[tri * 3] as usize;
                 let i1 = indices[tri * 3 + 1] as usize;
                 let i2 = indices[tri * 3 + 2] as usize;
-                if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() { continue; }
-                let v0 = &verts[i0]; let v1 = &verts[i1]; let v2 = &verts[i2];
-                let px = [v0.pos.x * pixels_per_pt, v1.pos.x * pixels_per_pt, v2.pos.x * pixels_per_pt];
-                let py = [v0.pos.y * pixels_per_pt, v1.pos.y * pixels_per_pt, v2.pos.y * pixels_per_pt];
-                let min_x = px.iter().cloned().fold(f32::INFINITY,     f32::min).floor() as i32;
-                let max_x = px.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil()  as i32;
-                let min_y = py.iter().cloned().fold(f32::INFINITY,     f32::min).floor() as i32;
-                let max_y = py.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil()  as i32;
+                if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+                    continue;
+                }
+                let v0 = &verts[i0];
+                let v1 = &verts[i1];
+                let v2 = &verts[i2];
+                let px = [
+                    v0.pos.x * pixels_per_pt,
+                    v1.pos.x * pixels_per_pt,
+                    v2.pos.x * pixels_per_pt,
+                ];
+                let py = [
+                    v0.pos.y * pixels_per_pt,
+                    v1.pos.y * pixels_per_pt,
+                    v2.pos.y * pixels_per_pt,
+                ];
+                let min_x = px.iter().cloned().fold(f32::INFINITY, f32::min).floor() as i32;
+                let max_x = px.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
+                let min_y = py.iter().cloned().fold(f32::INFINITY, f32::min).floor() as i32;
+                let max_y = py.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
                 let x0 = min_x.max(clip_x0).max(0);
                 let x1 = max_x.min(clip_x1).min(win_w as i32 - 1);
                 let y0 = min_y.max(clip_y0).max(0);
@@ -2557,15 +2926,18 @@ fn paint_egui_software(
                     for ix in x0..=x1 {
                         let fx = ix as f32 + 0.5;
                         let fy = iy as f32 + 0.5;
-                        if !point_in_triangle(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]) { continue; }
-                        let (bx, by, bz) = barycentric(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]);
+                        if !point_in_triangle(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]) {
+                            continue;
+                        }
+                        let (bx, by, bz) =
+                            barycentric(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]);
                         let vr = blend_u8(v0.color.r(), v1.color.r(), v2.color.r(), bx, by, bz);
                         let vg = blend_u8(v0.color.g(), v1.color.g(), v2.color.g(), bx, by, bz);
                         let vb = blend_u8(v0.color.b(), v1.color.b(), v2.color.b(), bx, by, bz);
                         let va = blend_u8(v0.color.a(), v1.color.a(), v2.color.a(), bx, by, bz);
                         let (r, g, b, a) = if use_atlas {
-                            let u   = bx * v0.uv.x + by * v1.uv.x + bz * v2.uv.x;
-                            let v   = bx * v0.uv.y + by * v1.uv.y + bz * v2.uv.y;
+                            let u = bx * v0.uv.x + by * v1.uv.x + bz * v2.uv.x;
+                            let v = bx * v0.uv.y + by * v1.uv.y + bz * v2.uv.y;
                             let tex = atlas.sample(u, v);
                             (
                                 (vr as u32 * tex[0] as u32 / 255) as u8,
@@ -2576,18 +2948,25 @@ fn paint_egui_software(
                         } else {
                             (vr, vg, vb, va)
                         };
-                        if a == 0 { continue; }
+                        if a == 0 {
+                            continue;
+                        }
                         let idx = iy as usize * win_w as usize + ix as usize;
-                        if idx >= buf.len() { continue; }
+                        if idx >= buf.len() {
+                            continue;
+                        }
                         let existing = buf[idx];
                         let dst_r = ((existing >> 16) & 0xFF) as u8;
-                        let dst_g = ((existing >>  8) & 0xFF) as u8;
-                        let dst_b = ( existing        & 0xFF) as u8;
-                        let af    = a as f32 / 255.0;
+                        let dst_g = ((existing >> 8) & 0xFF) as u8;
+                        let dst_b = (existing & 0xFF) as u8;
+                        let af = a as f32 / 255.0;
                         let out_r = (r as f32 * af + dst_r as f32 * (1.0 - af)) as u8;
                         let out_g = (g as f32 * af + dst_g as f32 * (1.0 - af)) as u8;
                         let out_b = (b as f32 * af + dst_b as f32 * (1.0 - af)) as u8;
-                        buf[idx] = (0xFF << 24) | ((out_r as u32) << 16) | ((out_g as u32) << 8) | out_b as u32;
+                        buf[idx] = (0xFF << 24)
+                            | ((out_r as u32) << 16)
+                            | ((out_g as u32) << 8)
+                            | out_b as u32;
                     }
                 }
             }
@@ -2596,7 +2975,16 @@ fn paint_egui_software(
 }
 
 #[inline]
-fn point_in_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
+fn point_in_triangle(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+) -> bool {
     let d1 = sign(px, py, ax, ay, bx, by);
     let d2 = sign(px, py, bx, by, cx, cy);
     let d3 = sign(px, py, cx, cy, ax, ay);
@@ -2609,9 +2997,20 @@ fn sign(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 }
 
 #[inline]
-fn barycentric(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> (f32, f32, f32) {
+fn barycentric(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+) -> (f32, f32, f32) {
     let denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-    if denom.abs() < 1e-10 { return (1.0/3.0, 1.0/3.0, 1.0/3.0); }
+    if denom.abs() < 1e-10 {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    }
     let u = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denom;
     let v = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denom;
     (u, v, 1.0 - u - v)
@@ -2625,9 +3024,9 @@ fn blend_u8(a: u8, b: u8, c: u8, wa: f32, wb: f32, wc: f32) -> u8 {
 // ── Profile picker ────────────────────────────────────────────────────────────
 
 struct ProfilePickerState {
-    profiles:          Vec<String>,
-    new_name:          String,
-    error:             Option<String>,
+    profiles: Vec<String>,
+    new_name: String,
+    error: Option<String>,
     pending_selection: Option<String>,
 }
 
@@ -2699,7 +3098,9 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
                 .spacing([16.0, 16.0])
                 .show(ui, |ui| {
                     for (i, name) in picker.profiles.iter().enumerate() {
-                        if i > 0 && i % 3 == 0 { ui.end_row(); }
+                        if i > 0 && i % 3 == 0 {
+                            ui.end_row();
+                        }
                         let btn = egui::Button::new(egui::RichText::new(name).size(16.0))
                             .min_size(egui::vec2(140.0, 70.0));
                         if ui.add(btn).clicked() {
@@ -2713,7 +3114,7 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
             ui.label(egui::RichText::new("New profile").strong());
             ui.horizontal(|ui| {
                 let response = ui.text_edit_singleline(&mut picker.new_name);
-                let create   = ui.button("Create");
+                let create = ui.button("Create");
                 if create.clicked()
                     || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
@@ -2762,7 +3163,7 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
     let (initial_profile, picker_profiles) = resolve_startup_profile(profile_name);
     let window_title = match &initial_profile {
         Some(p) => format!("ferrox — {}", p.name),
-        None    => "ferrox — Choose Profile".to_string(),
+        None => "ferrox — Choose Profile".to_string(),
     };
 
     let event_loop = EventLoop::new()?;
@@ -2771,15 +3172,15 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
         event_loop.create_window(
             winit::window::Window::default_attributes()
                 .with_title(window_title)
-                .with_inner_size(winit::dpi::LogicalSize::new(VIEWPORT_W, VIEWPORT_H))
+                .with_inner_size(winit::dpi::LogicalSize::new(VIEWPORT_W, VIEWPORT_H)),
         )?,
     );
 
     let sb_context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
-    let mut surface = softbuffer::Surface::new(&sb_context, window.clone())
-        .expect("softbuffer surface");
+    let mut surface =
+        softbuffer::Surface::new(&sb_context, window.clone()).expect("softbuffer surface");
 
-    let egui_ctx       = egui::Context::default();
+    let egui_ctx = egui::Context::default();
     let mut egui_state = egui_winit::State::new(
         egui_ctx.clone(),
         egui::ViewportId::ROOT,
@@ -2796,9 +3197,13 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
         st.restore_session();
         st.open_startup_page();
     }
-    let mut picker: Option<ProfilePickerState> = picker_profiles.map(|profiles| {
-        ProfilePickerState { profiles, new_name: String::new(), error: None, pending_selection: None }
-    });
+    let mut picker: Option<ProfilePickerState> =
+        picker_profiles.map(|profiles| ProfilePickerState {
+            profiles,
+            new_name: String::new(),
+            error: None,
+            pending_selection: None,
+        });
     let mut atlas = CpuTexture::empty();
 
     event_loop.run(move |event, elwt| {
@@ -2807,7 +3212,9 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
         match event {
             Event::WindowEvent { event: ref wev, .. } => {
                 let resp = egui_state.on_window_event(&window, wev);
-                if resp.repaint { window.request_redraw(); }
+                if resp.repaint {
+                    window.request_redraw();
+                }
 
                 match wev {
                     WindowEvent::CloseRequested => {
@@ -2819,13 +3226,15 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
 
                     WindowEvent::ModifiersChanged(mods) => {
                         if let Some(st) = &mut browser_state {
-                            st.alt_held   = mods.state().alt_key();
-                            st.ctrl_held  = mods.state().control_key();
+                            st.alt_held = mods.state().alt_key();
+                            st.ctrl_held = mods.state().control_key();
                             st.shift_held = mods.state().shift_key();
                         }
                     }
 
-                    WindowEvent::KeyboardInput { event: key_event, .. } => {
+                    WindowEvent::KeyboardInput {
+                        event: key_event, ..
+                    } => {
                         if key_event.state == ElementState::Pressed {
                             if let Key::Named(NamedKey::Escape) = &key_event.logical_key {
                                 if handle_escape(browser_state.as_mut()) {
@@ -2842,42 +3251,40 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
                                         st.go_forward();
                                         window.request_redraw();
                                     }
-                                    Key::Character(c) if st.ctrl_held => {
-                                        match c.as_str() {
-                                            "l" | "L" if !st.shift_held => {
-                                                st.tab_mut().focus_address_bar = true;
-                                                window.request_redraw();
-                                            }
-                                            "r" | "R" if !st.shift_held => {
-                                                st.reload();
-                                                window.request_redraw();
-                                            }
-                                            "t" | "T" if !st.shift_held => {
-                                                st.new_tab(None);
-                                                window.request_redraw();
-                                            }
-                                            "w" | "W" if !st.shift_held => {
-                                                st.close_tab();
-                                                window.request_redraw();
-                                            }
-                                            "d" | "D" if !st.shift_held => {
-                                                if !st.tab().current_url.is_empty() {
-                                                    st.toggle_bookmark();
-                                                    window.request_redraw();
-                                                }
-                                            }
-                                            "f" | "F" if !st.shift_held => {
-                                                st.tab_mut().find_bar_open  = true;
-                                                st.tab_mut().focus_find_bar = true;
-                                                window.request_redraw();
-                                            }
-                                            "g" | "G" if st.shift_held => {
-                                                st.group_input = Some(String::new());
-                                                window.request_redraw();
-                                            }
-                                            _ => {}
+                                    Key::Character(c) if st.ctrl_held => match c.as_str() {
+                                        "l" | "L" if !st.shift_held => {
+                                            st.tab_mut().focus_address_bar = true;
+                                            window.request_redraw();
                                         }
-                                    }
+                                        "r" | "R" if !st.shift_held => {
+                                            st.reload();
+                                            window.request_redraw();
+                                        }
+                                        "t" | "T" if !st.shift_held => {
+                                            st.new_tab(None);
+                                            window.request_redraw();
+                                        }
+                                        "w" | "W" if !st.shift_held => {
+                                            st.close_tab();
+                                            window.request_redraw();
+                                        }
+                                        "d" | "D" if !st.shift_held => {
+                                            if !st.tab().current_url.is_empty() {
+                                                st.toggle_bookmark();
+                                                window.request_redraw();
+                                            }
+                                        }
+                                        "f" | "F" if !st.shift_held => {
+                                            st.tab_mut().find_bar_open = true;
+                                            st.tab_mut().focus_find_bar = true;
+                                            window.request_redraw();
+                                        }
+                                        "g" | "G" if st.shift_held => {
+                                            st.group_input = Some(String::new());
+                                            window.request_redraw();
+                                        }
+                                        _ => {}
+                                    },
                                     _ => {}
                                 }
                             }
@@ -2905,11 +3312,11 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
                             }
                         }
 
-                        let size  = window.inner_size();
+                        let size = window.inner_size();
                         let win_w = size.width.max(1);
                         let win_h = size.height.max(1);
 
-                        let raw_input   = egui_state.take_egui_input(&window);
+                        let raw_input = egui_state.take_egui_input(&window);
                         let full_output = egui_ctx.run(raw_input, |ctx| {
                             if let Some(p) = &mut picker {
                                 draw_profile_picker(ctx, p);
@@ -2932,7 +3339,7 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
                                     bs.restore_session();
                                     bs.open_startup_page();
                                     browser_state = Some(bs);
-                                    picker        = None;
+                                    picker = None;
                                     window.request_redraw();
                                 }
                                 Err(e) => {
@@ -2955,13 +3362,15 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
                         let mut buf = surface.buffer_mut().expect("softbuffer buffer");
                         buf.fill(0xFF_F8_F8_F8_u32);
 
-                        let clipped = egui_ctx.tessellate(
-                            full_output.shapes,
-                            full_output.pixels_per_point,
-                        );
+                        let clipped =
+                            egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
                         paint_egui_software(
-                            &clipped, &atlas, &mut buf,
-                            win_w, win_h, full_output.pixels_per_point,
+                            &clipped,
+                            &atlas,
+                            &mut buf,
+                            win_w,
+                            win_h,
+                            full_output.pixels_per_point,
                         );
                         buf.present().expect("softbuffer present");
                     }
@@ -3006,13 +3415,19 @@ mod tests {
     #[test]
     fn normalise_url_passes_full_urls_through() {
         assert_eq!(normalise_url("https://example.com"), "https://example.com");
-        assert_eq!(normalise_url("http://example.com/a?b=c#d"), "http://example.com/a?b=c#d");
-        assert_eq!(normalise_url("file:///C:/tmp/a.html"), "file:///C:/tmp/a.html");
+        assert_eq!(
+            normalise_url("http://example.com/a?b=c#d"),
+            "http://example.com/a?b=c#d"
+        );
+        assert_eq!(
+            normalise_url("file:///C:/tmp/a.html"),
+            "file:///C:/tmp/a.html"
+        );
     }
 
     #[test]
     fn normalise_url_adds_a_scheme_to_a_hostname() {
-        assert_eq!(normalise_url("example.com"),   "https://example.com");
+        assert_eq!(normalise_url("example.com"), "https://example.com");
         assert_eq!(normalise_url("docs.rs/serde"), "https://docs.rs/serde");
     }
 
@@ -3025,20 +3440,29 @@ mod tests {
 
     #[test]
     fn page_origin_strips_path_query_and_fragment() {
-        assert_eq!(page_origin("https://example.com/a/b?c=d#e").as_deref(), Some("https://example.com"));
-        assert_eq!(page_origin("http://example.com").as_deref(),            Some("http://example.com"));
+        assert_eq!(
+            page_origin("https://example.com/a/b?c=d#e").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            page_origin("http://example.com").as_deref(),
+            Some("http://example.com")
+        );
     }
 
     #[test]
     fn page_origin_keeps_the_port() {
-        assert_eq!(page_origin("http://localhost:8080/x").as_deref(), Some("http://localhost:8080"));
+        assert_eq!(
+            page_origin("http://localhost:8080/x").as_deref(),
+            Some("http://localhost:8080")
+        );
     }
 
     #[test]
     fn page_origin_rejects_non_http_schemes() {
-        assert_eq!(page_origin("about:blank"),           None);
+        assert_eq!(page_origin("about:blank"), None);
         assert_eq!(page_origin("file:///C:/tmp/a.html"), None);
-        assert_eq!(page_origin(""),                      None);
+        assert_eq!(page_origin(""), None);
     }
 
     #[test]
@@ -3051,29 +3475,35 @@ mod tests {
     fn theme(primary: &str, background: &str, text: &str) -> ferrox_config::ThemeConfig {
         ferrox_config::ThemeConfig {
             primary_color: primary.into(),
-            background:    background.into(),
-            text_color:    text.into(),
+            background: background.into(),
+            text_color: text.into(),
         }
     }
 
     #[test]
     fn build_visuals_picks_light_or_dark_from_background_luminance() {
         assert!(!build_visuals(&theme("#1a73e8", "#f1f3f4", "#202124")).dark_mode);
-        assert!( build_visuals(&theme("#1a73e8", "#202124", "#f1f3f4")).dark_mode);
+        assert!(build_visuals(&theme("#1a73e8", "#202124", "#f1f3f4")).dark_mode);
     }
 
     #[test]
     fn build_visuals_applies_the_configured_colours() {
         let vis = build_visuals(&theme("#ff0000", "#00ff00", "#0000ff"));
-        assert_eq!(vis.panel_fill,             egui::Color32::from_rgb(0, 255, 0));
-        assert_eq!(vis.window_fill,            egui::Color32::from_rgb(0, 255, 0));
-        assert_eq!(vis.widgets.active.bg_fill, egui::Color32::from_rgb(255, 0, 0));
+        assert_eq!(vis.panel_fill, egui::Color32::from_rgb(0, 255, 0));
+        assert_eq!(vis.window_fill, egui::Color32::from_rgb(0, 255, 0));
+        assert_eq!(
+            vis.widgets.active.bg_fill,
+            egui::Color32::from_rgb(255, 0, 0)
+        );
     }
 
     #[test]
     fn build_visuals_uses_text_colour_when_it_is_readable() {
         let vis = build_visuals(&theme("#1a73e8", "#f1f3f4", "#202124"));
-        assert_eq!(vis.override_text_color, Some(egui::Color32::from_rgb(0x20, 0x21, 0x24)));
+        assert_eq!(
+            vis.override_text_color,
+            Some(egui::Color32::from_rgb(0x20, 0x21, 0x24))
+        );
     }
 
     #[test]
@@ -3088,8 +3518,11 @@ mod tests {
     #[test]
     fn build_visuals_falls_back_on_unparseable_colours() {
         let vis = build_visuals(&theme("nonsense", "nonsense", "nonsense"));
-        assert_eq!(vis.panel_fill,             egui::Color32::from_rgb(0xf1, 0xf3, 0xf4));
-        assert_eq!(vis.widgets.active.bg_fill, egui::Color32::from_rgb(0x1a, 0x73, 0xe8));
+        assert_eq!(vis.panel_fill, egui::Color32::from_rgb(0xf1, 0xf3, 0xf4));
+        assert_eq!(
+            vis.widgets.active.bg_fill,
+            egui::Color32::from_rgb(0x1a, 0x73, 0xe8)
+        );
     }
 
     // ── JsTransformer ─────────────────────────────────────────────────────────
@@ -3148,7 +3581,10 @@ mod tests {
     fn js_snapshot_that_failed_in_the_page_is_an_error() {
         for raw in ["null", "", "\"oops\""] {
             assert!(
-                matches!(JsTransformer::Snapshot.apply(raw.to_string()), BrowserResponse::Error(_)),
+                matches!(
+                    JsTransformer::Snapshot.apply(raw.to_string()),
+                    BrowserResponse::Error(_)
+                ),
                 "{raw:?} should be an error",
             );
         }
@@ -3159,27 +3595,54 @@ mod tests {
     /// be a syntax or logic error that only shows up in a live page.
     #[test]
     fn page_scripts_are_bodies_wrapped_once_around_the_shared_helpers() {
-        let code_lines = |src: &'static str| src.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("//"))
-            .collect::<Vec<_>>();
-        for (file, src) in [("page.js", PAGE_JS), ("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS), ("wait.js", WAIT_JS), ("element.js", ELEMENT_JS)] {
+        let code_lines = |src: &'static str| {
+            src.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                .collect::<Vec<_>>()
+        };
+        for (file, src) in [
+            ("page.js", PAGE_JS),
+            ("snapshot.js", SNAPSHOT_JS),
+            ("action.js", ACTION_JS),
+            ("wait.js", WAIT_JS),
+            ("element.js", ELEMENT_JS),
+        ] {
             let lines = code_lines(src);
-            assert!(!lines[0].starts_with("(function"), "{file} must not wrap itself");
+            assert!(
+                !lines[0].starts_with("(function"),
+                "{file} must not wrap itself"
+            );
         }
         assert!(
             !PAGE_JS.lines().any(|l| l.starts_with("return")),
             "page.js runs ahead of every body and must not return",
         );
-        for (file, src) in [("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS), ("wait.js", WAIT_JS), ("element.js", ELEMENT_JS)] {
+        for (file, src) in [
+            ("snapshot.js", SNAPSHOT_JS),
+            ("action.js", ACTION_JS),
+            ("wait.js", WAIT_JS),
+            ("element.js", ELEMENT_JS),
+        ] {
             let last = code_lines(src).last().copied().unwrap_or_default();
-            assert!(last.starts_with("return "), "{file} must end by returning its result");
+            assert!(
+                last.starts_with("return "),
+                "{file} must end by returning its result"
+            );
         }
 
         let js = snapshot_script(250);
-        assert!(js.starts_with("(function (limit) {\n\"use strict\";\n"), "got {:?}", &js[..40]);
+        assert!(
+            js.starts_with("(function (limit) {\n\"use strict\";\n"),
+            "got {:?}",
+            &js[..40]
+        );
         assert!(js.contains(PAGE_JS) && js.contains(SNAPSHOT_JS));
-        assert!(js.ends_with("\n})(250)"), "got ...{:?}", &js[js.len() - 20..]);
+        assert!(
+            js.ends_with("\n})(250)"),
+            "got ...{:?}",
+            &js[js.len() - 20..]
+        );
     }
 
     /// The selector is the model's text, and possibly a page's text relayed by
@@ -3187,15 +3650,32 @@ mod tests {
     #[test]
     fn an_action_target_reaches_the_page_as_a_json_string() {
         let hostile = "a\"]'); alert(1); (\"\n</script>";
-        let js = action_script("click", Some(&ElementTarget::Selector(hostile.into())), serde_json::Value::Null);
-        let arg = js.rsplit_once("\n})(").and_then(|(_, a)| a.strip_suffix(')'))
+        let js = action_script(
+            "click",
+            Some(&ElementTarget::Selector(hostile.into())),
+            serde_json::Value::Null,
+        );
+        let arg = js
+            .rsplit_once("\n})(")
+            .and_then(|(_, a)| a.strip_suffix(')'))
             .expect("the script ends in a call");
         let parsed: serde_json::Value = serde_json::from_str(arg).expect("the argument is JSON");
-        assert_eq!(parsed, serde_json::json!({ "op": "click", "selector": hostile }));
+        assert_eq!(
+            parsed,
+            serde_json::json!({ "op": "click", "selector": hostile })
+        );
 
-        let js = action_script("hover", Some(&ElementTarget::Ref("e12".into())), serde_json::Value::Null);
+        let js = action_script(
+            "hover",
+            Some(&ElementTarget::Ref("e12".into())),
+            serde_json::Value::Null,
+        );
         assert!(js.starts_with("(function (args) {"));
-        assert!(js.ends_with(r#"})({"op":"hover","ref":"e12"})"#), "got ...{:?}", &js[js.len() - 40..]);
+        assert!(
+            js.ends_with(r#"})({"op":"hover","ref":"e12"})"#),
+            "got ...{:?}",
+            &js[js.len() - 40..]
+        );
     }
 
     /// Typed text is the model's, and often a page's relayed: it is data in the
@@ -3203,7 +3683,9 @@ mod tests {
     #[test]
     fn keyboard_arguments_reach_the_page_as_json() {
         let arg_of = |js: &str| -> serde_json::Value {
-            let arg = js.rsplit_once("\n})(").and_then(|(_, a)| a.strip_suffix(')'))
+            let arg = js
+                .rsplit_once("\n})(")
+                .and_then(|(_, a)| a.strip_suffix(')'))
                 .expect("the script ends in a call");
             serde_json::from_str(arg).expect("the argument is JSON")
         };
@@ -3213,12 +3695,18 @@ mod tests {
             Some(&ElementTarget::Ref("e4".into())),
             serde_json::json!({ "text": text, "clear": true, "submit": false }),
         );
-        assert_eq!(arg_of(&js), serde_json::json!({
-            "op": "type", "ref": "e4", "text": text, "clear": true, "submit": false,
-        }));
+        assert_eq!(
+            arg_of(&js),
+            serde_json::json!({
+                "op": "type", "ref": "e4", "text": text, "clear": true, "submit": false,
+            })
+        );
 
         let js = action_script("press", None, serde_json::json!({ "key": "Shift+Tab" }));
-        assert_eq!(arg_of(&js), serde_json::json!({ "op": "press", "key": "Shift+Tab" }));
+        assert_eq!(
+            arg_of(&js),
+            serde_json::json!({ "op": "press", "key": "Shift+Tab" })
+        );
     }
 
     #[test]
@@ -3226,42 +3714,61 @@ mod tests {
         let m = parse_element_measure(
             r#"{"element":{"ref":"e8","role":"button","name":"Pay now"},"notes":["n"],
                 "scrolled":true,"x":10.5,"y":20,"width":100,"height":40,"viewport_width":1280}"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(m.subject, r#"[e8] button "Pay now""#);
         assert_eq!(m.notes, vec!["n".to_string()]);
         assert!(m.scrolled);
-        assert_eq!(m.bbox, capture::ElementBox {
-            x: 10.5, y: 20.0, width: 100.0, height: 40.0, viewport_width: 1280.0,
-        });
+        assert_eq!(
+            m.bbox,
+            capture::ElementBox {
+                x: 10.5,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+                viewport_width: 1280.0,
+            }
+        );
 
         assert_eq!(
             parse_element_measure(r#"{"error":"[e3] link is not visible."}"#),
             Err("[e3] link is not visible.".to_string()),
         );
         // A script that threw comes back as null.
-        assert!(parse_element_measure("null").unwrap_err().contains("did not report"));
+        assert!(parse_element_measure("null")
+            .unwrap_err()
+            .contains("did not report"));
     }
 
     #[test]
     fn a_wait_probe_carries_its_condition_as_json() {
         let arg_of = |js: String| -> serde_json::Value {
-            let arg = js.rsplit_once("\n})(").and_then(|(_, a)| a.strip_suffix(')'))
-                .expect("the script ends in a call").to_string();
+            let arg = js
+                .rsplit_once("\n})(")
+                .and_then(|(_, a)| a.strip_suffix(')'))
+                .expect("the script ends in a call")
+                .to_string();
             serde_json::from_str(&arg).expect("the argument is JSON")
         };
         let text = "\"); alert(1); //";
         assert_eq!(
-            arg_of(wait_script(&WaitCondition::Text { text: text.into(), visible: true })),
+            arg_of(wait_script(&WaitCondition::Text {
+                text: text.into(),
+                visible: true
+            })),
             serde_json::json!({ "kind": "text", "text": text, "visible": true }),
         );
         assert_eq!(
             arg_of(wait_script(&WaitCondition::Element {
-                target: ElementTarget::Selector(".done".into()), visible: false,
+                target: ElementTarget::Selector(".done".into()),
+                visible: false,
             })),
             serde_json::json!({ "kind": "element", "selector": ".done", "visible": false }),
         );
         assert_eq!(
-            arg_of(wait_script(&WaitCondition::Settled { quiet: Duration::from_millis(750) })),
+            arg_of(wait_script(&WaitCondition::Settled {
+                quiet: Duration::from_millis(750)
+            })),
             serde_json::json!({ "kind": "settled", "quiet": 750 }),
         );
     }
@@ -3270,31 +3777,49 @@ mod tests {
     fn a_wait_probes_when_due_and_gives_up_at_its_deadline() {
         let now = Instant::now();
         let later = now + Duration::from_secs(5);
-        assert_eq!(next_wait_action(WaitProbe::Due(now), later, now), WaitAction::Probe);
+        assert_eq!(
+            next_wait_action(WaitProbe::Due(now), later, now),
+            WaitAction::Probe
+        );
         assert_eq!(
             next_wait_action(WaitProbe::Due(now + WAIT_PROBE_INTERVAL), later, now),
             WaitAction::Wait,
         );
         // One probe at a time: an answer is still coming.
-        assert_eq!(next_wait_action(WaitProbe::InFlight(now), later, now), WaitAction::Wait);
+        assert_eq!(
+            next_wait_action(WaitProbe::InFlight(now), later, now),
+            WaitAction::Wait
+        );
         // Unless it has been gone so long that a navigation must have eaten it.
         assert_eq!(
             next_wait_action(WaitProbe::InFlight(now - WAIT_PROBE_LOST), later, now),
             WaitAction::Probe,
         );
         // The deadline beats everything, a probe in flight included.
-        assert_eq!(next_wait_action(WaitProbe::Due(now), now, now), WaitAction::GiveUp);
-        assert_eq!(next_wait_action(WaitProbe::InFlight(now), now, now), WaitAction::GiveUp);
+        assert_eq!(
+            next_wait_action(WaitProbe::Due(now), now, now),
+            WaitAction::GiveUp
+        );
+        assert_eq!(
+            next_wait_action(WaitProbe::InFlight(now), now, now),
+            WaitAction::GiveUp
+        );
     }
 
     #[test]
     fn a_probe_answer_is_met_not_yet_or_failed() {
-        assert_eq!(parse_wait_probe(r#"{"met":true,"observed":"\"Done\" is on the page."}"#),
-                   ProbeResult::Met("\"Done\" is on the page.".into()));
-        assert_eq!(parse_wait_probe(r#"{"met":false,"observed":"Nothing matches."}"#),
-                   ProbeResult::NotYet("Nothing matches.".into()));
-        assert_eq!(parse_wait_probe(r#"{"error":"Not a valid CSS selector."}"#),
-                   ProbeResult::Failed("Not a valid CSS selector.".into()));
+        assert_eq!(
+            parse_wait_probe(r#"{"met":true,"observed":"\"Done\" is on the page."}"#),
+            ProbeResult::Met("\"Done\" is on the page.".into())
+        );
+        assert_eq!(
+            parse_wait_probe(r#"{"met":false,"observed":"Nothing matches."}"#),
+            ProbeResult::NotYet("Nothing matches.".into())
+        );
+        assert_eq!(
+            parse_wait_probe(r#"{"error":"Not a valid CSS selector."}"#),
+            ProbeResult::Failed("Not a valid CSS selector.".into())
+        );
         // A probe cut off by a navigation answers null: keep waiting.
         assert!(matches!(parse_wait_probe("null"), ProbeResult::NotYet(_)));
     }
@@ -3302,22 +3827,39 @@ mod tests {
     #[test]
     fn wait_replies_say_how_long_and_where_the_tab_went() {
         assert_eq!(
-            wait_met_message("[e3] button \"Next\" is visible.", Duration::from_millis(1240), false, None),
+            wait_met_message(
+                "[e3] button \"Next\" is visible.",
+                Duration::from_millis(1240),
+                false,
+                None
+            ),
             "After 1.2 s: [e3] button \"Next\" is visible.",
         );
         assert_eq!(
-            wait_met_message("\"Done\" is on the page.", Duration::ZERO, true, Some("https://e.com/ok")),
+            wait_met_message(
+                "\"Done\" is on the page.",
+                Duration::ZERO,
+                true,
+                Some("https://e.com/ok")
+            ),
             "Already so: \"Done\" is on the page.\n\
              The tab navigated during the wait and is now at https://e.com/ok",
         );
-        let t = wait_timeout_message(Duration::from_secs(10), Some("Nothing on the page matches \".x\"."));
-        assert!(t.starts_with("Gave up after 10.0 s. Nothing on the page matches"), "{t}");
+        let t = wait_timeout_message(
+            Duration::from_secs(10),
+            Some("Nothing on the page matches \".x\"."),
+        );
+        assert!(
+            t.starts_with("Gave up after 10.0 s. Nothing on the page matches"),
+            "{t}"
+        );
         assert!(wait_timeout_message(Duration::from_secs(2), None).contains("never answered"));
     }
 
     #[test]
     fn js_action_report_parses_into_a_typed_report() {
-        let raw = r#"{"did":"clicked","element":{"ref":"e3","role":"button","name":"Go"},"notes":[]}"#;
+        let raw =
+            r#"{"did":"clicked","element":{"ref":"e3","role":"button","name":"Go"},"notes":[]}"#;
         match JsTransformer::Action.apply(raw.to_string()) {
             BrowserResponse::Action(r) => {
                 assert_eq!(r.did, "clicked");
@@ -3338,7 +3880,10 @@ mod tests {
         }
         for raw in ["null", "", "\"oops\"", "{}"] {
             assert!(
-                matches!(JsTransformer::Action.apply(raw.to_string()), BrowserResponse::Error(_)),
+                matches!(
+                    JsTransformer::Action.apply(raw.to_string()),
+                    BrowserResponse::Error(_)
+                ),
                 "{raw:?} should be an error",
             );
         }
@@ -3370,7 +3915,9 @@ mod tests {
         pending.complete(id_a, serde_json::to_string("page text").expect("encode"));
 
         assert!(matches!(rx_a.blocking_recv(), Ok(BrowserResponse::Text(t)) if t == "page text"));
-        assert!(matches!(rx_b.blocking_recv(), Ok(BrowserResponse::JsResult(v)) if v == serde_json::json!(42)));
+        assert!(
+            matches!(rx_b.blocking_recv(), Ok(BrowserResponse::JsResult(v)) if v == serde_json::json!(42))
+        );
     }
 
     #[test]
@@ -3394,7 +3941,7 @@ mod tests {
         let id = pending.register(JsTransformer::Text, tx);
 
         pending.complete(id, "\"first\"".to_string());
-        pending.complete(id, "\"second\"".to_string());   // duplicate callback
+        pending.complete(id, "\"second\"".to_string()); // duplicate callback
 
         assert!(matches!(rx.blocking_recv(), Ok(BrowserResponse::Text(t)) if t == "first"));
         assert!(pending.entries.is_empty());
@@ -3408,7 +3955,9 @@ mod tests {
 
         pending.fail(id, "script evaluation failed".to_string());
 
-        assert!(matches!(rx.blocking_recv(), Ok(BrowserResponse::Error(e)) if e.contains("failed")));
+        assert!(
+            matches!(rx.blocking_recv(), Ok(BrowserResponse::Error(e)) if e.contains("failed"))
+        );
     }
 
     #[test]
@@ -3417,10 +3966,10 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         pending.register(JsTransformer::Text, tx);
 
-        pending.expire(Duration::from_secs(30));         // still young
+        pending.expire(Duration::from_secs(30)); // still young
         assert_eq!(pending.entries.len(), 1);
 
-        pending.expire(Duration::ZERO);                  // now overdue
+        pending.expire(Duration::ZERO); // now overdue
         assert!(pending.entries.is_empty());
         // Dropping the sender is what turns a lost callback into a clean
         // "browser did not respond" instead of a hang.
@@ -3438,16 +3987,19 @@ mod tests {
     /// A job parked in `stage`, issued `age` ago. The reply channel is live but
     /// never used — these tests are about which action comes out, not about what
     /// is eventually sent.
-    fn job_at(stage: FullPageStage, age: Duration) -> (FullPageJob, oneshot::Receiver<BrowserResponse>) {
+    fn job_at(
+        stage: FullPageStage,
+        age: Duration,
+    ) -> (FullPageJob, oneshot::Receiver<BrowserResponse>) {
         let (tx, rx) = oneshot::channel();
         let job = FullPageJob {
-            id:        7,
-            tab_id:    "tab-0".to_string(),
-            options:   CaptureOptions::default(),
-            reply:     tx,
-            scope:     CaptureScope::FullPage,
-            scroll_y:  0,
-            regrows:   0,
+            id: 7,
+            tab_id: "tab-0".to_string(),
+            options: CaptureOptions::default(),
+            reply: tx,
+            scope: CaptureScope::FullPage,
+            scroll_y: 0,
+            regrows: 0,
             stage,
             issued_at: Instant::now() - age,
         };
@@ -3455,7 +4007,12 @@ mod tests {
     }
 
     fn settling(probe_inflight: bool, next_probe: Instant, deadline: Instant) -> FullPageStage {
-        FullPageStage::Settling { target_h: 3000, probe_inflight, next_probe, deadline }
+        FullPageStage::Settling {
+            target_h: 3000,
+            probe_inflight,
+            next_probe,
+            deadline,
+        }
     }
 
     #[test]
@@ -3471,7 +4028,11 @@ mod tests {
     fn a_settling_job_probes_once_the_interval_has_passed() {
         let now = Instant::now();
         let (job, _rx) = job_at(
-            settling(false, now - Duration::from_millis(1), now + Duration::from_secs(1)),
+            settling(
+                false,
+                now - Duration::from_millis(1),
+                now + Duration::from_secs(1),
+            ),
             Duration::ZERO,
         );
         assert_eq!(next_full_page_action(&job, now), FullPageAction::Probe);
@@ -3483,7 +4044,11 @@ mod tests {
     fn a_settling_job_does_not_probe_before_the_interval_is_up() {
         let now = Instant::now();
         let (job, _rx) = job_at(
-            settling(false, now + Duration::from_millis(20), now + Duration::from_secs(1)),
+            settling(
+                false,
+                now + Duration::from_millis(20),
+                now + Duration::from_secs(1),
+            ),
             Duration::ZERO,
         );
         assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
@@ -3495,7 +4060,11 @@ mod tests {
     fn a_settling_job_does_not_probe_while_a_probe_is_outstanding() {
         let now = Instant::now();
         let (job, _rx) = job_at(
-            settling(true, now - Duration::from_secs(1), now + Duration::from_secs(1)),
+            settling(
+                true,
+                now - Duration::from_secs(1),
+                now + Duration::from_secs(1),
+            ),
             Duration::ZERO,
         );
         assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
@@ -3518,7 +4087,9 @@ mod tests {
     fn painting_holds_until_the_grace_is_up_and_then_captures() {
         let now = Instant::now();
         let (waiting, _rx) = job_at(
-            FullPageStage::Painting { until: now + Duration::from_millis(50) },
+            FullPageStage::Painting {
+                until: now + Duration::from_millis(50),
+            },
             Duration::ZERO,
         );
         assert_eq!(next_full_page_action(&waiting, now), FullPageAction::Wait);
@@ -3557,13 +4128,19 @@ mod tests {
     #[test]
     fn a_page_a_pixel_or_two_short_still_counts_as_settled() {
         assert!(resize_reached_the_page(Some(2998), 3000));
-        assert!(resize_reached_the_page(Some(3200), 3000), "taller than asked is settled too");
+        assert!(
+            resize_reached_the_page(Some(3200), 3000),
+            "taller than asked is settled too"
+        );
     }
 
     #[test]
     fn a_page_still_at_the_old_height_is_not_settled() {
         assert!(!resize_reached_the_page(Some(704), 3000));
-        assert!(!resize_reached_the_page(None, 3000), "an unreadable answer is not a yes");
+        assert!(
+            !resize_reached_the_page(None, 3000),
+            "an unreadable answer is not a yes"
+        );
     }
 
     // -- Parsing what the page says --------------------------------------------
@@ -3614,7 +4191,10 @@ mod tests {
         assert!(MEASURE_JS.starts_with("(function()"), "got {MEASURE_JS}");
         assert!(MEASURE_JS.ends_with("})()"), "got {MEASURE_JS}");
         assert!(MEASURE_JS.contains("scrollHeight") && MEASURE_JS.contains("scrollY"));
-        assert!(!MEASURE_JS.contains('\n'), "a newline would break the line-continued literal");
+        assert!(
+            !MEASURE_JS.contains('\n'),
+            "a newline would break the line-continued literal"
+        );
     }
 
     #[test]
@@ -3622,7 +4202,10 @@ mod tests {
         assert!(PROBE_JS.starts_with("(function()"), "got {PROBE_JS}");
         assert!(PROBE_JS.ends_with("})()"), "got {PROBE_JS}");
         assert!(PROBE_JS.contains("innerHeight") && PROBE_JS.contains("scrollHeight"));
-        assert!(!PROBE_JS.contains('\n'), "a newline would break the line-continued literal");
+        assert!(
+            !PROBE_JS.contains('\n'),
+            "a newline would break the line-continued literal"
+        );
     }
 
     // -- After the page settles ------------------------------------------------
@@ -3633,8 +4216,16 @@ mod tests {
     #[test]
     fn a_document_that_fits_after_the_resize_is_captured() {
         assert_eq!(after_settle(2748, 2748, 0), AfterSettle::Capture);
-        assert_eq!(after_settle(2000, 2748, 0), AfterSettle::Capture, "shorter fits too");
-        assert_eq!(after_settle(2750, 2748, 0), AfterSettle::Capture, "within the slack");
+        assert_eq!(
+            after_settle(2000, 2748, 0),
+            AfterSettle::Capture,
+            "shorter fits too"
+        );
+        assert_eq!(
+            after_settle(2750, 2748, 0),
+            AfterSettle::Capture,
+            "within the slack"
+        );
     }
 
     /// example.com, end to end: measured 2748 px at a 704 px viewport, then
@@ -3643,21 +4234,30 @@ mod tests {
     #[test]
     fn a_document_that_grew_with_the_viewport_is_resized_again() {
         assert_eq!(after_settle(3259, 2748, 0), AfterSettle::Regrow);
-        assert_eq!(after_settle(3259, 2748, MAX_REGROWS - 1), AfterSettle::Regrow);
+        assert_eq!(
+            after_settle(3259, 2748, MAX_REGROWS - 1),
+            AfterSettle::Regrow
+        );
     }
 
     /// `min-height: calc(100vh + 1px)` grows exactly as fast as the WebView, so
     /// chasing it would only end at the overall timeout.
     #[test]
     fn a_document_that_never_stops_growing_is_captured_and_called_truncated() {
-        assert_eq!(after_settle(3259, 2748, MAX_REGROWS), AfterSettle::CaptureTruncated);
+        assert_eq!(
+            after_settle(3259, 2748, MAX_REGROWS),
+            AfterSettle::CaptureTruncated
+        );
     }
 
     /// At the cap there is no taller WebView to resize to.
     #[test]
     fn a_document_that_grew_past_the_cap_is_not_chased() {
         let cap = capture::MAX_FULL_PAGE_HEIGHT;
-        assert_eq!(after_settle(cap + 500, cap, 0), AfterSettle::CaptureTruncated);
+        assert_eq!(
+            after_settle(cap + 500, cap, 0),
+            AfterSettle::CaptureTruncated
+        );
     }
 
     /// A pure `vh` margin converges geometrically, so the bound on regrows has
@@ -3672,8 +4272,11 @@ mod tests {
         let mut regrows = 0;
         loop {
             match after_settle(height_at(target), target, regrows) {
-                AfterSettle::Capture          => break,
-                AfterSettle::Regrow           => { target = height_at(target); regrows += 1; }
+                AfterSettle::Capture => break,
+                AfterSettle::Regrow => {
+                    target = height_at(target);
+                    regrows += 1;
+                }
                 AfterSettle::CaptureTruncated => panic!("gave up at {target} px after {regrows}"),
             }
         }
@@ -3727,7 +4330,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let id = pending.register(
             CaptureOptions {
-                format:    ferrox_api::ImageFormat::Jpeg,
+                format: ferrox_api::ImageFormat::Jpeg,
                 max_width: Some(20),
                 full_page: false,
             },
@@ -3816,17 +4419,26 @@ mod tests {
 
     #[test]
     fn startup_creates_default_when_there_are_no_profiles() {
-        assert_eq!(choose_startup(None, Vec::new()), StartupChoice::Open("default".into()));
+        assert_eq!(
+            choose_startup(None, Vec::new()),
+            StartupChoice::Open("default".into())
+        );
     }
 
     #[test]
     fn startup_opens_the_only_profile_without_asking() {
-        assert_eq!(choose_startup(None, vec!["solo".into()]), StartupChoice::Open("solo".into()));
+        assert_eq!(
+            choose_startup(None, vec!["solo".into()]),
+            StartupChoice::Open("solo".into())
+        );
     }
 
     #[test]
     fn startup_shows_the_picker_for_several_profiles() {
         let profiles = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(choose_startup(None, profiles.clone()), StartupChoice::Pick(profiles));
+        assert_eq!(
+            choose_startup(None, profiles.clone()),
+            StartupChoice::Pick(profiles)
+        );
     }
 }

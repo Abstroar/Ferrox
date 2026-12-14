@@ -98,15 +98,15 @@ async fn handle_message(msg: Value, sender: &CommandSender) -> Option<Value> {
         _ => return None,
     };
     let method = msg["method"].as_str().unwrap_or("").to_string();
-    let params  = msg.get("params").cloned().unwrap_or(json!({}));
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
 
     let result: Result<Value, (i64, String)> = match method.as_str() {
-        "initialize"     => Ok(initialize()),
-        "tools/list"     => Ok(tools_list()),
-        "tools/call"     => tools_call(&params, sender).await,
+        "initialize" => Ok(initialize()),
+        "tools/list" => Ok(tools_list()),
+        "tools/call" => tools_call(&params, sender).await,
         "resources/list" => Ok(resources_list()),
         "resources/read" => resources_read(&params, sender).await,
-        "ping"           => Ok(json!({})),
+        "ping" => Ok(json!({})),
         other => Err((-32601, format!("method not found: {other}"))),
     };
 
@@ -149,95 +149,123 @@ fn obj(props: Value, required: &[&str]) -> Value {
 
 fn catalogue() -> Value {
     json!([
-        t("browser_navigate",
-          "Navigate the active tab to a URL.",
-          obj(json!({ "url": { "type": "string", "description": "Full URL to navigate to" } }),
-              &["url"])),
-
-        t("browser_get_url",
-          "Return the URL of the current page.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_get_page_text",
-          "Return the plain-text content of the current page body.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_get_page_html",
-          "Return the full raw HTML of the current page.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_list_tabs",
-          "List all open tabs with id, url, title, and active flag.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_new_tab",
-          "Open a new browser tab, optionally navigating to a URL.",
-          json!({ "type": "object", "properties": {
-              "url": { "type": "string", "description": "Optional URL to load in the new tab" }
-          }})),
-
-        t("browser_close_tab",
-          "Close a tab by its id (from browser_list_tabs).",
-          obj(json!({ "tab_id": { "type": "string" } }), &["tab_id"])),
-
-        t("browser_switch_tab",
-          "Switch focus to a tab by its id.",
-          obj(json!({ "tab_id": { "type": "string" } }), &["tab_id"])),
-
-        t("browser_go_back",
-          "Navigate backward in the active tab's history.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_go_forward",
-          "Navigate forward in the active tab's history.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_reload",
-          "Reload the current page.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_execute_js",
-          "Execute JavaScript in the active tab and return the result as JSON.",
-          obj(json!({ "code": { "type": "string", "description": "JavaScript expression or statements to execute" } }),
-              &["code"])),
-
-        t("browser_scroll",
-          "Scroll the current page in the given direction.",
-          obj(json!({
-              "direction": {
-                  "type": "string",
-                  "enum": ["up", "down", "top", "bottom"],
-                  "description": "Scroll direction"
-              },
-              "pixels": {
-                  "type": "integer",
-                  "description": "Pixels to scroll for up/down (default 200)"
-              }
-          }), &["direction"])),
-
-        t("browser_find_text",
-          "Highlight text on the current page using the browser's built-in find.",
-          obj(json!({ "query": { "type": "string" } }), &["query"])),
-
-        t("browser_get_history",
-          "Return recent browser history entries.",
-          json!({ "type": "object", "properties": {
-              "limit": { "type": "integer", "description": "Max entries to return (default 50)" }
-          }})),
-
-        t("browser_get_bookmarks",
-          "Return all saved bookmarks.",
-          json!({ "type": "object", "properties": {} })),
-
-        t("browser_add_bookmark",
-          "Save a bookmark for the given URL.",
-          obj(json!({
-              "url":   { "type": "string" },
-              "title": { "type": "string" }
-          }), &["url", "title"])),
-
-        t("browser_screenshot",
-          "Capture what the current page looks like and return it as an image. \
+        t(
+            "browser_navigate",
+            "Navigate the active tab to a URL.",
+            obj(
+                json!({ "url": { "type": "string", "description": "Full URL to navigate to" } }),
+                &["url"]
+            )
+        ),
+        t(
+            "browser_get_url",
+            "Return the URL of the current page.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_get_page_text",
+            "Return the plain-text content of the current page body.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_get_page_html",
+            "Return the full raw HTML of the current page.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_list_tabs",
+            "List all open tabs with id, url, title, and active flag.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_new_tab",
+            "Open a new browser tab, optionally navigating to a URL.",
+            json!({ "type": "object", "properties": {
+                "url": { "type": "string", "description": "Optional URL to load in the new tab" }
+            }})
+        ),
+        t(
+            "browser_close_tab",
+            "Close a tab by its id (from browser_list_tabs).",
+            obj(json!({ "tab_id": { "type": "string" } }), &["tab_id"])
+        ),
+        t(
+            "browser_switch_tab",
+            "Switch focus to a tab by its id.",
+            obj(json!({ "tab_id": { "type": "string" } }), &["tab_id"])
+        ),
+        t(
+            "browser_go_back",
+            "Navigate backward in the active tab's history.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_go_forward",
+            "Navigate forward in the active tab's history.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_reload",
+            "Reload the current page.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_execute_js",
+            "Execute JavaScript in the active tab and return the result as JSON.",
+            obj(
+                json!({ "code": { "type": "string", "description": "JavaScript expression or statements to execute" } }),
+                &["code"]
+            )
+        ),
+        t(
+            "browser_scroll",
+            "Scroll the current page in the given direction.",
+            obj(
+                json!({
+                    "direction": {
+                        "type": "string",
+                        "enum": ["up", "down", "top", "bottom"],
+                        "description": "Scroll direction"
+                    },
+                    "pixels": {
+                        "type": "integer",
+                        "description": "Pixels to scroll for up/down (default 200)"
+                    }
+                }),
+                &["direction"]
+            )
+        ),
+        t(
+            "browser_find_text",
+            "Highlight text on the current page using the browser's built-in find.",
+            obj(json!({ "query": { "type": "string" } }), &["query"])
+        ),
+        t(
+            "browser_get_history",
+            "Return recent browser history entries.",
+            json!({ "type": "object", "properties": {
+                "limit": { "type": "integer", "description": "Max entries to return (default 50)" }
+            }})
+        ),
+        t(
+            "browser_get_bookmarks",
+            "Return all saved bookmarks.",
+            json!({ "type": "object", "properties": {} })
+        ),
+        t(
+            "browser_add_bookmark",
+            "Save a bookmark for the given URL.",
+            obj(
+                json!({
+                    "url":   { "type": "string" },
+                    "title": { "type": "string" }
+                }),
+                &["url", "title"]
+            )
+        ),
+        t(
+            "browser_screenshot",
+            "Capture what the current page looks like and return it as an image. \
            Captures the visible viewport by default; set full_page to take in \
            the whole document at once, or give a ref or selector to capture just \
            that element, scrolled into view first and cropped to its box — the \
@@ -245,54 +273,55 @@ fn catalogue() -> Value {
            is in images, or confirm an action had the effect you expected. A \
            large capture is scaled down to stay affordable, and the reply says \
            so when that happens.",
-          json!({ "type": "object", "properties": {
-              "format": {
-                  "type": "string",
-                  "enum": ["png", "jpeg"],
-                  "description": "png (default) is lossless and best for reading \
-                                  small text. jpeg is smaller only on image-heavy \
-                                  pages; on a page of text it is usually larger."
-              },
-              "max_width": {
-                  "type": "integer",
-                  "description": "Shrink the image to at most this many pixels \
-                                  wide. This is the knob that makes a capture \
-                                  cheap: cost scales with pixel count, so halving \
-                                  the width quarters it. Use it when the gist is \
-                                  enough. Never enlarges."
-              },
-              "full_page": {
-                  "type": "boolean",
-                  "description": "Capture the whole scrollable document instead \
-                                  of the viewport. Good for seeing a page's \
-                                  overall structure in one image; bad for \
-                                  reading it, because a tall capture is scaled \
-                                  down hard to stay affordable and small text \
-                                  will not survive. To read what is further \
-                                  down, use browser_get_page_text, or scroll \
-                                  and take an ordinary screenshot. Briefly \
-                                  resizes the real page, so it is slower and \
-                                  visible to the user; only one can run at a \
-                                  time. Very long documents are captured from \
-                                  the top and the reply says how much was left \
-                                  off. Not with ref or selector."
-              },
-              "ref": {
-                  "type": "string",
-                  "description": "Capture only this element: a ref from the \
-                                  latest browser_snapshot, like e12. An element \
-                                  taller or wider than the viewport is captured \
-                                  from its top-left, and the reply says it was cut."
-              },
-              "selector": {
-                  "type": "string",
-                  "description": "Capture only the first element matching this \
-                                  CSS selector, if there is no ref to use."
-              }
-          }})),
-
-        t("browser_snapshot",
-          "List what can be interacted with on the current page: links, buttons, \
+            json!({ "type": "object", "properties": {
+                "format": {
+                    "type": "string",
+                    "enum": ["png", "jpeg"],
+                    "description": "png (default) is lossless and best for reading \
+                                    small text. jpeg is smaller only on image-heavy \
+                                    pages; on a page of text it is usually larger."
+                },
+                "max_width": {
+                    "type": "integer",
+                    "description": "Shrink the image to at most this many pixels \
+                                    wide. This is the knob that makes a capture \
+                                    cheap: cost scales with pixel count, so halving \
+                                    the width quarters it. Use it when the gist is \
+                                    enough. Never enlarges."
+                },
+                "full_page": {
+                    "type": "boolean",
+                    "description": "Capture the whole scrollable document instead \
+                                    of the viewport. Good for seeing a page's \
+                                    overall structure in one image; bad for \
+                                    reading it, because a tall capture is scaled \
+                                    down hard to stay affordable and small text \
+                                    will not survive. To read what is further \
+                                    down, use browser_get_page_text, or scroll \
+                                    and take an ordinary screenshot. Briefly \
+                                    resizes the real page, so it is slower and \
+                                    visible to the user; only one can run at a \
+                                    time. Very long documents are captured from \
+                                    the top and the reply says how much was left \
+                                    off. Not with ref or selector."
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Capture only this element: a ref from the \
+                                    latest browser_snapshot, like e12. An element \
+                                    taller or wider than the viewport is captured \
+                                    from its top-left, and the reply says it was cut."
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Capture only the first element matching this \
+                                    CSS selector, if there is no ref to use."
+                }
+            }})
+        ),
+        t(
+            "browser_snapshot",
+            "List what can be interacted with on the current page: links, buttons, \
            form fields, and anything else a user could click or type into, one \
            per line with its role, its visible name, and its current value or \
            state, plus the page's main headings for orientation. Each element \
@@ -303,17 +332,18 @@ fn catalogue() -> Value {
            than reading the HTML, and says what a screenshot cannot: which \
            elements are real controls, and what they are called. Elements below \
            the fold are included and marked offscreen.",
-          json!({ "type": "object", "properties": {
-              "limit": {
-                  "type": "integer",
-                  "description": "Most interactive elements to list, in document \
-                                  order (default 250, at most 1000). The reply \
-                                  says how many there were in total."
-              }
-          }})),
-
-        t("browser_click",
-          "Click an element, named by a ref from browser_snapshot (preferred) or \
+            json!({ "type": "object", "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Most interactive elements to list, in document \
+                                    order (default 250, at most 1000). The reply \
+                                    says how many there were in total."
+                }
+            }})
+        ),
+        t(
+            "browser_click",
+            "Click an element, named by a ref from browser_snapshot (preferred) or \
            by a CSS selector. Scrolls it into view first. Refuses, and says why, \
            when the element is gone, hidden, disabled, or covered by something \
            else such as a cookie banner or a dialog, rather than clicking \
@@ -321,18 +351,20 @@ fn catalogue() -> Value {
            snapshot or screenshot to see what the click did. The click is \
            simulated in the page: handlers run and links and buttons work, but \
            a site that only trusts real input may ignore it.",
-          target_schema()),
-
-        t("browser_hover",
-          "Move the pointer onto an element, named by a ref from \
+            target_schema()
+        ),
+        t(
+            "browser_hover",
+            "Move the pointer onto an element, named by a ref from \
            browser_snapshot (preferred) or by a CSS selector, without clicking. \
            For menus and tooltips that open on mouseover. Simulated in the \
            page, so it runs the page's hover handlers but does not apply CSS \
            :hover styles; a menu that is pure CSS will not open.",
-          target_schema()),
-
-        t("browser_type",
-          "Type text into a text field, text area or editable region, named by \
+            target_schema()
+        ),
+        t(
+            "browser_type",
+            "Type text into a text field, text area or editable region, named by \
            a ref from browser_snapshot (preferred) or by a CSS selector. Replaces \
            what is there unless clear is false. Types key by key, so \
            autocomplete and validation react as they would to a person, and the \
@@ -343,41 +375,49 @@ fn catalogue() -> Value {
            holding something other than what was typed, because the page limited \
            or reformatted it. For a dropdown use browser_select; for a checkbox, \
            browser_click.",
-          with_target(json!({
-              "text": {
-                  "type": "string",
-                  "description": "What to type. A newline is the Enter key."
-              },
-              "clear": {
-                  "type": "boolean",
-                  "description": "Replace the current contents (default true). \
-                                  False appends at the end."
-              },
-              "submit": {
-                  "type": "boolean",
-                  "description": "Press Enter after typing (default false)."
-              }
-          }), &["text"])),
-
-        t("browser_select",
-          "Choose options in a <select> dropdown or list, named by a ref from \
+            with_target(
+                json!({
+                    "text": {
+                        "type": "string",
+                        "description": "What to type. A newline is the Enter key."
+                    },
+                    "clear": {
+                        "type": "boolean",
+                        "description": "Replace the current contents (default true). \
+                                        False appends at the end."
+                    },
+                    "submit": {
+                        "type": "boolean",
+                        "description": "Press Enter after typing (default false)."
+                    }
+                }),
+                &["text"]
+            )
+        ),
+        t(
+            "browser_select",
+            "Choose options in a <select> dropdown or list, named by a ref from \
            browser_snapshot (preferred) or by a CSS selector. Each option is \
            matched by its value or by its visible text. Notifies the page as a \
            real choice would. A dropdown the page built itself from other \
            elements is not a <select>: open it with browser_click and click the \
            option instead; the error says so when that is the case.",
-          with_target(json!({
-              "values": {
-                  "type": "array",
-                  "items": { "type": "string" },
-                  "description": "The options to choose, by value or visible \
-                                  text. One for an ordinary dropdown; several only \
-                                  for a list that allows multiple choices."
-              }
-          }), &["values"])),
-
-        t("browser_press_key",
-          "Press a key, like Enter, Escape, Tab, ArrowDown or a single \
+            with_target(
+                json!({
+                    "values": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The options to choose, by value or visible \
+                                        text. One for an ordinary dropdown; several only \
+                                        for a list that allows multiple choices."
+                    }
+                }),
+                &["values"]
+            )
+        ),
+        t(
+            "browser_press_key",
+            "Press a key, like Enter, Escape, Tab, ArrowDown or a single \
            character, optionally with modifiers written as Control+, Shift+, \
            Alt+ or Meta+ (Shift+Tab). Goes to the element named by ref or \
            selector, which is focused first, or with neither to whatever has \
@@ -388,16 +428,20 @@ fn catalogue() -> Value {
            reach the page's handlers, which is what menus and dialogs listen \
            to. The reply says what the key did. Shortcuts like Control+C are \
            sent to the page but not performed by the browser.",
-          with_target(json!({
-              "key": {
-                  "type": "string",
-                  "description": "The key, with any modifiers: Enter, Escape, \
-                                  Tab, Shift+Tab, ArrowDown, a, Control+a."
-              }
-          }), &["key"])),
-
-        t("browser_wait_for",
-          "Wait until the page shows something, instead of snapshotting \
+            with_target(
+                json!({
+                    "key": {
+                        "type": "string",
+                        "description": "The key, with any modifiers: Enter, Escape, \
+                                        Tab, Shift+Tab, ArrowDown, a, Control+a."
+                    }
+                }),
+                &["key"]
+            )
+        ),
+        t(
+            "browser_wait_for",
+            "Wait until the page shows something, instead of snapshotting \
            repeatedly after a click or a submit. Give one of: a ref or CSS \
            selector, to wait for that element to become visible (or with state \
            gone, to be hidden or removed, as a spinner or a dialog is); text, to \
@@ -407,36 +451,37 @@ fn catalogue() -> Value {
            so it can wait for the page a form submits to. Replies with what it \
            saw and how long it took, and whether the tab navigated meanwhile. \
            Times out with an error that says what the page showed instead.",
-          json!({ "type": "object", "properties": {
-              "ref": {
-                  "type": "string",
-                  "description": "A ref from the latest browser_snapshot, like e12."
-              },
-              "selector": {
-                  "type": "string",
-                  "description": "A CSS selector. Waits on any matching element."
-              },
-              "text": {
-                  "type": "string",
-                  "description": "Text to wait for in the page's visible text."
-              },
-              "state": {
-                  "type": "string",
-                  "enum": ["visible", "gone"],
-                  "description": "visible (default) waits for the element or text \
-                                  to be shown; gone waits for it to disappear."
-              },
-              "quiet_ms": {
-                  "type": "integer",
-                  "description": "With no element or text: how long the page must go \
-                                  without changing (default 500)."
-              },
-              "timeout_ms": {
-                  "type": "integer",
-                  "description": "Longest to wait, in milliseconds (default 10000, \
-                                  at most 30000)."
-              }
-          }})),
+            json!({ "type": "object", "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "A ref from the latest browser_snapshot, like e12."
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "A CSS selector. Waits on any matching element."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Text to wait for in the page's visible text."
+                },
+                "state": {
+                    "type": "string",
+                    "enum": ["visible", "gone"],
+                    "description": "visible (default) waits for the element or text \
+                                    to be shown; gone waits for it to disappear."
+                },
+                "quiet_ms": {
+                    "type": "integer",
+                    "description": "With no element or text: how long the page must go \
+                                    without changing (default 500)."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Longest to wait, in milliseconds (default 10000, \
+                                    at most 30000)."
+                }
+            }})
+        ),
     ])
 }
 
@@ -473,7 +518,8 @@ fn target_schema() -> Value {
 // ── tools/call ────────────────────────────────────────────────────────────────
 
 async fn tools_call(params: &Value, sender: &CommandSender) -> Result<Value, (i64, String)> {
-    let name = params["name"].as_str()
+    let name = params["name"]
+        .as_str()
         .ok_or_else(|| (-32602i64, "missing tool name".to_string()))?;
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
@@ -522,7 +568,7 @@ fn content_blocks(resp: BrowserResponse) -> Vec<Value> {
 /// asked for `webp` and silently got PNG has no way to notice.
 fn capture_options(args: &Value) -> Result<CaptureOptions, (i64, String)> {
     let format = match args["format"].as_str() {
-        None    => ImageFormat::default(),
+        None => ImageFormat::default(),
         Some(f) => ImageFormat::parse(f)
             .ok_or_else(|| (-32602i64, format!("unknown image format: {f}")))?,
     };
@@ -531,7 +577,9 @@ fn capture_options(args: &Value) -> Result<CaptureOptions, (i64, String)> {
         full_page: args["full_page"].as_bool().unwrap_or(false),
         // Clamped rather than rejected: the value can only shrink the result, so
         // an absurd one is harmless once it stops overflowing a u32.
-        max_width: args["max_width"].as_u64().map(|n| n.min(u64::from(u32::MAX)) as u32),
+        max_width: args["max_width"]
+            .as_u64()
+            .map(|n| n.min(u64::from(u32::MAX)) as u32),
     })
 }
 
@@ -545,66 +593,82 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
         "browser_navigate" => BrowserCommand::Navigate {
             url: req_str(args, "url")?,
         },
-        "browser_get_url"       => BrowserCommand::GetUrl,
+        "browser_get_url" => BrowserCommand::GetUrl,
         "browser_get_page_text" => BrowserCommand::GetPageText,
         "browser_get_page_html" => BrowserCommand::GetPageHtml,
-        "browser_list_tabs"     => BrowserCommand::ListTabs,
-        "browser_new_tab"       => BrowserCommand::NewTab {
+        "browser_list_tabs" => BrowserCommand::ListTabs,
+        "browser_new_tab" => BrowserCommand::NewTab {
             url: args["url"].as_str().map(String::from),
         },
-        "browser_close_tab"  => BrowserCommand::CloseTab  { tab_id: req_str(args, "tab_id")? },
-        "browser_switch_tab" => BrowserCommand::SwitchTab { tab_id: req_str(args, "tab_id")? },
-        "browser_go_back"    => BrowserCommand::GoBack,
+        "browser_close_tab" => BrowserCommand::CloseTab {
+            tab_id: req_str(args, "tab_id")?,
+        },
+        "browser_switch_tab" => BrowserCommand::SwitchTab {
+            tab_id: req_str(args, "tab_id")?,
+        },
+        "browser_go_back" => BrowserCommand::GoBack,
         "browser_go_forward" => BrowserCommand::GoForward,
-        "browser_reload"     => BrowserCommand::Reload,
-        "browser_execute_js" => BrowserCommand::ExecuteJs { code: req_str(args, "code")? },
-        "browser_scroll"     => {
+        "browser_reload" => BrowserCommand::Reload,
+        "browser_execute_js" => BrowserCommand::ExecuteJs {
+            code: req_str(args, "code")?,
+        },
+        "browser_scroll" => {
             let dir = match args["direction"].as_str().unwrap_or("down") {
-                "up"     => ScrollDirection::Up,
-                "down"   => ScrollDirection::Down,
-                "top"    => ScrollDirection::Top,
+                "up" => ScrollDirection::Up,
+                "down" => ScrollDirection::Down,
+                "top" => ScrollDirection::Top,
                 "bottom" => ScrollDirection::Bottom,
-                other    => return Err((-32602, format!("unknown direction: {other}"))),
+                other => return Err((-32602, format!("unknown direction: {other}"))),
             };
             BrowserCommand::Scroll {
                 direction: dir,
                 pixels: args["pixels"].as_u64().map(|n| n as u32),
             }
         }
-        "browser_find_text"    => BrowserCommand::FindText    { query: req_str(args, "query")? },
-        "browser_get_history"  => BrowserCommand::GetHistory  {
+        "browser_find_text" => BrowserCommand::FindText {
+            query: req_str(args, "query")?,
+        },
+        "browser_get_history" => BrowserCommand::GetHistory {
             limit: args["limit"].as_u64().map(|n| n as usize),
         },
         "browser_get_bookmarks" => BrowserCommand::GetBookmarks,
         "browser_add_bookmark" => BrowserCommand::AddBookmark {
-            url:   req_str(args, "url")?,
+            url: req_str(args, "url")?,
             title: req_str(args, "title")?,
         },
-        "browser_screenshot"   => {
+        "browser_screenshot" => {
             let options = capture_options(args)?;
             match optional_target(args)? {
                 None => BrowserCommand::Screenshot { options },
                 Some(_) if options.full_page => return Err((
                     -32602,
-                    "full_page captures the whole document; leave it out to capture one element".into(),
+                    "full_page captures the whole document; leave it out to capture one element"
+                        .into(),
                 )),
                 Some(target) => BrowserCommand::ScreenshotElement { target, options },
             }
         }
         // Clamped rather than rejected, like `max_width`: an oversized limit
         // only means "all of them", and zero would be a request for nothing.
-        "browser_snapshot"     => BrowserCommand::Snapshot {
-            limit: args["limit"].as_u64()
+        "browser_snapshot" => BrowserCommand::Snapshot {
+            limit: args["limit"]
+                .as_u64()
                 .map_or(PageSnapshot::DEFAULT_LIMIT, |n| {
-                    usize::try_from(n).unwrap_or(usize::MAX).clamp(1, PageSnapshot::MAX_LIMIT)
+                    usize::try_from(n)
+                        .unwrap_or(usize::MAX)
+                        .clamp(1, PageSnapshot::MAX_LIMIT)
                 }),
         },
-        "browser_click" => BrowserCommand::Click { target: element_target(args)? },
-        "browser_hover" => BrowserCommand::Hover { target: element_target(args)? },
-        "browser_type"  => BrowserCommand::Type {
+        "browser_click" => BrowserCommand::Click {
             target: element_target(args)?,
-            text:   req_str(args, "text")?,
-            clear:  opt_bool(args, "clear")?.unwrap_or(true),
+        },
+        "browser_hover" => BrowserCommand::Hover {
+            target: element_target(args)?,
+        },
+        "browser_type" => BrowserCommand::Type {
+            target: element_target(args)?,
+            text: req_str(args, "text")?,
+            clear: opt_bool(args, "clear")?.unwrap_or(true),
             submit: opt_bool(args, "submit")?.unwrap_or(false),
         },
         "browser_select" => BrowserCommand::Select {
@@ -614,7 +678,7 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
         "browser_wait_for" => wait_command(args)?,
         "browser_press_key" => BrowserCommand::PressKey {
             target: optional_target(args)?,
-            key:    match args["key"].as_str() {
+            key: match args["key"].as_str() {
                 // A lone space is the space bar, not an empty argument.
                 Some(k) if k == " " || !k.trim().is_empty() => k.to_string(),
                 _ => return Err((-32602, "missing required argument: key".into())),
@@ -638,7 +702,10 @@ fn element_target(args: &Value) -> Result<ElementTarget, (i64, String)> {
         )),
         (None, Some(s)) => Ok(ElementTarget::Selector(s.to_string())),
         (Some(_), Some(_)) => Err((-32602, "pass either ref or selector, not both".into())),
-        (None, None) => Err((-32602, "missing ref (from browser_snapshot) or selector".into())),
+        (None, None) => Err((
+            -32602,
+            "missing ref (from browser_snapshot) or selector".into(),
+        )),
     }
 }
 
@@ -649,7 +716,12 @@ fn wait_command(args: &Value) -> Result<BrowserCommand, (i64, String)> {
     let visible = match args["state"].as_str() {
         None | Some("visible") => true,
         Some("gone") => false,
-        Some(other) => return Err((-32602, format!("state must be visible or gone, not {other}"))),
+        Some(other) => {
+            return Err((
+                -32602,
+                format!("state must be visible or gone, not {other}"),
+            ))
+        }
     };
     let target = optional_target(args)?;
     let text = args["text"].as_str().filter(|t| !t.trim().is_empty());
@@ -661,20 +733,32 @@ fn wait_command(args: &Value) -> Result<BrowserCommand, (i64, String)> {
             return Err((-32602, "wait for an element or for text, not both".into()));
         }
         (Some(target), None) => WaitCondition::Element { target, visible },
-        (None, Some(text))   => WaitCondition::Text { text: text.to_string(), visible },
+        (None, Some(text)) => WaitCondition::Text {
+            text: text.to_string(),
+            visible,
+        },
         (None, None) if has_state => {
-            return Err((-32602, "state needs a ref, selector or text to apply to".into()));
+            return Err((
+                -32602,
+                "state needs a ref, selector or text to apply to".into(),
+            ));
         }
         (None, None) => WaitCondition::Settled {
             quiet: clamp_ms(args, "quiet_ms", WaitCondition::DEFAULT_QUIET, 50, 5_000)?,
         },
     };
     if has_quiet && !matches!(condition, WaitCondition::Settled { .. }) {
-        return Err((-32602, "quiet_ms applies only when waiting for the page to settle".into()));
+        return Err((
+            -32602,
+            "quiet_ms applies only when waiting for the page to settle".into(),
+        ));
     }
     let timeout = clamp_ms(
-        args, "timeout_ms", WaitCondition::DEFAULT_TIMEOUT,
-        100, WaitCondition::MAX_TIMEOUT.as_millis() as u64,
+        args,
+        "timeout_ms",
+        WaitCondition::DEFAULT_TIMEOUT,
+        100,
+        WaitCondition::MAX_TIMEOUT.as_millis() as u64,
     )?;
     Ok(BrowserCommand::WaitFor { condition, timeout })
 }
@@ -683,14 +767,24 @@ fn wait_command(args: &Value) -> Result<BrowserCommand, (i64, String)> {
 /// taken as "as much (or little) as allowed", like `max_width` — and rejected
 /// only when it is not a number at all.
 fn clamp_ms(
-    args: &Value, key: &str, default: std::time::Duration, lo: u64, hi: u64,
+    args: &Value,
+    key: &str,
+    default: std::time::Duration,
+    lo: u64,
+    hi: u64,
 ) -> Result<std::time::Duration, (i64, String)> {
     match &args[key] {
         Value::Null => Ok(default),
-        v => v.as_u64()
+        v => v
+            .as_u64()
             .or_else(|| v.as_i64().map(|n| n.max(0) as u64))
             .map(|n| std::time::Duration::from_millis(n.clamp(lo, hi)))
-            .ok_or_else(|| (-32602, format!("{key} must be a whole number of milliseconds"))),
+            .ok_or_else(|| {
+                (
+                    -32602,
+                    format!("{key} must be a whole number of milliseconds"),
+                )
+            }),
     }
 }
 
@@ -698,14 +792,18 @@ fn clamp_ms(
 /// whatever has focus. Both at once is still an error.
 fn optional_target(args: &Value) -> Result<Option<ElementTarget>, (i64, String)> {
     let given = |key: &str| args[key].as_str().is_some_and(|s| !s.trim().is_empty());
-    if given("ref") || given("selector") { element_target(args).map(Some) } else { Ok(None) }
+    if given("ref") || given("selector") {
+        element_target(args).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// An optional boolean. A wrong type is an error rather than the default, since
 /// `"false"` quietly read as true would do the opposite of what was asked.
 fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, (i64, String)> {
     match &args[key] {
-        Value::Null    => Ok(None),
+        Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(*b)),
         _ => Err((-32602, format!("{key} must be true or false"))),
     }
@@ -716,7 +814,8 @@ fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, (i64, String)> {
 fn option_values(args: &Value) -> Result<Vec<String>, (i64, String)> {
     let values: Vec<String> = match &args["values"] {
         Value::String(s) => vec![s.clone()],
-        Value::Array(a)  => a.iter()
+        Value::Array(a) => a
+            .iter()
             .map(|v| v.as_str().map(String::from))
             .collect::<Option<_>>()
             .ok_or_else(|| (-32602i64, "values must be strings".to_string()))?,
@@ -731,18 +830,18 @@ fn option_values(args: &Value) -> Result<Vec<String>, (i64, String)> {
 
 fn response_text(resp: BrowserResponse) -> String {
     match resp {
-        BrowserResponse::Ok           => "OK".to_string(),
-        BrowserResponse::Url(u)       => u,
-        BrowserResponse::Text(t)      => t,
-        BrowserResponse::Html(h)      => h,
-        BrowserResponse::TabId(id)    => id,
-        BrowserResponse::Error(e)     => e,
-        BrowserResponse::Tabs(v)      => serde_json::to_string(&v).unwrap_or_default(),
-        BrowserResponse::History(v)   => serde_json::to_string(&v).unwrap_or_default(),
+        BrowserResponse::Ok => "OK".to_string(),
+        BrowserResponse::Url(u) => u,
+        BrowserResponse::Text(t) => t,
+        BrowserResponse::Html(h) => h,
+        BrowserResponse::TabId(id) => id,
+        BrowserResponse::Error(e) => e,
+        BrowserResponse::Tabs(v) => serde_json::to_string(&v).unwrap_or_default(),
+        BrowserResponse::History(v) => serde_json::to_string(&v).unwrap_or_default(),
         BrowserResponse::Bookmarks(v) => serde_json::to_string(&v).unwrap_or_default(),
-        BrowserResponse::JsResult(v)  => v.to_string(),
-        BrowserResponse::Snapshot(s)  => s.render(),
-        BrowserResponse::Action(a)    => a.render(),
+        BrowserResponse::JsResult(v) => v.to_string(),
+        BrowserResponse::Snapshot(s) => s.render(),
+        BrowserResponse::Action(a) => a.render(),
         // Only reached where a text block is structurally required — a resource
         // read, which serves JSON. `content_block` handles the tool path and
         // keeps the pixels; here, saying what was dropped beats emitting a
@@ -772,16 +871,17 @@ fn resources_list() -> Value {
 }
 
 async fn resources_read(params: &Value, sender: &CommandSender) -> Result<Value, (i64, String)> {
-    let uri = params["uri"].as_str()
+    let uri = params["uri"]
+        .as_str()
         .ok_or_else(|| (-32602i64, "missing uri".to_string()))?;
 
     let text = match uri {
         "browser://current-page" => {
-            let url  = send_text(sender, BrowserCommand::GetUrl).await?;
+            let url = send_text(sender, BrowserCommand::GetUrl).await?;
             let text = send_text(sender, BrowserCommand::GetPageText).await?;
             json!({ "url": url, "text": text }).to_string()
         }
-        "browser://tabs"      => send_text(sender, BrowserCommand::ListTabs).await?,
+        "browser://tabs" => send_text(sender, BrowserCommand::ListTabs).await?,
         "browser://bookmarks" => send_text(sender, BrowserCommand::GetBookmarks).await?,
         _ => return Err((-32002, format!("unknown resource: {uri}"))),
     };
@@ -818,20 +918,18 @@ mod tests {
         // Minimal valid arguments per tool, so `parse_command` sees required
         // fields and the assertion is about reachability, not validation.
         let args_for = |name: &str| match name {
-            "browser_navigate"      => json!({ "url": "https://example.com" }),
-            "browser_close_tab"     |
-            "browser_switch_tab"    => json!({ "tab_id": "tab-0" }),
-            "browser_execute_js"    => json!({ "code": "1" }),
-            "browser_scroll"        => json!({ "direction": "down" }),
-            "browser_find_text"     => json!({ "query": "x" }),
-            "browser_add_bookmark"  => json!({ "url": "https://e.com", "title": "E" }),
-            "browser_click"         |
-            "browser_hover"         => json!({ "ref": "e1" }),
-            "browser_type"          => json!({ "ref": "e1", "text": "x" }),
-            "browser_select"        => json!({ "ref": "e1", "values": ["x"] }),
-            "browser_press_key"     => json!({ "key": "Enter" }),
-            "browser_wait_for"      => json!({ "text": "Done" }),
-            _                      => json!({}),
+            "browser_navigate" => json!({ "url": "https://example.com" }),
+            "browser_close_tab" | "browser_switch_tab" => json!({ "tab_id": "tab-0" }),
+            "browser_execute_js" => json!({ "code": "1" }),
+            "browser_scroll" => json!({ "direction": "down" }),
+            "browser_find_text" => json!({ "query": "x" }),
+            "browser_add_bookmark" => json!({ "url": "https://e.com", "title": "E" }),
+            "browser_click" | "browser_hover" => json!({ "ref": "e1" }),
+            "browser_type" => json!({ "ref": "e1", "text": "x" }),
+            "browser_select" => json!({ "ref": "e1", "values": ["x"] }),
+            "browser_press_key" => json!({ "key": "Enter" }),
+            "browser_wait_for" => json!({ "text": "Done" }),
+            _ => json!({}),
         };
 
         let tools = catalogue();
@@ -850,8 +948,12 @@ mod tests {
     #[test]
     fn the_catalogue_advertises_screenshots() {
         let tools = catalogue();
-        let names: Vec<&str> =
-            tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
         assert!(names.contains(&"browser_screenshot"), "got {names:?}");
     }
 
@@ -859,28 +961,31 @@ mod tests {
     /// are about the encoding rather than about image processing.
     fn sample_capture(width: u32, source_width: u32) -> ferrox_api::CapturedImage {
         ferrox_api::CapturedImage {
-            subject:       None,
-            notes:         Vec::new(),
-            format:        ImageFormat::Png,
+            subject: None,
+            notes: Vec::new(),
+            format: ImageFormat::Png,
             // The PNG signature, so the encoding is exercised on bytes that are
             // not valid UTF-8 — the case a text block could not carry at all.
-            bytes:         vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            bytes: vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
             width,
-            height:        100,
+            height: 100,
             source_width,
             source_height: 100,
-            scope:         ferrox_api::CaptureScope::Viewport,
+            scope: ferrox_api::CaptureScope::Viewport,
         }
     }
 
     #[test]
     fn an_image_response_becomes_an_image_block_not_text() {
-        let image  = sample_capture(200, 200);
+        let image = sample_capture(200, 200);
         let blocks = content_blocks(BrowserResponse::Image(image.clone()));
 
-        let img = blocks.iter().find(|b| b["type"] == "image").expect("an image block");
+        let img = blocks
+            .iter()
+            .find(|b| b["type"] == "image")
+            .expect("an image block");
         assert_eq!(img["mimeType"], "image/png");
-        assert_eq!(img["data"],     "iVBORw0KGgo=");
+        assert_eq!(img["data"], "iVBORw0KGgo=");
 
         // Round-trips: what the client decodes is byte-for-byte what we captured.
         use base64::Engine as _;
@@ -896,7 +1001,11 @@ mod tests {
     fn a_capture_is_captioned_with_its_dimensions() {
         let blocks = content_blocks(BrowserResponse::Image(sample_capture(100, 400)));
 
-        assert_eq!(blocks.len(), 2, "expected a caption and an image, got {blocks:?}");
+        assert_eq!(
+            blocks.len(),
+            2,
+            "expected a caption and an image, got {blocks:?}"
+        );
         assert_eq!(blocks[0]["type"], "text", "the caption comes first");
         assert_eq!(blocks[1]["type"], "image");
 
@@ -918,13 +1027,13 @@ mod tests {
         // `resources/read` serves JSON and has nowhere to put an image block.
         // Better to say what was withheld than to inline a megabyte of base64.
         let text = response_text(BrowserResponse::Image(ferrox_api::CapturedImage {
-            subject:       None,
-            notes:         Vec::new(),
+            subject: None,
+            notes: Vec::new(),
             bytes: vec![0; 2048],
             ..sample_capture(200, 200)
         }));
         assert!(text.contains("image/png"), "got {text}");
-        assert!(text.contains("2048"),      "got {text}");
+        assert!(text.contains("2048"), "got {text}");
     }
 
     // ── Screenshot arguments ──────────────────────────────────
@@ -946,7 +1055,7 @@ mod tests {
             &json!({ "format": "jpg", "max_width": 640 }),
         ) {
             Ok(BrowserCommand::Screenshot { options }) => {
-                assert_eq!(options.format,    ImageFormat::Jpeg);
+                assert_eq!(options.format, ImageFormat::Jpeg);
                 assert_eq!(options.max_width, Some(640));
             }
             other => panic!("expected a Screenshot command, got {other:?}"),
@@ -966,7 +1075,10 @@ mod tests {
     /// The schema says integer, but nothing enforces a schema on the way in.
     #[test]
     fn an_oversized_max_width_is_clamped_rather_than_overflowing() {
-        match parse_command("browser_screenshot", &json!({ "max_width": 99_999_999_999u64 })) {
+        match parse_command(
+            "browser_screenshot",
+            &json!({ "max_width": 99_999_999_999u64 }),
+        ) {
             Ok(BrowserCommand::Screenshot { options }) => {
                 assert_eq!(options.max_width, Some(u32::MAX));
             }
@@ -977,8 +1089,12 @@ mod tests {
     #[test]
     fn the_catalogue_advertises_snapshots() {
         let tools = catalogue();
-        let names: Vec<&str> =
-            tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
         assert!(names.contains(&"browser_snapshot"), "got {names:?}");
     }
 
@@ -997,19 +1113,32 @@ mod tests {
 
     #[test]
     fn a_snapshot_limit_out_of_range_is_clamped() {
-        assert_eq!(snapshot_limit(json!({ "limit": 0 })), 1, "zero would ask for nothing");
-        assert_eq!(snapshot_limit(json!({ "limit": u64::MAX })), PageSnapshot::MAX_LIMIT);
+        assert_eq!(
+            snapshot_limit(json!({ "limit": 0 })),
+            1,
+            "zero would ask for nothing"
+        );
+        assert_eq!(
+            snapshot_limit(json!({ "limit": u64::MAX })),
+            PageSnapshot::MAX_LIMIT
+        );
     }
 
     #[test]
     fn a_snapshot_response_is_rendered_as_text() {
         let snap = PageSnapshot {
-            url: "https://e.com/".into(), title: "E".into(), total: 0, elements: vec![],
+            url: "https://e.com/".into(),
+            title: "E".into(),
+            total: 0,
+            elements: vec![],
         };
         let blocks = content_blocks(BrowserResponse::Snapshot(snap));
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["type"], "text");
-        assert!(blocks[0]["text"].as_str().unwrap().starts_with("E \u{2014} https://e.com/"));
+        assert!(blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("E \u{2014} https://e.com/"));
     }
 
     /// A description is read by the model as written. A continuation line that
@@ -1020,7 +1149,10 @@ mod tests {
         let cat = catalogue();
         let mut texts = vec![];
         for tool in cat.as_array().unwrap() {
-            texts.push((tool["name"].to_string(), tool["description"].as_str().unwrap().to_string()));
+            texts.push((
+                tool["name"].to_string(),
+                tool["description"].as_str().unwrap().to_string(),
+            ));
             for (prop, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
                 if let Some(d) = schema["description"].as_str() {
                     texts.push((format!("{}.{prop}", tool["name"]), d.to_string()));
@@ -1035,9 +1167,16 @@ mod tests {
     #[test]
     fn the_catalogue_advertises_element_actions() {
         let cat = catalogue();
-        let names: Vec<&str> = cat.as_array().unwrap()
-            .iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"browser_click") && names.contains(&"browser_hover"), "got {names:?}");
+        let names: Vec<&str> = cat
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"browser_click") && names.contains(&"browser_hover"),
+            "got {names:?}"
+        );
     }
 
     fn click_target(args: Value) -> Result<ElementTarget, (i64, String)> {
@@ -1049,7 +1188,10 @@ mod tests {
 
     #[test]
     fn a_click_takes_a_ref_or_a_selector() {
-        assert_eq!(click_target(json!({ "ref": "e12" })), Ok(ElementTarget::Ref("e12".into())));
+        assert_eq!(
+            click_target(json!({ "ref": "e12" })),
+            Ok(ElementTarget::Ref("e12".into()))
+        );
         assert_eq!(
             click_target(json!({ "selector": "#buy" })),
             Ok(ElementTarget::Selector("#buy".into())),
@@ -1062,14 +1204,21 @@ mod tests {
 
     #[test]
     fn a_ref_is_accepted_as_a_snapshot_prints_it() {
-        assert_eq!(click_target(json!({ "ref": " [e12] " })), Ok(ElementTarget::Ref("e12".into())));
+        assert_eq!(
+            click_target(json!({ "ref": " [e12] " })),
+            Ok(ElementTarget::Ref("e12".into()))
+        );
     }
 
     /// If the two disagreed, using either would act on something the model
     /// did not mean; neither is a call that can do anything at all.
     #[test]
     fn a_click_needs_exactly_one_target() {
-        for args in [json!({ "ref": "e1", "selector": "a" }), json!({}), json!({ "ref": "  " })] {
+        for args in [
+            json!({ "ref": "e1", "selector": "a" }),
+            json!({}),
+            json!({ "ref": "  " }),
+        ] {
             let err = click_target(args.clone()).expect_err("should reject");
             assert_eq!(err.0, -32602, "{args}");
         }
@@ -1078,16 +1227,30 @@ mod tests {
     #[test]
     fn typing_defaults_to_replacing_without_submitting() {
         match parse_command("browser_type", &json!({ "ref": "e4", "text": "hello" })).unwrap() {
-            BrowserCommand::Type { target, text, clear, submit } => {
+            BrowserCommand::Type {
+                target,
+                text,
+                clear,
+                submit,
+            } => {
                 assert_eq!(target, ElementTarget::Ref("e4".into()));
                 assert_eq!(text, "hello");
                 assert!(clear && !submit);
             }
             other => panic!("expected a type command, got {other:?}"),
         }
-        match parse_command("browser_type",
-            &json!({ "selector": "#q", "text": "", "clear": false, "submit": true })).unwrap() {
-            BrowserCommand::Type { text, clear, submit, .. } => {
+        match parse_command(
+            "browser_type",
+            &json!({ "selector": "#q", "text": "", "clear": false, "submit": true }),
+        )
+        .unwrap()
+        {
+            BrowserCommand::Type {
+                text,
+                clear,
+                submit,
+                ..
+            } => {
                 assert_eq!(text, "", "typing nothing is a way to clear a field");
                 assert!(!clear && submit);
             }
@@ -1114,9 +1277,14 @@ mod tests {
             Ok(other) => panic!("expected a select command, got {other:?}"),
             Err(e) => Err(e.0),
         };
-        assert_eq!(values(json!({ "ref": "e5", "values": ["IN", "Japan"] })),
-                   Ok(vec!["IN".to_string(), "Japan".to_string()]));
-        assert_eq!(values(json!({ "ref": "e5", "values": "India" })), Ok(vec!["India".to_string()]));
+        assert_eq!(
+            values(json!({ "ref": "e5", "values": ["IN", "Japan"] })),
+            Ok(vec!["IN".to_string(), "Japan".to_string()])
+        );
+        assert_eq!(
+            values(json!({ "ref": "e5", "values": "India" })),
+            Ok(vec!["India".to_string()])
+        );
         assert_eq!(values(json!({ "ref": "e5", "values": [] })), Err(-32602));
         assert_eq!(values(json!({ "ref": "e5", "values": [1] })), Err(-32602));
         assert_eq!(values(json!({ "ref": "e5" })), Err(-32602));
@@ -1138,7 +1306,11 @@ mod tests {
             }
             other => panic!("expected a key press, got {other:?}"),
         }
-        for args in [json!({}), json!({ "key": "" }), json!({ "key": "a", "ref": "e1", "selector": "b" })] {
+        for args in [
+            json!({}),
+            json!({ "key": "" }),
+            json!({ "key": "a", "ref": "e1", "selector": "b" }),
+        ] {
             let err = parse_command("browser_press_key", &args).expect_err("should reject");
             assert_eq!(err.0, -32602, "{args}");
         }
@@ -1147,13 +1319,29 @@ mod tests {
     #[test]
     fn keyboard_tools_list_their_own_arguments_as_required() {
         let cat = catalogue();
-        let tool = |name: &str| cat.as_array().unwrap().iter()
-            .find(|t| t["name"] == name).cloned().unwrap_or_else(|| panic!("{name} is listed"));
-        for (name, req) in [("browser_type", "text"), ("browser_select", "values"), ("browser_press_key", "key")] {
+        let tool = |name: &str| {
+            cat.as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{name} is listed"))
+        };
+        for (name, req) in [
+            ("browser_type", "text"),
+            ("browser_select", "values"),
+            ("browser_press_key", "key"),
+        ] {
             let schema = &tool(name)["inputSchema"];
             assert_eq!(schema["required"], json!([req]), "{name}");
-            assert!(schema["properties"]["ref"].is_object(), "{name} takes a ref");
-            assert!(schema["properties"]["selector"].is_object(), "{name} takes a selector");
+            assert!(
+                schema["properties"]["ref"].is_object(),
+                "{name} takes a ref"
+            );
+            assert!(
+                schema["properties"]["selector"].is_object(),
+                "{name} takes a selector"
+            );
         }
     }
 
@@ -1168,18 +1356,35 @@ mod tests {
     #[test]
     fn a_wait_is_for_an_element_text_or_the_page_settling() {
         use std::time::Duration;
-        assert_eq!(wait(json!({ "selector": ".spinner", "state": "gone" })), Ok((
-            WaitCondition::Element { target: ElementTarget::Selector(".spinner".into()), visible: false },
-            WaitCondition::DEFAULT_TIMEOUT,
-        )));
-        assert_eq!(wait(json!({ "text": "Order placed", "timeout_ms": 3000 })), Ok((
-            WaitCondition::Text { text: "Order placed".into(), visible: true },
-            Duration::from_secs(3),
-        )));
-        assert_eq!(wait(json!({})), Ok((
-            WaitCondition::Settled { quiet: WaitCondition::DEFAULT_QUIET },
-            WaitCondition::DEFAULT_TIMEOUT,
-        )));
+        assert_eq!(
+            wait(json!({ "selector": ".spinner", "state": "gone" })),
+            Ok((
+                WaitCondition::Element {
+                    target: ElementTarget::Selector(".spinner".into()),
+                    visible: false
+                },
+                WaitCondition::DEFAULT_TIMEOUT,
+            ))
+        );
+        assert_eq!(
+            wait(json!({ "text": "Order placed", "timeout_ms": 3000 })),
+            Ok((
+                WaitCondition::Text {
+                    text: "Order placed".into(),
+                    visible: true
+                },
+                Duration::from_secs(3),
+            ))
+        );
+        assert_eq!(
+            wait(json!({})),
+            Ok((
+                WaitCondition::Settled {
+                    quiet: WaitCondition::DEFAULT_QUIET
+                },
+                WaitCondition::DEFAULT_TIMEOUT,
+            ))
+        );
     }
 
     #[test]
@@ -1190,7 +1395,12 @@ mod tests {
         let (_, timeout) = wait(json!({ "text": "x", "timeout_ms": -5 })).unwrap();
         assert_eq!(timeout, Duration::from_millis(100));
         let (cond, _) = wait(json!({ "quiet_ms": 1 })).unwrap();
-        assert_eq!(cond, WaitCondition::Settled { quiet: Duration::from_millis(50) });
+        assert_eq!(
+            cond,
+            WaitCondition::Settled {
+                quiet: Duration::from_millis(50)
+            }
+        );
     }
 
     /// Each of these was sent by a model expecting it to mean something.
@@ -1209,7 +1419,12 @@ mod tests {
 
     #[test]
     fn a_screenshot_with_a_target_is_of_that_element() {
-        match parse_command("browser_screenshot", &json!({ "ref": "[e8]", "max_width": 300 })).unwrap() {
+        match parse_command(
+            "browser_screenshot",
+            &json!({ "ref": "[e8]", "max_width": 300 }),
+        )
+        .unwrap()
+        {
             BrowserCommand::ScreenshotElement { target, options } => {
                 assert_eq!(target, ElementTarget::Ref("e8".into()));
                 assert_eq!(options.max_width, Some(300));
@@ -1220,7 +1435,10 @@ mod tests {
             parse_command("browser_screenshot", &json!({})).unwrap(),
             BrowserCommand::Screenshot { .. },
         ));
-        for args in [json!({ "ref": "e8", "full_page": true }), json!({ "ref": "e8", "selector": "a" })] {
+        for args in [
+            json!({ "ref": "e8", "full_page": true }),
+            json!({ "ref": "e8", "selector": "a" }),
+        ] {
             let err = parse_command("browser_screenshot", &args).expect_err("should reject");
             assert_eq!(err.0, -32602, "{args}");
         }

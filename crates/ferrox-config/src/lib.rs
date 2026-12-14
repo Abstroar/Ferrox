@@ -28,7 +28,9 @@ pub enum ConfigError {
     #[error("profile '{0}' already exists")]
     AlreadyExists(String),
 
-    #[error("invalid profile name '{0}': only letters, digits, hyphens, and underscores are allowed")]
+    #[error(
+        "invalid profile name '{0}': only letters, digits, hyphens, and underscores are allowed"
+    )]
     InvalidName(String),
 }
 
@@ -57,16 +59,22 @@ pub struct ThemeConfig {
     pub text_color: String,
 }
 
-fn default_primary_color() -> String { "#1a73e8".to_string() }
-fn default_background()     -> String { "#f1f3f4".to_string() }
-fn default_text_color()     -> String { "#202124".to_string() }
+fn default_primary_color() -> String {
+    "#1a73e8".to_string()
+}
+fn default_background() -> String {
+    "#f1f3f4".to_string()
+}
+fn default_text_color() -> String {
+    "#202124".to_string()
+}
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             primary_color: default_primary_color(),
-            background:    default_background(),
-            text_color:    default_text_color(),
+            background: default_background(),
+            text_color: default_text_color(),
         }
     }
 }
@@ -119,12 +127,14 @@ pub struct StartupConfig {
     pub restore_tabs: bool,
 }
 
-fn default_homepage() -> String { String::new() }
+fn default_homepage() -> String {
+    String::new()
+}
 
 impl Default for StartupConfig {
     fn default() -> Self {
         Self {
-            homepage:     default_homepage(),
+            homepage: default_homepage(),
             restore_tabs: false,
         }
     }
@@ -160,11 +170,11 @@ impl ProfileConfig {
     /// Create a new profile config with sensible defaults.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
-            name:       name.into(),
+            name: name.into(),
             created_at: unix_now(),
-            theme:      ThemeConfig::default(),
-            network:    NetworkConfig::default(),
-            startup:    StartupConfig::default(),
+            theme: ThemeConfig::default(),
+            network: NetworkConfig::default(),
+            startup: StartupConfig::default(),
         }
     }
 }
@@ -179,8 +189,7 @@ impl ProfileConfig {
 /// | macOS    | `~/Library/Application Support/ferrox/profiles` |
 /// | Linux    | `~/.local/share/ferrox/profiles`              |
 pub fn profiles_base_dir() -> Result<PathBuf> {
-    let data_dir = dirs::data_dir()
-        .context("could not determine the platform data directory")?;
+    let data_dir = dirs::data_dir().context("could not determine the platform data directory")?;
     Ok(data_dir.join("ferrox").join("profiles"))
 }
 
@@ -217,10 +226,11 @@ pub fn session_path(name: &str) -> Result<PathBuf> {
 /// Persist the given tab URLs as the profile's session, overwriting any previous save.
 pub fn save_session(name: &str, urls: &[String]) -> Result<()> {
     let path = session_path(name)?;
-    let text = toml::to_string_pretty(&SessionFile { urls: urls.to_vec() })
-        .context("serializing session")?;
-    std::fs::write(&path, text)
-        .with_context(|| format!("writing {}", path.display()))?;
+    let text = toml::to_string_pretty(&SessionFile {
+        urls: urls.to_vec(),
+    })
+    .context("serializing session")?;
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -231,10 +241,10 @@ pub fn load_session(name: &str) -> Result<Vec<String>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let session: SessionFile = toml::from_str(&text)
-        .with_context(|| format!("parsing {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let session: SessionFile =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     Ok(session.urls)
 }
 
@@ -272,10 +282,10 @@ pub fn load_profile(name: &str) -> Result<ProfileConfig> {
     if !path.exists() {
         return Err(ConfigError::NotFound(name.to_string()).into());
     }
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let cfg: ProfileConfig = toml::from_str(&text)
-        .with_context(|| format!("parsing {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let cfg: ProfileConfig =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     Ok(cfg)
 }
 
@@ -285,7 +295,7 @@ pub fn load_profile(name: &str) -> Result<ProfileConfig> {
 /// Returns [`ConfigError::InvalidName`] if the name contains disallowed characters.
 pub fn create_profile(name: &str) -> Result<ProfileConfig> {
     validate_name(name)?;
-    let dir  = profile_dir(name)?;
+    let dir = profile_dir(name)?;
     if dir.exists() {
         return Err(ConfigError::AlreadyExists(name.to_string()).into());
     }
@@ -300,10 +310,8 @@ pub fn create_profile(name: &str) -> Result<ProfileConfig> {
 /// Persist a profile's config to `config.toml`.
 pub fn save_profile(cfg: &ProfileConfig) -> Result<()> {
     let path = config_path(&cfg.name)?;
-    let text = toml::to_string_pretty(cfg)
-        .context("serializing profile config")?;
-    std::fs::write(&path, text)
-        .with_context(|| format!("writing {}", path.display()))?;
+    let text = toml::to_string_pretty(cfg).context("serializing profile config")?;
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -325,7 +333,7 @@ pub fn delete_profile(name: &str) -> Result<()> {
 pub fn load_or_create_profile(name: &str) -> Result<ProfileConfig> {
     match load_profile(name) {
         Ok(cfg) => Ok(cfg),
-        Err(_)  => create_profile(name),
+        Err(_) => create_profile(name),
     }
 }
 
@@ -333,7 +341,9 @@ pub fn load_or_create_profile(name: &str) -> Result<ProfileConfig> {
 
 fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
-        || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
     {
         return Err(ConfigError::InvalidName(name.to_string()).into());
     }
@@ -376,19 +386,19 @@ mod tests {
 
     #[test]
     fn default_profile_roundtrip() {
-        let cfg  = ProfileConfig::new("test-profile");
+        let cfg = ProfileConfig::new("test-profile");
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: ProfileConfig = toml::from_str(&text).unwrap();
         assert_eq!(back.name, "test-profile");
         assert_eq!(back.theme.primary_color, "#1a73e8");
-        assert_eq!(back.theme.text_color,    "#202124");
-        assert_eq!(back.startup.homepage,    "");
+        assert_eq!(back.theme.text_color, "#202124");
+        assert_eq!(back.startup.homepage, "");
     }
 
     #[test]
     fn parse_hex_color_6digit() {
         assert_eq!(parse_hex_color("#1a73e8"), Some([0x1a, 0x73, 0xe8]));
-        assert_eq!(parse_hex_color("ffffff"),  Some([255, 255, 255]));
+        assert_eq!(parse_hex_color("ffffff"), Some([255, 255, 255]));
     }
 
     #[test]
@@ -399,7 +409,7 @@ mod tests {
 
     #[test]
     fn parse_hex_color_invalid() {
-        assert_eq!(parse_hex_color("nope"),  None);
+        assert_eq!(parse_hex_color("nope"), None);
         assert_eq!(parse_hex_color("#gg0000"), None);
     }
 

@@ -19,6 +19,7 @@ Thumbs.db
 
 # Claude
 .claude/
+.mcp.json
 CLAUDE.md
 .claudeignore
 

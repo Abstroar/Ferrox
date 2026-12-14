@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     }
 
     let profile_name = flag_value(&args, "--profile");
-    let mcp          = args.contains(&"--mcp".to_string());
+    let mcp = args.contains(&"--mcp".to_string());
 
     tracing::info!(
         "ferrox starting (profile: {}, mcp: {mcp})",
@@ -39,16 +39,15 @@ fn install_mcp_config() -> Result<()> {
     let exe = std::env::current_exe()
         .context("could not determine executable path")?
         .to_string_lossy()
-        .replace('\\', "\\\\");  // JSON-safe Windows path
+        .replace('\\', "\\\\"); // JSON-safe Windows path
 
     // Claude Desktop stores its config at %APPDATA%\Claude\claude_desktop_config.json
     let appdata = std::env::var("APPDATA")
         .context("APPDATA environment variable not set — are you on Windows?")?;
-    let config_dir  = std::path::PathBuf::from(appdata).join("Claude");
+    let config_dir = std::path::PathBuf::from(appdata).join("Claude");
     let config_path = config_dir.join("claude_desktop_config.json");
 
-    std::fs::create_dir_all(&config_dir)
-        .context("could not create Claude config directory")?;
+    std::fs::create_dir_all(&config_dir).context("could not create Claude config directory")?;
 
     // Load existing config or start fresh
     let mut root: serde_json::Value = if config_path.exists() {
@@ -70,14 +69,15 @@ fn install_mcp_config() -> Result<()> {
         "args":    ["--mcp"]
     });
 
-    let pretty = serde_json::to_string_pretty(&root)
-        .context("could not serialize config")?;
-    std::fs::write(&config_path, &pretty)
-        .context("could not write Claude config")?;
+    let pretty = serde_json::to_string_pretty(&root).context("could not serialize config")?;
+    std::fs::write(&config_path, &pretty).context("could not write Claude config")?;
 
     println!("Installed ferrox MCP server.");
     println!("Config: {}", config_path.display());
-    println!("Executable: {}", std::env::current_exe().unwrap_or_default().display());
+    println!(
+        "Executable: {}",
+        std::env::current_exe().unwrap_or_default().display()
+    );
     println!("\nRestart Claude Desktop to pick up the change.");
     println!("Then ask Claude: \"Open example.com in ferrox.\"");
     Ok(())

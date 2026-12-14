@@ -14,7 +14,7 @@
 //! `docs/_internal/known-issues.md`.
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 
 // ── Database ──────────────────────────────────────────────────────────────────
 
@@ -41,7 +41,8 @@ impl Store {
 
     /// Run schema migrations. Safe to call every startup (idempotent).
     fn migrate(&self) -> Result<()> {
-        self.conn.execute_batch("
+        self.conn.execute_batch(
+            "
             PRAGMA journal_mode=WAL;
 
             CREATE TABLE IF NOT EXISTS history (
@@ -75,14 +76,17 @@ impl Store {
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
-        ")?;
+        ",
+        )?;
         Ok(())
     }
 
     // ── Settings ──────────────────────────────────────────────────────────────
 
     fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let mut stmt = self.conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM settings WHERE key = ?1")?;
         let mut rows = stmt.query_map(params![key], |row| row.get(0))?;
         Ok(rows.next().transpose()?)
     }
@@ -122,13 +126,13 @@ impl Store {
     pub fn recent_history(&self, limit: u32) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT url, title, visited_at FROM history
-             ORDER BY visited_at DESC LIMIT ?1"
+             ORDER BY visited_at DESC LIMIT ?1",
         )?;
 
         let rows = stmt.query_map(params![limit], |row| {
             Ok(HistoryEntry {
-                url:        row.get(0)?,
-                title:      row.get(1)?,
+                url: row.get(0)?,
+                title: row.get(1)?,
                 visited_at: row.get(2)?,
             })
         })?;
@@ -146,13 +150,13 @@ impl Store {
              WHERE url LIKE ?1 OR title LIKE ?1
              GROUP BY url
              ORDER BY visited_at DESC
-             LIMIT ?2"
+             LIMIT ?2",
         )?;
 
         let rows = stmt.query_map(params![pattern, limit], |row| {
             Ok(HistoryEntry {
-                url:        row.get(0)?,
-                title:      row.get(1)?,
+                url: row.get(0)?,
+                title: row.get(1)?,
                 visited_at: row.get(2)?,
             })
         })?;
@@ -174,7 +178,8 @@ impl Store {
 
     /// Remove a bookmark by URL.
     pub fn remove_bookmark(&self, url: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        self.conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
         Ok(())
     }
 
@@ -187,12 +192,12 @@ impl Store {
         )?;
         let mut rows = stmt.query_map(params![url], |row| {
             Ok(CachedResponse {
-                etag:          row.get(0)?,
+                etag: row.get(0)?,
                 last_modified: row.get(1)?,
-                body:          row.get(2)?,
-                content_type:  row.get(3)?,
-                cached_at:     row.get(4)?,
-                max_age:       row.get(5)?,
+                body: row.get(2)?,
+                content_type: row.get(3)?,
+                cached_at: row.get(4)?,
+                max_age: row.get(5)?,
             })
         })?;
         Ok(rows.next().transpose()?)
@@ -201,12 +206,12 @@ impl Store {
     /// Store or refresh a cached response.
     pub fn cache_put(
         &self,
-        url:          &str,
-        etag:         Option<&str>,
+        url: &str,
+        etag: Option<&str>,
         last_modified: Option<&str>,
-        body:         &[u8],
+        body: &[u8],
         content_type: &str,
-        max_age:      Option<u32>,
+        max_age: Option<u32>,
     ) -> Result<()> {
         let now = unix_now();
         self.conn.execute(
@@ -241,14 +246,14 @@ impl Store {
 
     /// Return all bookmarks, newest first.
     pub fn bookmarks(&self) -> Result<Vec<Bookmark>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT url, title, created_at FROM bookmarks ORDER BY created_at DESC"
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url, title, created_at FROM bookmarks ORDER BY created_at DESC")?;
 
         let rows = stmt.query_map([], |row| {
             Ok(Bookmark {
-                url:        row.get(0)?,
-                title:      row.get(1)?,
+                url: row.get(0)?,
+                title: row.get(1)?,
                 created_at: row.get(2)?,
             })
         })?;
@@ -261,27 +266,27 @@ impl Store {
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
-    pub url:        String,
-    pub title:      Option<String>,
+    pub url: String,
+    pub title: Option<String>,
     pub visited_at: i64,
 }
 
 #[derive(Debug, Clone)]
 pub struct Bookmark {
-    pub url:        String,
-    pub title:      Option<String>,
+    pub url: String,
+    pub title: Option<String>,
     pub created_at: i64,
 }
 
 /// A cached HTTP response body + validators.
 #[derive(Debug, Clone)]
 pub struct CachedResponse {
-    pub etag:          Option<String>,
+    pub etag: Option<String>,
     pub last_modified: Option<String>,
-    pub body:          Vec<u8>,
-    pub content_type:  String,
-    pub cached_at:     i64,
-    pub max_age:       Option<u32>,
+    pub body: Vec<u8>,
+    pub content_type: String,
+    pub cached_at: i64,
+    pub max_age: Option<u32>,
 }
 
 fn unix_now() -> i64 {
@@ -301,7 +306,9 @@ mod tests {
     #[test]
     fn history_roundtrip() {
         let store = Store::open_in_memory().unwrap();
-        store.add_history("https://example.com", Some("Example")).unwrap();
+        store
+            .add_history("https://example.com", Some("Example"))
+            .unwrap();
         let entries = store.recent_history(10).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, "https://example.com");
@@ -310,7 +317,9 @@ mod tests {
     #[test]
     fn bookmark_roundtrip() {
         let store = Store::open_in_memory().unwrap();
-        store.add_bookmark("https://example.com", Some("Example")).unwrap();
+        store
+            .add_bookmark("https://example.com", Some("Example"))
+            .unwrap();
         let bookmarks = store.bookmarks().unwrap();
         assert_eq!(bookmarks.len(), 1);
 

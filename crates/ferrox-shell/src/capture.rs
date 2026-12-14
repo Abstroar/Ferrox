@@ -45,8 +45,8 @@ use ferrox_api::{CaptureOptions, CaptureScope, CapturedImage, ImageFormat};
 /// request, which is why callers register the pending capture with a timeout.
 #[cfg(windows)]
 pub fn capture_png(webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
     use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use wry::WebViewExtWindows;
 
@@ -61,12 +61,12 @@ pub fn capture_png(webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, Str
     // `fdeleteonrelease = true` hands the backing HGLOBAL's lifetime to the
     // stream, so dropping the stream frees the pixels.
     let stream = match unsafe { CreateStreamOnHGlobal(None, true) } {
-        Ok(s)  => s,
+        Ok(s) => s,
         Err(e) => return done.send(Err(format!("could not allocate a capture buffer: {e}"))),
     };
 
     let core = match unsafe { webview.controller().CoreWebView2() } {
-        Ok(c)  => c,
+        Ok(c) => c,
         Err(e) => return done.send(Err(format!("WebView2 controller unavailable: {e}"))),
     };
 
@@ -75,7 +75,7 @@ pub fn capture_png(webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, Str
     // `webview2-com` turns the callback's raw HRESULT into a `Result` before it
     // reaches us, so `outcome` is already "did the capture succeed".
     let stream_for_handler = stream.clone();
-    let handler_answer     = done.clone();
+    let handler_answer = done.clone();
     let handler = CapturePreviewCompletedHandler::create(Box::new(move |outcome| {
         handler_answer.send(
             outcome
@@ -86,7 +86,11 @@ pub fn capture_png(webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, Str
     }));
 
     if let Err(e) = unsafe {
-        core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+        core.CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            &stream,
+            &handler,
+        )
     } {
         // The handler was never armed, so nothing else will answer this request.
         // Reporting here is what keeps the caller from waiting out its timeout.
@@ -137,12 +141,19 @@ fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Result<Vec<u8>,
     loop {
         let mut read: u32 = 0;
         let hr = unsafe {
-            stream.Read(buf.as_mut_ptr() as *mut std::ffi::c_void, CHUNK as u32, Some(&mut read))
+            stream.Read(
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                CHUNK as u32,
+                Some(&mut read),
+            )
         };
         // S_FALSE means "fewer bytes than asked for", which is normal at the end
         // of the stream — only a genuine failure is an error.
         if hr.is_err() {
-            return Err(format!("could not read the capture buffer: {}", hr.message()));
+            return Err(format!(
+                "could not read the capture buffer: {}",
+                hr.message()
+            ));
         }
         if read == 0 {
             break;
@@ -194,7 +205,11 @@ const JPEG_QUALITY: u8 = 80;
 /// Pure input-to-output: no WebView, no COM, so it is testable everywhere the
 /// crate builds, which is why the whole size policy lives here rather than
 /// being spread across the dispatch path.
-pub fn fit(png: &[u8], opts: &CaptureOptions, scope: CaptureScope) -> Result<CapturedImage, String> {
+pub fn fit(
+    png: &[u8],
+    opts: &CaptureOptions,
+    scope: CaptureScope,
+) -> Result<CapturedImage, String> {
     let (sw, sh) = png_dimensions(png)?;
     let (tw, th) = fit_within(sw, sh, opts.max_width);
 
@@ -203,13 +218,13 @@ pub fn fit(png: &[u8], opts: &CaptureOptions, scope: CaptureScope) -> Result<Cap
     // the same picture — and a re-encode is not guaranteed to be smaller.
     if opts.format == ImageFormat::Png && (tw, th) == (sw, sh) {
         return Ok(CapturedImage {
-            subject:       None,
-            notes:         Vec::new(),
-            format:        ImageFormat::Png,
-            bytes:         png.to_vec(),
-            width:         sw,
-            height:        sh,
-            source_width:  sw,
+            subject: None,
+            notes: Vec::new(),
+            format: ImageFormat::Png,
+            bytes: png.to_vec(),
+            width: sw,
+            height: sh,
+            source_width: sw,
             source_height: sh,
             scope,
         });
@@ -223,18 +238,28 @@ pub fn fit(png: &[u8], opts: &CaptureOptions, scope: CaptureScope) -> Result<Cap
 /// [`element_region`] computes it, and the reported source size is the
 /// region's, since that is what the model is looking at.
 pub fn fit_region(
-    png: &[u8], opts: &CaptureOptions, scope: CaptureScope, region: Region,
+    png: &[u8],
+    opts: &CaptureOptions,
+    scope: CaptureScope,
+    region: Region,
 ) -> Result<CapturedImage, String> {
     let img = decode(png)?;
-    if region.width == 0 || region.height == 0
-        || region.x + region.width > img.width() || region.y + region.height > img.height()
+    if region.width == 0
+        || region.height == 0
+        || region.x + region.width > img.width()
+        || region.y + region.height > img.height()
     {
         return Err(format!(
             "the element's box {region:?} does not lie inside the {}\u{d7}{} capture",
-            img.width(), img.height(),
+            img.width(),
+            img.height(),
         ));
     }
-    fit_decoded(img.crop_imm(region.x, region.y, region.width, region.height), opts, scope)
+    fit_decoded(
+        img.crop_imm(region.x, region.y, region.width, region.height),
+        opts,
+        scope,
+    )
 }
 
 fn decode(png: &[u8]) -> Result<image::DynamicImage, String> {
@@ -243,7 +268,9 @@ fn decode(png: &[u8]) -> Result<image::DynamicImage, String> {
 }
 
 fn fit_decoded(
-    img: image::DynamicImage, opts: &CaptureOptions, scope: CaptureScope,
+    img: image::DynamicImage,
+    opts: &CaptureOptions,
+    scope: CaptureScope,
 ) -> Result<CapturedImage, String> {
     let (sw, sh) = (img.width(), img.height());
     let (tw, th) = fit_within(sw, sh, opts.max_width);
@@ -259,12 +286,12 @@ fn fit_decoded(
 
     let bytes = encode(&img, opts.format)?;
     Ok(CapturedImage {
-        subject:       None,
-        notes:         Vec::new(),
-        format:        opts.format,
-        width:         img.width(),
-        height:        img.height(),
-        source_width:  sw,
+        subject: None,
+        notes: Vec::new(),
+        format: opts.format,
+        width: img.width(),
+        height: img.height(),
+        source_width: sw,
         source_height: sh,
         scope,
         bytes,
@@ -274,9 +301,9 @@ fn fit_decoded(
 /// A rectangle of a capture, in the capture's own pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
-    pub x:      u32,
-    pub y:      u32,
-    pub width:  u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
     pub height: u32,
 }
 
@@ -284,10 +311,10 @@ pub struct Region {
 /// pixels relative to the viewport, and the viewport's own width.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ElementBox {
-    pub x:              f64,
-    pub y:              f64,
-    pub width:          f64,
-    pub height:         f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
     pub viewport_width: f64,
 }
 
@@ -304,7 +331,7 @@ pub fn element_region(b: &ElementBox, png_w: u32, png_h: u32) -> Option<(Region,
         return None;
     }
     let s = f64::from(png_w) / b.viewport_width;
-    let (left, top)     = (b.x * s, b.y * s);
+    let (left, top) = (b.x * s, b.y * s);
     let (right, bottom) = ((b.x + b.width) * s, (b.y + b.height) * s);
     let x0 = left.floor().max(0.0);
     let y0 = top.floor().max(0.0);
@@ -314,9 +341,16 @@ pub fn element_region(b: &ElementBox, png_w: u32, png_h: u32) -> Option<(Region,
         return None;
     }
     // A pixel of slack: sub-pixel layout puts edges a hair past the viewport.
-    let clipped = left < -1.0 || top < -1.0
-        || right > f64::from(png_w) + 1.0 || bottom > f64::from(png_h) + 1.0;
-    let region = Region { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
+    let clipped = left < -1.0
+        || top < -1.0
+        || right > f64::from(png_w) + 1.0
+        || bottom > f64::from(png_h) + 1.0;
+    let region = Region {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    };
     Some((region, clipped))
 }
 
@@ -324,21 +358,27 @@ pub fn element_region(b: &ElementBox, png_w: u32, png_h: u32) -> Option<(Region,
 /// crop it out, size it like any capture, and caption it with `subject`, its
 /// size on the page, and `notes`.
 pub fn fit_element(
-    png: &[u8], opts: &CaptureOptions, b: &ElementBox, subject: String, notes: Vec<String>,
+    png: &[u8],
+    opts: &CaptureOptions,
+    b: &ElementBox,
+    subject: String,
+    notes: Vec<String>,
 ) -> Result<CapturedImage, String> {
     let (w, h) = png_dimensions(png)?;
-    let (region, clipped) = element_region(b, w, h).ok_or_else(|| format!(
-        "{subject} was not inside the captured viewport — it may have moved or been \
+    let (region, clipped) = element_region(b, w, h).ok_or_else(|| {
+        format!(
+            "{subject} was not inside the captured viewport — it may have moved or been \
          hidden between measuring and capturing. Try again."
-    ))?;
+        )
+    })?;
     let scope = CaptureScope::Element {
         clipped,
-        css_width:  b.width.round().max(0.0) as u32,
+        css_width: b.width.round().max(0.0) as u32,
         css_height: b.height.round().max(0.0) as u32,
     };
     let mut image = fit_region(png, opts, scope, region)?;
     image.subject = Some(subject);
-    image.notes   = notes;
+    image.notes = notes;
     Ok(image)
 }
 
@@ -369,7 +409,10 @@ pub fn full_page_target(document_height: u32, viewport_height: u32) -> (u32, Cap
     // the viewport ferrox is already showing.
     let wanted = document_height.max(viewport_height);
     if wanted > MAX_FULL_PAGE_HEIGHT {
-        (MAX_FULL_PAGE_HEIGHT, CaptureScope::FullPageTruncated { document_height })
+        (
+            MAX_FULL_PAGE_HEIGHT,
+            CaptureScope::FullPageTruncated { document_height },
+        )
     } else {
         (wanted, CaptureScope::FullPage)
     }
@@ -448,7 +491,11 @@ mod tests {
     /// A PNG of the requested size, standing in for what `CapturePreview` hands
     /// back. Flat colour, so the file stays small.
     fn png(w: u32, h: u32) -> Vec<u8> {
-        encode_test_png(image::RgbaImage::from_pixel(w, h, image::Rgba([16, 96, 192, 255])))
+        encode_test_png(image::RgbaImage::from_pixel(
+            w,
+            h,
+            image::Rgba([16, 96, 192, 255]),
+        ))
     }
 
     fn encode_test_png(img: image::RgbaImage) -> Vec<u8> {
@@ -460,7 +507,11 @@ mod tests {
     }
 
     fn opts(format: ImageFormat, max_width: Option<u32>) -> CaptureOptions {
-        CaptureOptions { format, max_width, full_page: false }
+        CaptureOptions {
+            format,
+            max_width,
+            full_page: false,
+        }
     }
 
     /// `fit` at the sizing under test, for the ordinary viewport case. The
@@ -473,27 +524,57 @@ mod tests {
     // ── element capture ───────────────────────────────────────────────────────
 
     fn boxed(x: f64, y: f64, width: f64, height: f64) -> ElementBox {
-        ElementBox { x, y, width, height, viewport_width: 1000.0 }
+        ElementBox {
+            x,
+            y,
+            width,
+            height,
+            viewport_width: 1000.0,
+        }
     }
 
     #[test]
     fn an_element_maps_onto_the_capture_at_its_scale() {
         // A 1.5x display: 1000 CSS px across, 1500 captured.
         let (r, clipped) = element_region(&boxed(100.0, 40.0, 200.0, 30.0), 1500, 900).unwrap();
-        assert_eq!(r, Region { x: 150, y: 60, width: 300, height: 45 });
+        assert_eq!(
+            r,
+            Region {
+                x: 150,
+                y: 60,
+                width: 300,
+                height: 45
+            }
+        );
         assert!(!clipped);
     }
 
     #[test]
     fn a_fractional_box_is_rounded_outwards() {
         let (r, _) = element_region(&boxed(10.4, 10.6, 20.2, 5.1), 1000, 800).unwrap();
-        assert_eq!(r, Region { x: 10, y: 10, width: 21, height: 6 });
+        assert_eq!(
+            r,
+            Region {
+                x: 10,
+                y: 10,
+                width: 21,
+                height: 6
+            }
+        );
     }
 
     #[test]
     fn an_element_past_the_viewport_is_clipped_and_says_so() {
         let (r, clipped) = element_region(&boxed(0.0, 500.0, 1000.0, 2000.0), 1000, 800).unwrap();
-        assert_eq!(r, Region { x: 0, y: 500, width: 1000, height: 300 });
+        assert_eq!(
+            r,
+            Region {
+                x: 0,
+                y: 500,
+                width: 1000,
+                height: 300
+            }
+        );
         assert!(clipped);
         // Half a pixel over is layout rounding, not clipping.
         let (_, clipped) = element_region(&boxed(0.0, 0.0, 1000.5, 10.0), 1000, 800).unwrap();
@@ -502,7 +583,10 @@ mod tests {
 
     #[test]
     fn an_element_wholly_outside_the_capture_has_no_region() {
-        assert_eq!(element_region(&boxed(0.0, 900.0, 50.0, 50.0), 1000, 800), None);
+        assert_eq!(
+            element_region(&boxed(0.0, 900.0, 50.0, 50.0), 1000, 800),
+            None
+        );
         assert_eq!(element_region(&boxed(0.0, 0.0, 0.0, 10.0), 1000, 800), None);
         let mut b = boxed(0.0, 0.0, 10.0, 10.0);
         b.viewport_width = 0.0;
@@ -511,15 +595,35 @@ mod tests {
 
     #[test]
     fn a_region_is_cropped_out_and_reported_at_its_own_size() {
-        let scope = CaptureScope::Element { clipped: false, css_width: 300, css_height: 100 };
-        let region = Region { x: 50, y: 20, width: 300, height: 100 };
+        let scope = CaptureScope::Element {
+            clipped: false,
+            css_width: 300,
+            css_height: 100,
+        };
+        let region = Region {
+            x: 50,
+            y: 20,
+            width: 300,
+            height: 100,
+        };
         let out = fit_region(&png(800, 600), &opts(ImageFormat::Png, None), scope, region).unwrap();
         assert_eq!((out.width, out.height), (300, 100));
         assert_eq!((out.source_width, out.source_height), (300, 100));
         assert_eq!(out.scope, scope);
 
-        let outside = Region { x: 700, y: 0, width: 300, height: 100 };
-        assert!(fit_region(&png(800, 600), &opts(ImageFormat::Png, None), scope, outside).is_err());
+        let outside = Region {
+            x: 700,
+            y: 0,
+            width: 300,
+            height: 100,
+        };
+        assert!(fit_region(
+            &png(800, 600),
+            &opts(ImageFormat::Png, None),
+            scope,
+            outside
+        )
+        .is_err());
     }
 
     // ── fit_within ────────────────────────────────────────────────────────────
@@ -558,7 +662,10 @@ mod tests {
 
         let ratio_in = 1280.0 / 8000.0;
         let ratio_out = f64::from(w) / f64::from(h);
-        assert!((ratio_in - ratio_out).abs() < 0.01, "aspect ratio drifted: {w}x{h}");
+        assert!(
+            (ratio_in - ratio_out).abs() < 0.01,
+            "aspect ratio drifted: {w}x{h}"
+        );
     }
 
     #[test]
@@ -612,7 +719,10 @@ mod tests {
         assert_eq!((out.source_width, out.source_height), (800, 600));
         assert!(out.was_downscaled());
         // Really re-encoded at the new size, not just relabelled.
-        assert_eq!(png_dimensions(&out.bytes).expect("re-encoded PNG"), (out.width, out.height));
+        assert_eq!(
+            png_dimensions(&out.bytes).expect("re-encoded PNG"),
+            (out.width, out.height)
+        );
     }
 
     /// JPEG's whole case is image-heavy pages, and this pins down that it wins
@@ -645,7 +755,11 @@ mod tests {
     /// the flatten to RGB in `encode` is load-bearing rather than tidy.
     #[test]
     fn jpeg_encoding_survives_an_image_with_an_alpha_channel() {
-        let source = encode_test_png(image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 0])));
+        let source = encode_test_png(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([255, 0, 0, 0]),
+        ));
         let out = fit_viewport(&source, &opts(ImageFormat::Jpeg, None)).expect("fit");
         assert!(!out.bytes.is_empty());
     }
@@ -654,13 +768,23 @@ mod tests {
     /// determined through to the caption untouched, on both of its paths.
     #[test]
     fn the_scope_survives_both_the_fast_path_and_a_re_encode() {
-        let truncated = CaptureScope::FullPageTruncated { document_height: 12_000 };
+        let truncated = CaptureScope::FullPageTruncated {
+            document_height: 12_000,
+        };
 
         // Fast path — bytes passed straight through.
-        let out = fit(&png(400, 300), &opts(ImageFormat::Png, None), CaptureScope::FullPage)
-            .expect("fit");
+        let out = fit(
+            &png(400, 300),
+            &opts(ImageFormat::Png, None),
+            CaptureScope::FullPage,
+        )
+        .expect("fit");
         assert_eq!(out.scope, CaptureScope::FullPage);
-        assert!(out.describe().contains("full page"), "got {}", out.describe());
+        assert!(
+            out.describe().contains("full page"),
+            "got {}",
+            out.describe()
+        );
 
         // Re-encode path — a different branch builds the CapturedImage.
         let out = fit(&png(1280, 4096), &opts(ImageFormat::Jpeg, None), truncated).expect("fit");
@@ -680,7 +804,7 @@ mod tests {
     #[test]
     fn a_page_shorter_than_the_viewport_does_not_shrink_the_webview() {
         assert_eq!(full_page_target(200, 704), (704, CaptureScope::FullPage));
-        assert_eq!(full_page_target(0, 704),   (704, CaptureScope::FullPage));
+        assert_eq!(full_page_target(0, 704), (704, CaptureScope::FullPage));
     }
 
     /// The case this clamp exists for: an infinite-scroll feed reporting a
@@ -690,7 +814,12 @@ mod tests {
     fn an_endless_page_is_capped_and_the_cap_is_reported_not_hidden() {
         let (h, scope) = full_page_target(50_000, 704);
         assert_eq!(h, MAX_FULL_PAGE_HEIGHT);
-        assert_eq!(scope, CaptureScope::FullPageTruncated { document_height: 50_000 });
+        assert_eq!(
+            scope,
+            CaptureScope::FullPageTruncated {
+                document_height: 50_000
+            }
+        );
     }
 
     /// Exactly at the cap is still the whole page — off-by-one here would label
@@ -710,13 +839,16 @@ mod tests {
     #[test]
     fn a_capture_at_the_cap_is_still_wide_enough_to_read_as_a_layout() {
         let (w, h) = fit_within(1280, MAX_FULL_PAGE_HEIGHT, None);
-        assert!(w >= 400, "a full-page capture at the cap arrives {w}x{h} — too narrow to use");
+        assert!(
+            w >= 400,
+            "a full-page capture at the cap arrives {w}x{h} — too narrow to use"
+        );
     }
 
     #[test]
     fn bytes_that_are_not_a_png_are_reported_rather_than_panicking() {
-        let err =
-            fit_viewport(b"definitely not a PNG", &opts(ImageFormat::Png, None)).expect_err("should fail");
+        let err = fit_viewport(b"definitely not a PNG", &opts(ImageFormat::Png, None))
+            .expect_err("should fail");
         assert!(err.contains("capture"), "got {err}");
     }
 }

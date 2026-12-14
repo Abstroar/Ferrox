@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio_stream::StreamExt;
 
-const API_URL:  &str = "https://api.anthropic.com/v1/messages";
-const MODEL:    &str = "claude-sonnet-4-5";
-const VERSION:  &str = "2023-06-01";
+const API_URL: &str = "https://api.anthropic.com/v1/messages";
+const MODEL: &str = "claude-sonnet-4-5";
+const VERSION: &str = "2023-06-01";
 
 /// Time allowed to establish the connection to the API.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,16 +30,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Serialize)]
 struct Request<'a> {
-    model:      &'a str,
+    model: &'a str,
     max_tokens: u32,
-    system:     &'a str,
-    messages:   Vec<Message<'a>>,
-    stream:     bool,
+    system: &'a str,
+    messages: Vec<Message<'a>>,
+    stream: bool,
 }
 
 #[derive(Serialize)]
 struct Message<'a> {
-    role:    &'a str,
+    role: &'a str,
     content: &'a str,
 }
 
@@ -58,7 +58,7 @@ struct ContentBlock {
 // ── Client ────────────────────────────────────────────────────────────────────
 
 pub struct AiClient {
-    http:    reqwest::Client,
+    http: reqwest::Client,
     api_key: String,
 }
 
@@ -86,15 +86,17 @@ impl AiClient {
             );
         }
 
-        Ok(Self { http: builder.build()?, api_key: api_key.into() })
+        Ok(Self {
+            http: builder.build()?,
+            api_key: api_key.into(),
+        })
     }
 
     /// Create a new client. Reads ANTHROPIC_API_KEY from the environment.
     pub fn from_env(proxy: Option<&str>) -> Result<Self> {
-        let api_key = std::env::var("ANTHROPIC_API_KEY")
-            .map_err(|_| anyhow::anyhow!(
-                "ANTHROPIC_API_KEY not set. Export it before running ferrox."
-            ))?;
+        let api_key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
+            anyhow::anyhow!("ANTHROPIC_API_KEY not set. Export it before running ferrox.")
+        })?;
 
         Self::new(api_key, proxy)
     }
@@ -108,33 +110,38 @@ impl AiClient {
     pub async fn ask(&self, page_context: &str, question: &str) -> Result<String> {
         let system = system_prompt(page_context);
         let body = Request {
-            model:      MODEL,
+            model: MODEL,
             max_tokens: 1024,
-            system:     &system,
-            messages:   vec![Message { role: "user", content: question }],
-            stream:     false,
+            system: &system,
+            messages: vec![Message {
+                role: "user",
+                content: question,
+            }],
+            stream: false,
         };
 
         tracing::debug!("sending request to Claude API");
 
-        let resp = self.http
+        let resp = self
+            .http
             .post(API_URL)
-            .header("x-api-key",         &self.api_key)
-            .header("anthropic-version",  VERSION)
-            .header("content-type",       "application/json")
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", VERSION)
+            .header("content-type", "application/json")
             .json(&body)
             .send()
             .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body   = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.unwrap_or_default();
             bail!("Claude API error {status}: {body}");
         }
 
         let api_resp: ApiResponse = resp.json().await?;
 
-        let text = api_resp.content
+        let text = api_resp
+            .content
             .into_iter()
             .filter(|b| b.kind == "text")
             .filter_map(|b| b.text)
@@ -149,32 +156,36 @@ impl AiClient {
     pub async fn ask_stream(
         &self,
         page_context: &str,
-        question:     &str,
+        question: &str,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<()> {
         let system = system_prompt(page_context);
         let body = Request {
-            model:      MODEL,
+            model: MODEL,
             max_tokens: 1024,
-            system:     &system,
-            messages:   vec![Message { role: "user", content: question }],
-            stream:     true,
+            system: &system,
+            messages: vec![Message {
+                role: "user",
+                content: question,
+            }],
+            stream: true,
         };
 
         tracing::debug!("sending streaming request to Claude API");
 
-        let resp = self.http
+        let resp = self
+            .http
             .post(API_URL)
-            .header("x-api-key",         &self.api_key)
-            .header("anthropic-version",  VERSION)
-            .header("content-type",       "application/json")
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", VERSION)
+            .header("content-type", "application/json")
             .json(&body)
             .send()
             .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body   = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.unwrap_or_default();
             bail!("Claude API error {status}: {body}");
         }
 
@@ -186,9 +197,9 @@ impl AiClient {
             for data in parser.push(&chunk) {
                 match parse_event(&data) {
                     Some(SseEvent::Delta(text)) => on_chunk(&text),
-                    Some(SseEvent::Stop)        => return Ok(()),
-                    Some(SseEvent::Error(msg))  => bail!("Claude API stream error: {msg}"),
-                    None                        => {}
+                    Some(SseEvent::Stop) => return Ok(()),
+                    Some(SseEvent::Error(msg)) => bail!("Claude API stream error: {msg}"),
+                    None => {}
                 }
             }
         }
@@ -219,10 +230,10 @@ impl SseParser {
     fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(chunk);
 
-        let mut out   = Vec::new();
+        let mut out = Vec::new();
         let mut start = 0;
         while let Some(nl) = self.buf[start..].iter().position(|b| *b == b'\n') {
-            let end  = start + nl;
+            let end = start + nl;
             let line = String::from_utf8_lossy(&self.buf[start..end]);
             let line = line.trim_end_matches('\r');
             if let Some(rest) = line.strip_prefix("data:") {
@@ -256,7 +267,9 @@ fn parse_event(data: &str) -> Option<SseEvent> {
             .and_then(|t| t.as_str())
             .map(|t| SseEvent::Delta(t.to_string())),
         Some("error") => Some(SseEvent::Error(
-            event.pointer("/error/message").and_then(|m| m.as_str())
+            event
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
                 .unwrap_or("unknown streaming error")
                 .to_string(),
         )),
@@ -272,7 +285,8 @@ const MAX_CONTEXT_BYTES: usize = 8000;
 /// Build the system prompt, optionally injecting truncated page context.
 fn system_prompt(page_context: &str) -> String {
     if page_context.is_empty() {
-        "You are a helpful browser assistant. Answer the user's questions clearly and concisely.".to_string()
+        "You are a helpful browser assistant. Answer the user's questions clearly and concisely."
+            .to_string()
     } else {
         format!(
             "You are a helpful browser assistant. The user is reading a web page.\n\
@@ -344,7 +358,7 @@ mod tests {
     /// resulting deltas — the same path `ask_stream` takes.
     fn deltas(chunks: &[&[u8]]) -> Vec<String> {
         let mut parser = SseParser::new();
-        let mut out    = Vec::new();
+        let mut out = Vec::new();
         for chunk in chunks {
             for data in parser.push(chunk) {
                 if let Some(SseEvent::Delta(text)) = parse_event(&data) {
@@ -373,7 +387,7 @@ mod tests {
 
     #[test]
     fn holds_a_line_split_across_chunks() {
-        let body  = delta_line("split");
+        let body = delta_line("split");
         let (a, b) = body.split_at(body.len() / 2);
         // The first half completes nothing; the delta only appears once the
         // newline arrives in the second.
@@ -394,11 +408,14 @@ mod tests {
     #[test]
     fn survives_a_split_inside_a_utf8_sequence() {
         // "🦀" is four bytes; cutting inside it must not produce U+FFFD.
-        let body  = delta_line("héllo 🦀");
+        let body = delta_line("héllo 🦀");
         let bytes = body.as_bytes();
-        let crab  = body.find('🦀').expect("emoji present");
-        let (a, b) = bytes.split_at(crab + 2);   // mid-emoji
-        assert!(std::str::from_utf8(a).is_err(), "the cut really is mid-character");
+        let crab = body.find('🦀').expect("emoji present");
+        let (a, b) = bytes.split_at(crab + 2); // mid-emoji
+        assert!(
+            std::str::from_utf8(a).is_err(),
+            "the cut really is mid-character"
+        );
         assert_eq!(deltas(&[a, b]), vec!["héllo 🦀"]);
     }
 
@@ -414,21 +431,29 @@ mod tests {
     #[test]
     fn accepts_data_without_a_leading_space() {
         let mut parser = SseParser::new();
-        assert_eq!(parser.push(b"data:{\"type\":\"message_stop\"}\n"),
-                   vec!["{\"type\":\"message_stop\"}"]);
+        assert_eq!(
+            parser.push(b"data:{\"type\":\"message_stop\"}\n"),
+            vec!["{\"type\":\"message_stop\"}"]
+        );
     }
 
     #[test]
     fn ignores_events_that_are_not_json_or_not_interesting() {
         assert_eq!(parse_event("[DONE]"), None);
         assert_eq!(parse_event(r#"{"type":"ping"}"#), None);
-        assert_eq!(parse_event(r#"{"type":"content_block_delta","delta":{}}"#), None);
+        assert_eq!(
+            parse_event(r#"{"type":"content_block_delta","delta":{}}"#),
+            None
+        );
     }
 
     #[test]
     fn reports_a_stream_error() {
         let data = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
-        assert_eq!(parse_event(data), Some(SseEvent::Error("Overloaded".into())));
+        assert_eq!(
+            parse_event(data),
+            Some(SseEvent::Error("Overloaded".into()))
+        );
     }
 
     #[test]
@@ -452,7 +477,7 @@ mod tests {
     #[ignore]
     async fn ask_simple_question() {
         let client = AiClient::from_env(None).unwrap();
-        let reply  = client.ask("", "Say 'hello' in one word.").await.unwrap();
+        let reply = client.ask("", "Say 'hello' in one word.").await.unwrap();
         assert!(!reply.is_empty());
         println!("Claude said: {reply}");
     }

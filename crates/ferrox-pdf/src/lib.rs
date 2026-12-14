@@ -16,7 +16,7 @@ use anyhow::Result;
 
 /// A loaded PDF document.
 pub struct PdfDocument {
-    inner:     lopdf::Document,
+    inner: lopdf::Document,
     raw_bytes: Vec<u8>,
 }
 
@@ -24,13 +24,13 @@ pub struct PdfDocument {
 #[derive(Debug, Clone)]
 pub struct PdfPage {
     pub page_number: u32,
-    pub text:        String,
+    pub text: String,
 }
 
 impl PdfDocument {
     /// Load a PDF from bytes (e.g. from ferrox-net's FetchResponse).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let inner     = lopdf::Document::load_mem(bytes)?;
+        let inner = lopdf::Document::load_mem(bytes)?;
         let raw_bytes = bytes.to_vec();
         Ok(Self { inner, raw_bytes })
     }
@@ -47,9 +47,7 @@ impl PdfDocument {
         let mut result = Vec::new();
 
         for (i, (page_num, _)) in pages.iter().enumerate() {
-            let text = self.inner
-                .extract_text(&[*page_num])
-                .unwrap_or_default();
+            let text = self.inner.extract_text(&[*page_num]).unwrap_or_default();
 
             result.push(PdfPage {
                 page_number: (i + 1) as u32,
@@ -77,7 +75,7 @@ impl PdfDocument {
 
 /// A rendered PDF page as raw RGBA pixels.
 pub struct RenderedPage {
-    pub width:  u32,
+    pub width: u32,
     pub height: u32,
     /// Row-major RGBA bytes, `width * height * 4` bytes.
     pub pixels: Vec<u8>,
@@ -98,15 +96,14 @@ impl PdfDocument {
 
             // Load pdfium from the shared library next to the binary.
             let pdfium = Pdfium::new(
-                Pdfium::bind_to_library(
-                    Pdfium::pdfium_platform_library_name_at_path("./")
-                ).or_else(|_| Pdfium::bind_to_system_library())?
+                Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./"))
+                    .or_else(|_| Pdfium::bind_to_system_library())?,
             );
 
             let doc = pdfium.load_pdf_from_bytes(&self.raw_bytes, None)?;
 
             let page = doc.pages().get(_page_index as u16)?;
-            let w = (page.width().value  * _scale) as u32;
+            let w = (page.width().value * _scale) as u32;
             let h = (page.height().value * _scale) as u32;
 
             let config = PdfRenderConfig::new()
@@ -119,7 +116,11 @@ impl PdfDocument {
             let rgba = image::DynamicImage::from(dynamic).to_rgba8();
             let pixels = rgba.into_raw();
 
-            return Ok(RenderedPage { width: w, height: h, pixels });
+            return Ok(RenderedPage {
+                width: w,
+                height: h,
+                pixels,
+            });
         }
 
         #[allow(unreachable_code)]
