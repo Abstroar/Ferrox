@@ -60,9 +60,6 @@ to load has no signal but to keep asking.
 - **PDF text** — decide `ferrox-pdf`'s fate (see
   [modules/ferrox-pdf.md](modules/ferrox-pdf.md)). Right now asking Claude about
   an open PDF silently sends no context at all.
-- Multi-turn sidebar conversations; today every question is single-turn with no
-  memory
-- Per-profile model selection; `claude-sonnet-4-5` is hardcoded
 
 ---
 
@@ -194,6 +191,10 @@ For context on how the current shape came about.
   way a reader mode picks it. The sidebar sends the main content, title and
   URL, cut to ~8,000 *estimated* tokens at a paragraph or sentence, and tells
   the model when it was cut.
+- **Sidebar conversations and a model per profile.** Follow-ups carry the tab's
+  earlier turns; a picker chooses the model (Claude Opus 5.5 by default) and
+  saves it as `ai.model`; `max_tokens` is sized for models that think; cut-off
+  and declined answers say so.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

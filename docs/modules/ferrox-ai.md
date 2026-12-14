@@ -16,18 +16,30 @@ impl AiClient {
     pub fn new(api_key: impl Into<String>, proxy: Option<&str>) -> Result<Self>;
     pub fn from_env(proxy: Option<&str>) -> Result<Self>;   // reads ANTHROPIC_API_KEY
 
-    pub async fn ask(&self, page: Option<&PageContext>, question: &str) -> Result<String>;
+    pub async fn ask(&self, question: &Question<'_>) -> Result<(String, Ending)>;
 
     pub async fn ask_stream(
         &self,
-        page:     Option<&PageContext>,
-        question: &str,
+        question: &Question<'_>,
         on_chunk: impl FnMut(&str),
-    ) -> Result<()>;
+    ) -> Result<Ending>;
 }
+
+pub struct Question<'a> {
+    pub model: &'a str,                  // e.g. DEFAULT_MODEL
+    pub page: Option<&'a PageContext>,
+    pub history: &'a [Turn],             // earlier turns, oldest first
+    pub text: &'a str,
+}
+pub struct Turn { pub question: String, pub answer: String }
+pub enum Ending { Complete, MaxTokens, Refused }
 
 pub struct PageContext { pub title: String, pub url: String, pub text: String, pub main_only: bool }
 
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+pub const MODELS: &[(&str, &str)];       // (id, display name), for the picker
+pub fn model_name(model: &str) -> &str;
+pub const MAX_HISTORY_TURNS: usize = 20;
 pub const MAX_CONTEXT_TOKENS: usize = 8_000;
 pub fn estimate_tokens(s: &str) -> usize;
 ```
@@ -50,9 +62,10 @@ unreachable from a running browser. See
 | Setting | Value | Where |
 |---|---|---|
 | Endpoint | `https://api.anthropic.com/v1/messages` | `API_URL` |
-| Model | `claude-sonnet-4-5` | `MODEL` |
+| Model | per profile, default `claude-opus-5-5` | `Question::model`, `DEFAULT_MODEL`, `MODELS` |
 | API version | `2023-06-01` | `VERSION` |
-| Max tokens | 1024 | per request |
+| Max tokens | 16,000 (thinking shares it) | `MAX_TOKENS` |
+| History | last 20 turns | `MAX_HISTORY_TURNS` |
 | Context cap | 8,000 estimated tokens | `MAX_CONTEXT_TOKENS` |
 | Connect timeout | 10 s | `CONNECT_TIMEOUT` |
 | Read timeout | 60 s | `READ_TIMEOUT` |
@@ -62,8 +75,15 @@ answer legitimately takes minutes, and a cap on the whole request would truncate
 it. It bounds the gap between two reads, so a stalled connection fails instead of
 leaving the sidebar spinner turning forever.
 
-The model is **hardcoded**. Per-profile model selection is a long-standing
-roadmap item; `ProfileConfig` has no field for it today.
+The model is the caller's choice per question. The shell passes the
+profile's `ai.model`, falling back to `DEFAULT_MODEL`; `MODELS` is the list
+the sidebar's picker offers, and `model_name` gives a display name for one.
+Nothing checks an id against that list — a model the API rejects fails with
+the API's error, shown in the sidebar.
+
+`max_tokens` is 16,000 rather than an answer-sized number because current
+models think before they answer and the thinking is counted against the same
+cap. Requests send no `thinking` field, so each model runs its default.
 
 ## Streaming
 
@@ -116,8 +136,20 @@ answer may be in the missing part.
 
 ## Conversation state
 
-There is none. Every question is a fresh single-turn request; the model has no
-memory of the previous answer in the same sidebar. Multi-turn chat is roadmapped.
+Held by the caller. `Question::history` is the conversation's earlier
+`Turn { question, answer }` pairs, sent as alternating `user` / `assistant`
+messages before the new question; only the last `MAX_HISTORY_TURNS` go.
+
+History is plain text on purpose. No thinking block is kept or replayed, so
+nothing in it is bound to an earlier request: dropping the oldest turns, or a
+system prompt that changes because the user moved to another page, leaves the
+conversation valid. The shell keeps one conversation per tab and leaves out
+turns that failed.
+
+`ask_stream` returns an `Ending`: `Complete`, `MaxTokens` or `Refused`, read
+from `message_delta`'s `stop_reason`. A cut-off or declined answer is still
+`Ok` — what streamed is worth showing — and `Ending::notice()` is the line the
+sidebar appends to say what happened.
 
 ## Error handling
 
@@ -128,7 +160,7 @@ the sidebar via `AiStreamEvent::Error`.
 
 ## Testing
 
-Twenty-one offline unit tests, plus one `#[ignore]`d test that hits the real API
+Twenty-seven offline unit tests, plus one `#[ignore]`d test that hits the real API
 (`cargo test -p ferrox-ai -- --ignored`, requires `ANTHROPIC_API_KEY`).
 
 Five cover truncation boundaries and system-prompt construction. The other ten

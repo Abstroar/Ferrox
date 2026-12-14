@@ -111,6 +111,18 @@ pub struct NetworkConfig {
     pub proxy: Option<String>,
 }
 
+// ── AI ────────────────────────────────────────────────────────────────────────
+
+/// Per-profile settings for the AI sidebar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConfig {
+    /// The Claude model id the sidebar asks, e.g. `"claude-sonnet-5-5"`.
+    /// Unset means the shell's default. Not checked against a list: any id
+    /// the API accepts works, and one it rejects fails with the API's error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
 // ── Startup ───────────────────────────────────────────────────────────────────
 
 /// Behaviour when the profile is first opened.
@@ -164,6 +176,10 @@ pub struct ProfileConfig {
     /// Startup behaviour.
     #[serde(default)]
     pub startup: StartupConfig,
+
+    /// AI sidebar settings.
+    #[serde(default)]
+    pub ai: AiConfig,
 }
 
 impl ProfileConfig {
@@ -175,6 +191,7 @@ impl ProfileConfig {
             theme: ThemeConfig::default(),
             network: NetworkConfig::default(),
             startup: StartupConfig::default(),
+            ai: AiConfig::default(),
         }
     }
 }
@@ -473,5 +490,24 @@ mod tests {
         "#;
         let cfg2: ProfileConfig = toml::from_str(toml_proxy).unwrap();
         assert_eq!(cfg2.network.proxy.as_deref(), Some("http://proxy:8080"));
+    }
+
+    #[test]
+    fn ai_model_round_trips_and_is_optional() {
+        let mut cfg = ProfileConfig::new("work");
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(
+            !text.contains("model"),
+            "unset model is not written: {text}"
+        );
+
+        cfg.ai.model = Some("claude-sonnet-5-5".into());
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: ProfileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.ai.model.as_deref(), Some("claude-sonnet-5-5"));
+
+        // A config written before the field existed still loads.
+        let old: ProfileConfig = toml::from_str("name = \"old\"\n").unwrap();
+        assert_eq!(old.ai, AiConfig::default());
     }
 }

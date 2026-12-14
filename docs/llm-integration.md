@@ -496,8 +496,12 @@ Toggled with the **AI** toolbar button, per tab. Two panes, AI and Bookmarks.
 
 The flow is two-stage because page text extraction is itself async — see
 [architecture.md](architecture.md#2-ai-sidebar--browser-asks-the-model). The
-model is `claude-sonnet-4-5`, hardcoded at `crates/ferrox-ai/src/lib.rs:18`,
-with `max_tokens: 1024`.
+model is chosen **per profile** from a picker at the top of the pane — Claude
+Opus 5.5 (`claude-opus-5-5`, the default), Sonnet 5.5, Haiku 5.5 or Fable 5.2
+(`ferrox_ai::MODELS`) — and saved as `ai.model` in the profile's
+`config.toml`, where any other model id can also be written by hand.
+`max_tokens` is 16,000: current models think before answering and the thinking
+counts against the cap, so the old 1,024 cut most answers short.
 
 The sidebar sends the page's **main content** (`content.js` with
 `scope: "main"` — see [Page text](#page-text)) with its title and URL. It is cut
@@ -507,8 +511,14 @@ model when the page was cut and roughly how much it is missing. Tokens are
 estimated, not counted: about four ASCII characters a token, two for accented
 Latin, Greek or Cyrillic, one for CJK — deliberately on the high side.
 
-Each question is a **fresh, single-turn request**. There is no conversation
-history — asking a follow-up gives the model no memory of the previous answer.
+**Each tab keeps a conversation.** A follow-up is sent with the earlier
+questions and answers — the last 20 turns (`MAX_HISTORY_TURNS`) — as plain
+text, and with the page as it is *now*, so moving to another page and asking
+again talks about the new page with the earlier answers still in view.
+**New chat** forgets the tab's conversation. Answers that failed, or that the
+model declined, are shown but never sent back. An answer cut off at the
+length limit or declined ends with a line saying so rather than stopping
+silently.
 
 ### API keys
 

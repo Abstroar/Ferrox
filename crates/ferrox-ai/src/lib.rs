@@ -16,8 +16,39 @@ use std::time::Duration;
 use tokio_stream::StreamExt;
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
-const MODEL: &str = "claude-sonnet-4-5";
 const VERSION: &str = "2023-06-01";
+
+/// The model used when a profile names none.
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+/// The models the sidebar offers, as `(id, display name)`, default first. A
+/// profile's `config.toml` may name any other model id; these are only the
+/// choices in the picker.
+pub const MODELS: &[(&str, &str)] = &[
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("claude-fable-5-2", "Claude Fable 5.2"),
+];
+
+/// The display name of `model`, or the id itself for one not in [`MODELS`].
+pub fn model_name(model: &str) -> &str {
+    MODELS
+        .iter()
+        .find(|(id, _)| *id == model)
+        .map_or(model, |(_, name)| name)
+}
+
+/// Output cap per answer. Current models think before answering, and the
+/// thinking counts against this cap, so it is set well above any answer's
+/// length: a 1,024 cap, as it once was, cuts most answers short. Streaming
+/// means a long answer costs no timeout.
+const MAX_TOKENS: u32 = 16_000;
+
+/// Most earlier turns sent with a question. Each one is resent in full with
+/// every question, so a long conversation's cost grows with it; older turns
+/// are dropped from the front, which leaves the rest a valid conversation.
+pub const MAX_HISTORY_TURNS: usize = 20;
 
 /// Time allowed to establish the connection to the API.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +77,81 @@ struct Message<'a> {
 #[derive(Deserialize, Debug)]
 struct ApiResponse {
     content: Vec<ContentBlock>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+/// One earlier exchange in a sidebar conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub question: String,
+    pub answer: String,
+}
+
+/// A question to ask: which model, about which page, after which turns.
+#[derive(Debug, Clone, Copy)]
+pub struct Question<'a> {
+    pub model: &'a str,
+    pub page: Option<&'a PageContext>,
+    /// Earlier turns of this conversation, oldest first. Only the last
+    /// [`MAX_HISTORY_TURNS`] are sent.
+    pub history: &'a [Turn],
+    pub text: &'a str,
+}
+
+/// How an answer ended, when it ended other than by finishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The answer is complete.
+    Complete,
+    /// The answer hit [`MAX_TOKENS`] and was cut off.
+    MaxTokens,
+    /// The model declined to answer (`stop_reason: "refusal"`).
+    Refused,
+}
+
+impl Ending {
+    fn from_stop_reason(reason: Option<&str>) -> Self {
+        match reason {
+            Some("max_tokens") => Self::MaxTokens,
+            Some("refusal") => Self::Refused,
+            _ => Self::Complete,
+        }
+    }
+
+    /// A line to show after the answer, for an answer that did not finish.
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Complete => None,
+            Self::MaxTokens => Some("[The answer reached the length limit and was cut off.]"),
+            Self::Refused => Some("[Claude declined to answer this request.]"),
+        }
+    }
+}
+
+/// The `messages` array: the last [`MAX_HISTORY_TURNS`] turns as alternating
+/// user and assistant text, then the question. Plain text only — no thinking
+/// blocks are kept or replayed — so dropping old turns from the front, or a
+/// system prompt that changes as the user moves between pages, never makes
+/// the history invalid.
+fn build_messages<'a>(history: &'a [Turn], question: &'a str) -> Vec<Message<'a>> {
+    let start = history.len().saturating_sub(MAX_HISTORY_TURNS);
+    let mut messages = Vec::with_capacity((history.len() - start) * 2 + 1);
+    for turn in &history[start..] {
+        messages.push(Message {
+            role: "user",
+            content: &turn.question,
+        });
+        messages.push(Message {
+            role: "assistant",
+            content: &turn.answer,
+        });
+    }
+    messages.push(Message {
+        role: "user",
+        content: question,
+    });
+    messages
 }
 
 #[derive(Deserialize, Debug)]
@@ -104,16 +210,13 @@ impl AiClient {
     /// Ask Claude a question, optionally about a page.
     ///
     /// Returns the assistant's reply as a plain string.
-    pub async fn ask(&self, page: Option<&PageContext>, question: &str) -> Result<String> {
-        let system = system_prompt(page);
+    pub async fn ask(&self, question: &Question<'_>) -> Result<(String, Ending)> {
+        let system = system_prompt(question.page);
         let body = Request {
-            model: MODEL,
-            max_tokens: 1024,
+            model: question.model,
+            max_tokens: MAX_TOKENS,
             system: &system,
-            messages: vec![Message {
-                role: "user",
-                content: question,
-            }],
+            messages: build_messages(question.history, question.text),
             stream: false,
         };
 
@@ -136,6 +239,7 @@ impl AiClient {
         }
 
         let api_resp: ApiResponse = resp.json().await?;
+        let ending = Ending::from_stop_reason(api_resp.stop_reason.as_deref());
 
         let text = api_resp
             .content
@@ -145,26 +249,25 @@ impl AiClient {
             .collect::<Vec<_>>()
             .join("");
 
-        Ok(text)
+        Ok((text, ending))
     }
 
     /// Ask Claude a question via SSE streaming. `on_chunk` is invoked with each
     /// incremental text delta as it arrives from the API.
+    ///
+    /// Returns how the answer ended: a cut-off or refused answer is still
+    /// `Ok`, because what streamed before it is worth showing.
     pub async fn ask_stream(
         &self,
-        page: Option<&PageContext>,
-        question: &str,
+        question: &Question<'_>,
         mut on_chunk: impl FnMut(&str),
-    ) -> Result<()> {
-        let system = system_prompt(page);
+    ) -> Result<Ending> {
+        let system = system_prompt(question.page);
         let body = Request {
-            model: MODEL,
-            max_tokens: 1024,
+            model: question.model,
+            max_tokens: MAX_TOKENS,
             system: &system,
-            messages: vec![Message {
-                role: "user",
-                content: question,
-            }],
+            messages: build_messages(question.history, question.text),
             stream: true,
         };
 
@@ -188,20 +291,24 @@ impl AiClient {
 
         let mut stream = resp.bytes_stream();
         let mut parser = SseParser::new();
+        let mut ending = Ending::Complete;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             for data in parser.push(&chunk) {
                 match parse_event(&data) {
                     Some(SseEvent::Delta(text)) => on_chunk(&text),
-                    Some(SseEvent::Stop) => return Ok(()),
+                    Some(SseEvent::StopReason(reason)) => {
+                        ending = Ending::from_stop_reason(Some(&reason));
+                    }
+                    Some(SseEvent::Stop) => return Ok(ending),
                     Some(SseEvent::Error(msg)) => bail!("Claude API stream error: {msg}"),
                     None => {}
                 }
             }
         }
 
-        Ok(())
+        Ok(ending)
     }
 }
 
@@ -250,6 +357,8 @@ enum SseEvent {
     Delta(String),
     /// The API reported an error mid-stream.
     Error(String),
+    /// Why the message stopped (`message_delta`'s `delta.stop_reason`).
+    StopReason(String),
     /// The message is complete.
     Stop,
 }
@@ -270,6 +379,10 @@ fn parse_event(data: &str) -> Option<SseEvent> {
                 .unwrap_or("unknown streaming error")
                 .to_string(),
         )),
+        Some("message_delta") => event
+            .pointer("/delta/stop_reason")
+            .and_then(|r| r.as_str())
+            .map(|r| SseEvent::StopReason(r.to_string())),
         Some("message_stop") => Some(SseEvent::Stop),
         _ => None,
     }
@@ -490,6 +603,94 @@ mod tests {
         assert!(prompt.contains("browser assistant"));
     }
 
+    // ── Conversation ──────────────────────────────────────────────────────────
+
+    fn turn(q: &str, a: &str) -> Turn {
+        Turn {
+            question: q.into(),
+            answer: a.into(),
+        }
+    }
+
+    #[test]
+    fn a_first_question_is_one_user_message() {
+        let m = build_messages(&[], "hi");
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].role, m[0].content), ("user", "hi"));
+    }
+
+    #[test]
+    fn history_alternates_and_ends_with_the_question() {
+        let history = [turn("q1", "a1"), turn("q2", "a2")];
+        let m = build_messages(&history, "q3");
+        let shape: Vec<_> = m.iter().map(|m| (m.role, m.content)).collect();
+        assert_eq!(
+            shape,
+            [
+                ("user", "q1"),
+                ("assistant", "a1"),
+                ("user", "q2"),
+                ("assistant", "a2"),
+                ("user", "q3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_latest_turns_are_sent() {
+        let history: Vec<_> = (0..MAX_HISTORY_TURNS + 5)
+            .map(|i| turn(&format!("q{i}"), &format!("a{i}")))
+            .collect();
+        let m = build_messages(&history, "now");
+        assert_eq!(m.len(), MAX_HISTORY_TURNS * 2 + 1);
+        assert_eq!(m[0].content, "q5", "the oldest turns go first");
+        assert_eq!(m[0].role, "user");
+    }
+
+    #[test]
+    fn the_request_serialises_model_history_and_limit() {
+        let history = [turn("q1", "a1")];
+        let body = Request {
+            model: "claude-haiku-5-5",
+            max_tokens: MAX_TOKENS,
+            system: "s",
+            messages: build_messages(&history, "q2"),
+            stream: true,
+        };
+        let v = serde_json::to_value(&body).expect("serialise");
+        assert_eq!(v["model"], "claude-haiku-5-5");
+        assert_eq!(v["max_tokens"], MAX_TOKENS);
+        assert_eq!(v["messages"][1]["role"], "assistant");
+        assert_eq!(v["messages"][2]["content"], "q2");
+    }
+
+    #[test]
+    fn models_have_names_and_the_default_comes_first() {
+        assert_eq!(MODELS[0].0, DEFAULT_MODEL);
+        assert_eq!(model_name("claude-sonnet-5-5"), "Claude Sonnet 5.5");
+        assert_eq!(model_name("claude-custom"), "claude-custom");
+    }
+
+    #[test]
+    fn a_stop_reason_becomes_an_ending() {
+        let delta = |r: &str| {
+            format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"{r}"}},"usage":{{}}}}"#)
+        };
+        assert_eq!(
+            parse_event(&delta("max_tokens")),
+            Some(SseEvent::StopReason("max_tokens".into()))
+        );
+        assert_eq!(Ending::from_stop_reason(Some("end_turn")), Ending::Complete);
+        assert_eq!(
+            Ending::from_stop_reason(Some("max_tokens")),
+            Ending::MaxTokens
+        );
+        assert_eq!(Ending::from_stop_reason(Some("refusal")), Ending::Refused);
+        assert_eq!(Ending::from_stop_reason(None), Ending::Complete);
+        assert!(Ending::Complete.notice().is_none());
+        assert!(Ending::Refused.notice().is_some());
+    }
+
     // ── SSE parser ────────────────────────────────────────────────────────────
 
     /// Feed a whole body through the parser one chunk at a time and collect the
@@ -615,7 +816,16 @@ mod tests {
     #[ignore]
     async fn ask_simple_question() {
         let client = AiClient::from_env(None).unwrap();
-        let reply = client.ask(None, "Say 'hello' in one word.").await.unwrap();
+        let (reply, ending) = client
+            .ask(&Question {
+                model: DEFAULT_MODEL,
+                page: None,
+                history: &[],
+                text: "Say 'hello' in one word.",
+            })
+            .await
+            .unwrap();
+        assert_eq!(ending, Ending::Complete);
         assert!(!reply.is_empty());
         println!("Claude said: {reply}");
     }

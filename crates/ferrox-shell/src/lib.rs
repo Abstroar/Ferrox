@@ -878,10 +878,80 @@ enum PageEvent {
 enum AiStreamEvent {
     /// A text delta arrived — append to the in-progress response.
     Chunk(String),
-    /// The stream finished successfully.
-    Done,
+    /// The stream finished, complete or not.
+    Done(ferrox_ai::Ending),
     /// The stream failed; the string replaces the response as an error message.
     Error(String),
+}
+
+/// One question and its answer in a tab's sidebar conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChatEntry {
+    question: String,
+    answer: String,
+    status: ChatStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatStatus {
+    /// The answer is still streaming in.
+    Streaming,
+    /// The answer is complete, or was cut off at the length limit.
+    Answered,
+    /// The request failed or the model declined; `answer` says which. Shown,
+    /// but never sent back as history.
+    Failed,
+}
+
+impl ChatEntry {
+    /// Apply one streaming event to the entry it belongs to.
+    fn apply(&mut self, event: AiStreamEvent) {
+        match event {
+            AiStreamEvent::Chunk(text) => self.answer.push_str(&text),
+            AiStreamEvent::Done(ending) => {
+                if let Some(notice) = ending.notice() {
+                    if !self.answer.is_empty() {
+                        self.answer.push_str("\n\n");
+                    }
+                    self.answer.push_str(notice);
+                }
+                self.status = if ending == ferrox_ai::Ending::Refused {
+                    ChatStatus::Failed
+                } else {
+                    ChatStatus::Answered
+                };
+            }
+            AiStreamEvent::Error(msg) => {
+                self.answer = msg;
+                self.status = ChatStatus::Failed;
+            }
+        }
+    }
+}
+
+/// The model `profile`'s sidebar asks: its `ai.model`, or the default when
+/// that is unset or blank.
+fn ai_model(profile: &ferrox_config::ProfileConfig) -> &str {
+    profile
+        .ai
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(ferrox_ai::DEFAULT_MODEL)
+}
+
+/// The turns to send with the next question: every answered entry, in order.
+/// Failed entries and the one still streaming are left out, so the model never
+/// sees an error message as something it said.
+fn chat_history(chat: &[ChatEntry]) -> Vec<ferrox_ai::Turn> {
+    chat.iter()
+        .filter(|e| e.status == ChatStatus::Answered)
+        .map(|e| ferrox_ai::Turn {
+            question: e.question.clone(),
+            answer: e.answer.clone(),
+        })
+        .collect()
 }
 
 // ── Per-tab state ─────────────────────────────────────────────────────────────
@@ -905,7 +975,9 @@ struct TabState {
     page_title: String,
 
     ai_input: String,
-    ai_response: String,
+    /// This tab's conversation, oldest first. The last entry is the one
+    /// streaming, while `ai_loading`.
+    ai_chat: Vec<ChatEntry>,
     ai_loading: bool,
     /// Buffer for the "enter your API key" field, shown when no key is configured.
     api_key_input: String,
@@ -952,7 +1024,7 @@ impl TabState {
             current_url: String::new(),
             page_title: String::new(),
             ai_input: String::new(),
-            ai_response: String::new(),
+            ai_chat: Vec::new(),
             ai_loading: false,
             api_key_input: String::new(),
             show_sidebar: false,
@@ -1027,7 +1099,11 @@ impl TabState {
     /// to spawn the actual Claude request.
     fn ask_ai(&mut self, question: String) {
         self.ai_loading = true;
-        self.ai_response = String::new();
+        self.ai_chat.push(ChatEntry {
+            question: question.clone(),
+            answer: String::new(),
+            status: ChatStatus::Streaming,
+        });
         let tx = self.page_text_tx.clone();
         let q = question.clone();
         let _ = self.webview.evaluate_script_with_callback(
@@ -1052,6 +1128,7 @@ impl TabState {
         rt: &tokio::runtime::Runtime,
         store: &Option<ferrox_store::Store>,
         proxy: Option<&str>,
+        model: &str,
     ) {
         // Page lifecycle events from wry
         while let Ok(evt) = self.event_rx.try_recv() {
@@ -1131,6 +1208,8 @@ impl TabState {
             let reply_tx = self.ai_reply_tx.clone();
             let stored_key = store.as_ref().and_then(|s| s.get_api_key().ok().flatten());
             let proxy = proxy.map(str::to_owned);
+            let model = model.to_owned();
+            let history = chat_history(&self.ai_chat);
             rt.spawn(async move {
                 let client = match stored_key {
                     Some(key) => ferrox_ai::AiClient::new(key, proxy.as_deref()),
@@ -1139,14 +1218,20 @@ impl TabState {
                 match client {
                     Ok(client) => {
                         let chunk_tx = reply_tx.clone();
+                        let ask = ferrox_ai::Question {
+                            model: &model,
+                            page: Some(&page),
+                            history: &history,
+                            text: &question,
+                        };
                         let result = client
-                            .ask_stream(Some(&page), &question, |chunk| {
+                            .ask_stream(&ask, |chunk| {
                                 let _ = chunk_tx.send(AiStreamEvent::Chunk(chunk.to_string()));
                             })
                             .await;
                         match result {
-                            Ok(()) => {
-                                let _ = reply_tx.send(AiStreamEvent::Done);
+                            Ok(ending) => {
+                                let _ = reply_tx.send(AiStreamEvent::Done(ending));
                             }
                             Err(e) => {
                                 let _ =
@@ -1164,13 +1249,18 @@ impl TabState {
 
         // Stage-2 AI: streamed chunks arrive progressively; Done/Error end the turn
         while let Ok(evt) = self.ai_reply_rx.try_recv() {
-            match evt {
-                AiStreamEvent::Chunk(text) => self.ai_response.push_str(&text),
-                AiStreamEvent::Done => self.ai_loading = false,
-                AiStreamEvent::Error(msg) => {
-                    self.ai_response = msg;
-                    self.ai_loading = false;
-                }
+            let ends = !matches!(evt, AiStreamEvent::Chunk(_));
+            // Only the streaming entry takes events; one cleared by "New chat"
+            // mid-answer is gone, and its late events with it.
+            if let Some(entry) = self
+                .ai_chat
+                .last_mut()
+                .filter(|e| e.status == ChatStatus::Streaming)
+            {
+                entry.apply(evt);
+            }
+            if ends {
+                self.ai_loading = false;
             }
         }
     }
@@ -1474,8 +1564,9 @@ impl BrowserState {
         let store = &self.store;
         let rt = &self.rt;
         let proxy = self.profile.network.proxy.as_deref();
+        let model = ai_model(&self.profile);
         for tab in &mut self.tabs {
-            tab.poll(rt, store, proxy);
+            tab.poll(rt, store, proxy, model);
         }
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
@@ -1526,6 +1617,24 @@ impl BrowserState {
 
     fn ask_ai(&mut self, question: String) {
         self.tabs[self.active_tab].ask_ai(question);
+    }
+
+    /// The model this profile's sidebar asks.
+    fn ai_model(&self) -> &str {
+        ai_model(&self.profile)
+    }
+
+    /// Switch this profile's sidebar model and save it to `config.toml`. The
+    /// choice applies from the next question; one already streaming finishes
+    /// on the model it started with.
+    fn set_ai_model(&mut self, model: &str) {
+        self.profile.ai.model = Some(model.to_string());
+        if let Err(e) = ferrox_config::save_profile(&self.profile) {
+            tracing::error!(
+                "could not save the model choice for '{}': {e:#}",
+                self.profile.name
+            );
+        }
     }
 
     // ── Session persistence ────────────────────────────────────────────────────
@@ -2745,6 +2854,37 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                             ui.separator();
                         }
 
+                        // Model picker and "New chat". Changes are collected and
+                        // applied after the row, outside the borrow of `state`.
+                        let current_model = state.ai_model().to_string();
+                        let mut chosen_model: Option<&str> = None;
+                        let mut new_chat = false;
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("ai_model")
+                                .selected_text(ferrox_ai::model_name(&current_model))
+                                .show_ui(ui, |ui| {
+                                    for (id, name) in ferrox_ai::MODELS {
+                                        if ui.selectable_label(current_model == *id, *name).clicked() {
+                                            chosen_model = Some(id);
+                                        }
+                                    }
+                                });
+                            let t = state.tab();
+                            new_chat = ui
+                                .add_enabled(
+                                    !t.ai_loading && !t.ai_chat.is_empty(),
+                                    egui::Button::new("New chat"),
+                                )
+                                .on_hover_text("Forget this tab's conversation")
+                                .clicked();
+                        });
+                        if let Some(model) = chosen_model.filter(|m| *m != current_model) {
+                            state.set_ai_model(model);
+                        }
+                        if new_chat {
+                            state.tab_mut().ai_chat.clear();
+                        }
+
                         let page_title = state.tab().page_title.clone();
                         if !page_title.is_empty() {
                             ui.label(format!("Page: {page_title}"));
@@ -2768,19 +2908,35 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
                         }
                         ui.separator();
                         let tab = state.tab();
-                        if !tab.ai_response.is_empty() {
-                            let resp = tab.ai_response.clone();
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                ui.label(&resp);
-                            });
-                            if tab.ai_loading {
-                                ui.spinner();
-                            }
-                        } else if tab.ai_loading {
-                            ui.spinner();
-                            ui.label("Asking Claude…");
+                        if tab.ai_chat.is_empty() {
+                            ui.label("Ask a question about this page. Follow-ups remember the conversation.");
                         } else {
-                            ui.label("No response yet.");
+                            egui::ScrollArea::vertical()
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for entry in &tab.ai_chat {
+                                        ui.label(egui::RichText::new(&entry.question).strong());
+                                        match entry.status {
+                                            ChatStatus::Streaming if entry.answer.is_empty() => {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label("Asking Claude…");
+                                                });
+                                            }
+                                            ChatStatus::Streaming => {
+                                                ui.label(&entry.answer);
+                                                ui.spinner();
+                                            }
+                                            ChatStatus::Answered => {
+                                                ui.label(&entry.answer);
+                                            }
+                                            ChatStatus::Failed => {
+                                                ui.colored_label(ui.visuals().warn_fg_color, &entry.answer);
+                                            }
+                                        }
+                                        ui.add_space(8.0);
+                                    }
+                                });
                         }
                     }
                     SidebarTab::Bookmarks => {
@@ -3605,6 +3761,80 @@ mod tests {
     }
 
     // ── JsTransformer ─────────────────────────────────────────────────────────
+
+    // ── Sidebar conversation ──────────────────────────────────────────────────
+
+    fn entry(q: &str, a: &str, status: ChatStatus) -> ChatEntry {
+        ChatEntry {
+            question: q.into(),
+            answer: a.into(),
+            status,
+        }
+    }
+
+    #[test]
+    fn a_streamed_answer_accumulates_then_is_answered() {
+        let mut e = entry("q", "", ChatStatus::Streaming);
+        e.apply(AiStreamEvent::Chunk("Hel".into()));
+        e.apply(AiStreamEvent::Chunk("lo".into()));
+        e.apply(AiStreamEvent::Done(ferrox_ai::Ending::Complete));
+        assert_eq!(e, entry("q", "Hello", ChatStatus::Answered));
+    }
+
+    #[test]
+    fn a_cut_off_answer_keeps_its_text_and_says_so() {
+        let mut e = entry("q", "partial", ChatStatus::Streaming);
+        e.apply(AiStreamEvent::Done(ferrox_ai::Ending::MaxTokens));
+        assert_eq!(e.status, ChatStatus::Answered);
+        assert!(e.answer.starts_with("partial\n\n["), "got {:?}", e.answer);
+    }
+
+    #[test]
+    fn a_refusal_or_error_fails_the_entry() {
+        let mut e = entry("q", "", ChatStatus::Streaming);
+        e.apply(AiStreamEvent::Done(ferrox_ai::Ending::Refused));
+        assert_eq!(e.status, ChatStatus::Failed);
+        assert!(
+            e.answer.starts_with('['),
+            "the notice alone: {:?}",
+            e.answer
+        );
+
+        let mut e = entry("q", "half", ChatStatus::Streaming);
+        e.apply(AiStreamEvent::Error("Error: boom".into()));
+        assert_eq!(e, entry("q", "Error: boom", ChatStatus::Failed));
+    }
+
+    #[test]
+    fn only_answered_entries_become_history() {
+        let chat = [
+            entry("q1", "a1", ChatStatus::Answered),
+            entry("q2", "Error: x", ChatStatus::Failed),
+            entry("q3", "a3", ChatStatus::Answered),
+            entry("q4", "", ChatStatus::Streaming),
+        ];
+        let turns: Vec<_> = chat_history(&chat)
+            .into_iter()
+            .map(|t| (t.question, t.answer))
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                ("q1".to_string(), "a1".to_string()),
+                ("q3".into(), "a3".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sidebar_model_falls_back_to_the_default() {
+        let mut p = ferrox_config::ProfileConfig::new("t");
+        assert_eq!(ai_model(&p), ferrox_ai::DEFAULT_MODEL);
+        p.ai.model = Some("  ".into());
+        assert_eq!(ai_model(&p), ferrox_ai::DEFAULT_MODEL);
+        p.ai.model = Some(" claude-haiku-5-5 ".into());
+        assert_eq!(ai_model(&p), "claude-haiku-5-5");
+    }
 
     /// What `content.js` returns, as WebView2 hands it back: JSON.
     fn page_text_raw(scope: &str, text: &str) -> String {

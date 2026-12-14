@@ -62,6 +62,9 @@ text_color    = "#202124"
 [startup]
 homepage     = ""
 restore_tabs = false
+
+[ai]
+# model = "claude-sonnet-5-5"
 ```
 
 Every field is `#[serde(default)]`, so a hand-written file may contain nothing
@@ -82,6 +85,7 @@ worst kind of configuration bug because there is no error to notice.
 | `network.proxy` | Proxy for the HTTP requests ferrox makes itself: favicons (`ferrox-net`) and Claude API calls (`ferrox-ai`). Not page loads — WebView2 fetches those and takes its proxy from Windows. |
 | `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input. Empty leaves tabs blank. |
 | `startup.restore_tabs` | Gates session save and restore. |
+| `ai.model` | The Claude model the AI sidebar asks. Unset means the default (`claude-opus-5-5`). Written by the sidebar's model picker; any model id may be set by hand. |
 | `created_at` | Recorded, never displayed. |
 
 `theme.toolbar_position` used to sit here with three placements — `top`,
@@ -125,7 +129,7 @@ Below the threshold, egui's own light/dark text wins.
 
 ## Testing
 
-Ten tests: config round trip, hex parsing (6-digit, 3-digit, invalid), name
+Eleven tests: config round trip, the optional `ai.model`, hex parsing (6-digit, 3-digit, invalid), name
 validation both ways, theme RGB conversion, unknown keys being ignored, homepage
 parsing, and optional proxy parsing.
 
