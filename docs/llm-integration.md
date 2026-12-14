@@ -58,7 +58,7 @@ validation are ours to maintain.
 | Method | Handler | Notes |
 |---|---|---|
 | `initialize` | `mcp.rs:124` | Advertises protocol `2024-11-05`, tools + resources |
-| `tools/list` | `mcp.rs:137` | The 24-tool catalogue |
+| `tools/list` | `mcp.rs:137` | The 25-tool catalogue |
 | `tools/call` | `mcp.rs:267` | Maps tool name → `BrowserCommand` |
 | `resources/list` | `mcp.rs:408` | Three `browser://` resources |
 | `resources/read` | `mcp.rs:422` | |
@@ -67,7 +67,7 @@ validation are ours to maintain.
 Notifications (messages with no `id`) are consumed and not answered, as the spec
 requires (`mcp.rs:95`).
 
-### The 24 tools
+### The 25 tools
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -95,10 +95,11 @@ requires (`mcp.rs:95`).
 | `browser_type` | `ref` or `selector`, `text`, `clear?`, `submit?` | `Typed into [e4] textbox "Email".`, plus what Enter did and whether the field holds what was typed — see [Typing, selecting, keys](#typing-selecting-keys) |
 | `browser_select` | `ref` or `selector`, `values` | `Selected in [e5] combobox "Country".` and what is now selected |
 | `browser_press_key` | `key`, `ref?` or `selector?` | `Pressed Enter on [e4] searchbox "Search".` and what the key did |
+| `browser_wait_for` | `ref`/`selector` or `text` or neither, `state?`, `quiet_ms?`, `timeout_ms?` | `After 1.1 s: "Receipt ready" is on the page.`, or a timeout error saying what was there instead — see [Waiting](#waiting) |
 
 `browser_execute_js` is the escape hatch — anything not covered above is one
 `evaluate_script` away. The element tools — snapshot, click, hover, type,
-select, press_key — exist so that the ordinary work of using a page does not
+select, press_key, wait_for — exist so that the ordinary work of using a page does not
 need it: they are narrower, they refuse instead of guessing, and their replies
 say what happened. See [roadmap.md](roadmap.md) for what is still missing.
 
@@ -266,8 +267,8 @@ is not 1:1 with the page — which it needs before measuring anything in it.
 
 Honest gaps, not planned features dressed up as limitations:
 
-- **No waiting.** After a click the model cannot ask to be told when the page
-  has reacted; it snapshots again and hopes, or sleeps.
+- **A wait blocks the server.** Requests are handled one at a time, so other
+  tools wait behind a `browser_wait_for` — up to its 30 s cap.
 - **No element capture.** A screenshot is the viewport or the whole document;
   there is no way to crop to one element. See [roadmap.md](roadmap.md).
 - **No page-change notification.** MCP is strictly request/response here; the
@@ -408,6 +409,35 @@ performed by the script — and only when the page did not cancel the keydown:
 
 With no target, the key goes to whatever has focus. The reply always says what
 the key did, including when the page cancelled it.
+
+## Waiting
+
+`browser_wait_for` replaces "snapshot again and hope". It waits for one of:
+
+| Given | Waits until | `state: gone` waits until |
+|---|---|---|
+| `ref` or `selector` | an element is visible (any match, for a selector) | none is — hidden or removed |
+| `text` | it is in the page's rendered text, ignoring case and whitespace runs | it is not |
+| neither | the document has loaded and the DOM has not changed for `quiet_ms` (default 500) | — |
+
+`timeout_ms` defaults to 10 s and is clamped to 100 ms–30 s. Success is
+`After 1.2 s: [e3] button "Next" is visible.`, or `Already so: …` when it held
+from the start, plus a line saying where the tab went if it navigated. A
+timeout is an error with the last thing the page showed — `Nothing on the page
+matches "#done".`, `The page is still changing: its last change was 40 ms
+ago.` — and a pointer to snapshot or screenshot. A condition that can never
+hold fails at once: an invalid selector, an unknown ref, waiting for a removed
+ref to become visible.
+
+**It survives navigation.** Waiting is a probe sent every 100 ms, not a script
+that sits in the page, so a probe after a navigation answers for the new
+document — type with `submit`, then wait for text on the page the form leads to.
+A probe lost to the navigation is replaced after 2 s. The wait stays on the tab
+it started in, and ends with an error if that tab is closed.
+
+Settling is measured by a `MutationObserver` the first probe installs in each
+document. Attribute changes count, so a page with a running animation or a
+ticking clock never settles; wait for an element or text there instead.
 
 ## Browser → model: the AI sidebar
 

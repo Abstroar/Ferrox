@@ -46,8 +46,10 @@ interactable, each element with a `ref` that stays valid until navigation, and
 `browser_press_key` act on a ref or a selector — see
 [llm-integration.md](llm-integration.md#acting-on-elements).
 
-What remains: a way to **wait** for the page to react. Today a model that has
-clicked or submitted can only snapshot again and hope.
+**Waiting is done too**: `browser_wait_for` waits for an element, text, or the
+page settling, across navigations — see
+[llm-integration.md](llm-integration.md#waiting). It is asked for, not pushed:
+pushing is the next section.
 
 ### Notification
 
@@ -150,7 +152,7 @@ For context on how the current shape came about.
 - **Phase 4 — polish.** Session persistence, address-bar history suggestions,
   Ctrl+F find, favicons, AI SSE streaming, per-profile API keys.
 - **Phases MCP-1 to MCP-3 — the LLM surface.** `ferrox-api` command bus, the
-  MCP stdio server inside `ferrox-shell` (17 tools then, 24 now), three
+  MCP stdio server inside `ferrox-shell` (17 tools then, 25 now), three
   `browser://` resources,
   and `--mcp-install` for Claude Desktop. Built by hand on `serde_json` rather
   than with `rmcp`.
@@ -183,6 +185,8 @@ For context on how the current shape came about.
   browser's own editing path, so frameworks see trusted input events; native
   `<select>` by value or label; keys with the browser's default actions
   (Enter submits, Tab moves focus) performed unless the page cancels them.
+- **`browser_wait_for`.** An element visible or gone, text present or gone, or
+  the page settled; polled by probe, so it keeps waiting across a navigation.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

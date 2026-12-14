@@ -19,13 +19,13 @@ Working, early, Windows-only in practice.
 
 **What works:** multi-tab browsing with per-profile isolation (cookies, cache,
 history, bookmarks, theme), tab groups, find-in-page, session restore, favicons,
-address-bar history suggestions, a streaming Claude sidebar, and a 24-tool MCP
+address-bar history suggestions, a streaming Claude sidebar, and a 25-tool MCP
 server.
 
 **What doesn't yet:** no element-cropped screenshots. A model can snapshot the
-page and click, hover, type, select and press keys by element ref, but cannot
-yet wait for the page to react. No page-change notifications, so a model waiting on a
-load can only poll. No tool
+page, click, hover, type, select and press keys by element ref, and wait for
+an element, text, or the page settling — but it asks to wait; nothing pushes
+page changes to it. No tool
 allowlists or confirmation prompts, which is why you should give a model its own
 profile rather than the one signed into your bank.
 

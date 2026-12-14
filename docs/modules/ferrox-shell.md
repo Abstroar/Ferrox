@@ -330,6 +330,26 @@ parses the combination and performs the key's default unless the page cancels
 the keydown (`pressKey`). The tables are in
 [llm-integration.md](../llm-integration.md#typing-selecting-keys).
 
+## Waiting
+
+`browser_wait_for` is a `WaitJob` in `BrowserState::waits`, created by
+`start_wait` and advanced by `poll_waits` from `poll()`. Each job holds its
+probe script (`wait_script`: `wait.js` after `page.js`, the condition as a JSON
+literal), its tab by id, a deadline, and a `WaitProbe` — `Due(at)` or
+`InFlight(sent)`. `next_wait_action` decides from those and the clock alone:
+probe when due, re-probe when one has been in flight for `WAIT_PROBE_LOST` (2 s;
+a navigation swallowed it), give up at the deadline even with a probe out.
+Answers come back on `wait_tx` tagged with the job id; `parse_wait_probe` reads
+them as `Met`, `NotYet` (including `null`, from a probe cut off by a
+navigation) or `Failed`. Any number of jobs may run, though the MCP server's
+one-request-at-a-time loop means only one ever does today.
+
+`wait.js` probes once and returns: element visibility through the ref registry
+or `queryDeep` (moved to `page.js` for this), case-insensitive text in
+`body.innerText`, or for settling, a per-document `MutationObserver` stored on
+`window.__ferroxQuiet` that records the last change. The replies are built by
+`wait_met_message` / `wait_timeout_message`.
+
 `JsTransformer::Action` reads `{ error }` as `BrowserResponse::Error` carrying
 the page's sentence unchanged, a report as `BrowserResponse::Action`, and
 anything else — `null` from a script that threw — as an error saying the page
@@ -382,7 +402,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-105 tests, covering everything here that runs without a window: `normalise_url`,
+112 tests, covering everything here that runs without a window: `normalise_url`,
 `page_origin`, `build_visuals` (including the readability guard on
 `theme.text_color`), `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
 the full-page job's timing (`next_full_page_action`), settle and regrow rules

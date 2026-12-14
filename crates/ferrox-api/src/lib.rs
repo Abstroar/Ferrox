@@ -367,6 +367,30 @@ impl ActionReport {
     }
 }
 
+// ── Waiting ───────────────────────────────────────────────────────────────────
+
+/// What `browser_wait_for` waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitCondition {
+    /// An element to become visible (`visible`), or to be hidden or removed.
+    Element { target: ElementTarget, visible: bool },
+    /// Text to appear in the page's rendered text (`visible`), or to leave it.
+    /// Matched ignoring case and runs of whitespace.
+    Text    { text: String, visible: bool },
+    /// The page to finish loading and then go `quiet` without a DOM change.
+    Settled { quiet: std::time::Duration },
+}
+
+impl WaitCondition {
+    /// Default quiet period for [`WaitCondition::Settled`].
+    pub const DEFAULT_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Default for how long a wait may take before it gives up.
+    pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    /// Longest wait allowed. The MCP request is held open for the whole wait,
+    /// and a client gives up on a silent request eventually.
+    pub const MAX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+}
+
 // ── Command ───────────────────────────────────────────────────────────────────
 
 /// Every action an MCP tool can ask the browser to perform.
@@ -409,6 +433,10 @@ pub enum BrowserCommand {
     /// Press a key combination like `Enter` or `Shift+Tab`, on `target` (which
     /// is focused first) or, with none, on whatever has focus.
     PressKey       { target: Option<ElementTarget>, key: String },
+    /// Wait until `condition` holds in the active tab, or `timeout` passes.
+    /// Answered with [`BrowserResponse::Text`] saying what was seen, or an
+    /// error saying what the page showed instead when time ran out.
+    WaitFor        { condition: WaitCondition, timeout: std::time::Duration },
 }
 
 // ── Response ──────────────────────────────────────────────────────────────────

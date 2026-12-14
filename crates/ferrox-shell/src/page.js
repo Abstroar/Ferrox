@@ -133,3 +133,13 @@ function describe(el) {
   var s = summary(el);
   return "[" + s.ref + "] " + s.role + (s.name ? " " + JSON.stringify(s.name) : "");
 }
+
+// Every match for `selector`, in the document and in open shadow roots.
+function queryDeep(root, selector, out) {
+  Array.prototype.push.apply(out, root.querySelectorAll(selector));
+  var all = root.querySelectorAll("*");
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].shadowRoot) queryDeep(all[i].shadowRoot, selector, out);
+  }
+  return out;
+}

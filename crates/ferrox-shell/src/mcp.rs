@@ -10,7 +10,7 @@
 
 use ferrox_api::{
     BrowserCommand, BrowserResponse, CaptureOptions, CommandSender, ElementTarget, ImageFormat,
-    PageSnapshot, ScrollDirection,
+    PageSnapshot, ScrollDirection, WaitCondition,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -381,6 +381,48 @@ fn catalogue() -> Value {
                                   Tab, Shift+Tab, ArrowDown, a, Control+a."
               }
           }), &["key"])),
+
+        t("browser_wait_for",
+          "Wait until the page shows something, instead of snapshotting \
+           repeatedly after a click or a submit. Give one of: a ref or CSS \
+           selector, to wait for that element to become visible (or with state \
+           gone, to be hidden or removed, as a spinner or a dialog is); text, to \
+           wait for it to appear in the page (or with state gone, to leave it), \
+           ignoring case; or neither, to wait for the page to finish loading \
+           and stop changing for quiet_ms. Keeps waiting across a navigation, \
+           so it can wait for the page a form submits to. Replies with what it \
+           saw and how long it took, and whether the tab navigated meanwhile. \
+           Times out with an error that says what the page showed instead.",
+          json!({ "type": "object", "properties": {
+              "ref": {
+                  "type": "string",
+                  "description": "A ref from the latest browser_snapshot, like e12."
+              },
+              "selector": {
+                  "type": "string",
+                  "description": "A CSS selector. Waits on any matching element."
+              },
+              "text": {
+                  "type": "string",
+                  "description": "Text to wait for in the page's visible text."
+              },
+              "state": {
+                  "type": "string",
+                  "enum": ["visible", "gone"],
+                  "description": "visible (default) waits for the element or text \
+                                  to be shown; gone waits for it to disappear."
+              },
+              "quiet_ms": {
+                  "type": "integer",
+                  "description": "With no element or text: how long the page must go \
+                                  without changing (default 500)."
+              },
+              "timeout_ms": {
+                  "type": "integer",
+                  "description": "Longest to wait, in milliseconds (default 10000, \
+                                  at most 30000)."
+              }
+          }})),
     ])
 }
 
@@ -547,6 +589,7 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
             target: element_target(args)?,
             values: option_values(args)?,
         },
+        "browser_wait_for" => wait_command(args)?,
         "browser_press_key" => BrowserCommand::PressKey {
             target: optional_target(args)?,
             key:    match args["key"].as_str() {
@@ -574,6 +617,58 @@ fn element_target(args: &Value) -> Result<ElementTarget, (i64, String)> {
         (None, Some(s)) => Ok(ElementTarget::Selector(s.to_string())),
         (Some(_), Some(_)) => Err((-32602, "pass either ref or selector, not both".into())),
         (None, None) => Err((-32602, "missing ref (from browser_snapshot) or selector".into())),
+    }
+}
+
+/// Read `browser_wait_for`'s arguments. An element, text, or neither (settle);
+/// arguments that belong to a different kind of wait are rejected rather than
+/// ignored, since the model that sent them expected them to mean something.
+fn wait_command(args: &Value) -> Result<BrowserCommand, (i64, String)> {
+    let visible = match args["state"].as_str() {
+        None | Some("visible") => true,
+        Some("gone") => false,
+        Some(other) => return Err((-32602, format!("state must be visible or gone, not {other}"))),
+    };
+    let target = optional_target(args)?;
+    let text = args["text"].as_str().filter(|t| !t.trim().is_empty());
+    let has_state = !args["state"].is_null();
+    let has_quiet = !args["quiet_ms"].is_null();
+
+    let condition = match (target, text) {
+        (Some(_), Some(_)) => {
+            return Err((-32602, "wait for an element or for text, not both".into()));
+        }
+        (Some(target), None) => WaitCondition::Element { target, visible },
+        (None, Some(text))   => WaitCondition::Text { text: text.to_string(), visible },
+        (None, None) if has_state => {
+            return Err((-32602, "state needs a ref, selector or text to apply to".into()));
+        }
+        (None, None) => WaitCondition::Settled {
+            quiet: clamp_ms(args, "quiet_ms", WaitCondition::DEFAULT_QUIET, 50, 5_000)?,
+        },
+    };
+    if has_quiet && !matches!(condition, WaitCondition::Settled { .. }) {
+        return Err((-32602, "quiet_ms applies only when waiting for the page to settle".into()));
+    }
+    let timeout = clamp_ms(
+        args, "timeout_ms", WaitCondition::DEFAULT_TIMEOUT,
+        100, WaitCondition::MAX_TIMEOUT.as_millis() as u64,
+    )?;
+    Ok(BrowserCommand::WaitFor { condition, timeout })
+}
+
+/// An optional millisecond count, clamped into `lo..=hi` — out of range is
+/// taken as "as much (or little) as allowed", like `max_width` — and rejected
+/// only when it is not a number at all.
+fn clamp_ms(
+    args: &Value, key: &str, default: std::time::Duration, lo: u64, hi: u64,
+) -> Result<std::time::Duration, (i64, String)> {
+    match &args[key] {
+        Value::Null => Ok(default),
+        v => v.as_u64()
+            .or_else(|| v.as_i64().map(|n| n.max(0) as u64))
+            .map(|n| std::time::Duration::from_millis(n.clamp(lo, hi)))
+            .ok_or_else(|| (-32602, format!("{key} must be a whole number of milliseconds"))),
     }
 }
 
@@ -713,6 +808,7 @@ mod tests {
             "browser_type"          => json!({ "ref": "e1", "text": "x" }),
             "browser_select"        => json!({ "ref": "e1", "values": ["x"] }),
             "browser_press_key"     => json!({ "key": "Enter" }),
+            "browser_wait_for"      => json!({ "text": "Done" }),
             _                      => json!({}),
         };
 
@@ -1032,6 +1128,56 @@ mod tests {
             assert_eq!(schema["required"], json!([req]), "{name}");
             assert!(schema["properties"]["ref"].is_object(), "{name} takes a ref");
             assert!(schema["properties"]["selector"].is_object(), "{name} takes a selector");
+        }
+    }
+
+    fn wait(args: Value) -> Result<(WaitCondition, std::time::Duration), i64> {
+        match parse_command("browser_wait_for", &args) {
+            Ok(BrowserCommand::WaitFor { condition, timeout }) => Ok((condition, timeout)),
+            Ok(other) => panic!("expected a wait, got {other:?}"),
+            Err(e) => Err(e.0),
+        }
+    }
+
+    #[test]
+    fn a_wait_is_for_an_element_text_or_the_page_settling() {
+        use std::time::Duration;
+        assert_eq!(wait(json!({ "selector": ".spinner", "state": "gone" })), Ok((
+            WaitCondition::Element { target: ElementTarget::Selector(".spinner".into()), visible: false },
+            WaitCondition::DEFAULT_TIMEOUT,
+        )));
+        assert_eq!(wait(json!({ "text": "Order placed", "timeout_ms": 3000 })), Ok((
+            WaitCondition::Text { text: "Order placed".into(), visible: true },
+            Duration::from_secs(3),
+        )));
+        assert_eq!(wait(json!({})), Ok((
+            WaitCondition::Settled { quiet: WaitCondition::DEFAULT_QUIET },
+            WaitCondition::DEFAULT_TIMEOUT,
+        )));
+    }
+
+    #[test]
+    fn wait_times_are_clamped_not_refused() {
+        use std::time::Duration;
+        let (_, timeout) = wait(json!({ "text": "x", "timeout_ms": 999_999 })).unwrap();
+        assert_eq!(timeout, WaitCondition::MAX_TIMEOUT);
+        let (_, timeout) = wait(json!({ "text": "x", "timeout_ms": -5 })).unwrap();
+        assert_eq!(timeout, Duration::from_millis(100));
+        let (cond, _) = wait(json!({ "quiet_ms": 1 })).unwrap();
+        assert_eq!(cond, WaitCondition::Settled { quiet: Duration::from_millis(50) });
+    }
+
+    /// Each of these was sent by a model expecting it to mean something.
+    #[test]
+    fn a_wait_rejects_arguments_that_do_not_go_together() {
+        for args in [
+            json!({ "ref": "e1", "text": "x" }),
+            json!({ "state": "gone" }),
+            json!({ "text": "x", "state": "hidden" }),
+            json!({ "selector": "a", "quiet_ms": 300 }),
+            json!({ "text": "x", "timeout_ms": "soon" }),
+        ] {
+            assert_eq!(wait(args.clone()).map(|_| ()), Err(-32602), "{args}");
         }
     }
 
