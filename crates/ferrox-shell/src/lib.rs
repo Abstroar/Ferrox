@@ -2834,7 +2834,7 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                     }
                 }
 
-                if ui.small_button("＋").clicked() {
+                if ui.small_button("+").clicked() {
                     state.new_tab(None);
                 }
 
@@ -2905,7 +2905,7 @@ fn draw_find_bar(ctx: &egui::Context, state: &mut BrowserState) {
                     }
                     let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     let find_next = ui.button("Find").clicked() || enter;
-                    let close = ui.button("✕").clicked();
+                    let close = ui.button("×").clicked();
 
                     if find_next {
                         let query = state.tab().find_query.clone();
@@ -3089,7 +3089,7 @@ fn draw_bookmarks_pane(ui: &mut egui::Ui, state: &mut BrowserState) {
                     if ui.link(label).on_hover_text(&bm.url).clicked() {
                         navigate_url = Some(bm.url.clone());
                     }
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("×").clicked() {
                         remove_url = Some(bm.url.clone());
                     }
                 });
