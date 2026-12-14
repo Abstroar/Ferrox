@@ -465,7 +465,7 @@ not yet reachable from a test.
 `image 0.25` (ico+png for favicons, plus jpeg for cheap captures — and its
 resize/encode path is what `capture::fit` is built on), `base64 0.22` (the MCP
 image block),
-plus every other ferrox crate except `ferrox-pdf`.
+plus every other ferrox crate.
 
 Windows-only, under `[target.'cfg(windows)'.dependencies]`: `webview2-com 0.30`
 and `windows 0.56`, for `capture.rs`. Both versions deliberately match wry's, so

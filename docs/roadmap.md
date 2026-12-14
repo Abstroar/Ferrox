@@ -57,9 +57,10 @@ to load has no signal but to keep asking.
 
 ### Better page context
 
-- **PDF text** — decide `ferrox-pdf`'s fate (see
-  [modules/ferrox-pdf.md](modules/ferrox-pdf.md)). Right now asking Claude about
-  an open PDF silently sends no context at all.
+- **PDF text.** The sidebar cannot read a PDF open in WebView2's viewer; it
+  now tells the model so instead of sending nothing. Real support means
+  fetching the file and extracting its text natively. The old `ferrox-pdf`
+  crate was deleted unused (2026-12-15); start that work from a fresh crate.
 
 ---
 
@@ -195,6 +196,9 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **`ferrox-pdf` deleted.** It was never depended on. A page with no readable
+  text — a PDF among them — is now named to the model as unreadable instead of
+  sent as nothing.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

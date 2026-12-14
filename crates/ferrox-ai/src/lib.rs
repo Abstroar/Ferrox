@@ -467,9 +467,22 @@ const ASSISTANT: &str = "You are a helpful browser assistant. Answer the user's 
 /// itself — cut to [`MAX_CONTEXT_TOKENS`] — and what the model is and is not
 /// seeing of it.
 fn system_prompt(page: Option<&PageContext>) -> String {
-    let Some(page) = page.filter(|p| !p.text.trim().is_empty()) else {
+    let Some(page) = page else {
         return ASSISTANT.to_string();
     };
+    if page.text.trim().is_empty() {
+        // A PDF, an image or a canvas-drawn page reads as nothing. Say so,
+        // or the model answers as if there were no page at all.
+        if page.url.trim().is_empty() {
+            return ASSISTANT.to_string();
+        }
+        return format!(
+            "{ASSISTANT}\n\nThe user is on {}, but no text could be read from it \
+             (it may be a PDF, an image or a page drawn on a canvas). If the question \
+             depends on what the page says, tell the user you cannot see its contents.\n",
+            page.url.trim(),
+        );
+    }
     let (text, cut) = truncate_to_tokens(&page.text, MAX_CONTEXT_TOKENS);
     let mut prompt = format!(
         "{ASSISTANT}\n\nThe user is reading this web page.\nTitle: {}\nURL: {}\n",
@@ -572,7 +585,17 @@ mod tests {
     #[test]
     fn system_prompt_without_a_page_is_the_bare_instruction() {
         assert_eq!(system_prompt(None), ASSISTANT);
-        assert_eq!(system_prompt(Some(&page("  \n "))), ASSISTANT);
+        let mut unknown = page("");
+        unknown.url.clear();
+        assert_eq!(system_prompt(Some(&unknown)), ASSISTANT);
+    }
+
+    #[test]
+    fn system_prompt_says_when_a_page_had_no_readable_text() {
+        let prompt = system_prompt(Some(&page("  \n ")));
+        assert!(prompt.contains("https://example.com/"));
+        assert!(prompt.contains("no text could be read"));
+        assert!(!prompt.contains("<page>"));
     }
 
     #[test]

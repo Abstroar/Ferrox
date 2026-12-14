@@ -101,11 +101,10 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 |---|---:|---|
 | `ferrox-shell` | 136 | MCP framing, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
 | `ferrox-api` | 35 | Good |
-| `ferrox-ai` | 27 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
+| `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
 | `ferrox-config` | 11 | Good for pure logic; no filesystem tests |
 | `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |
 | `ferrox-store` | 4 | Thin |
-| `ferrox-pdf` | 1 | Rejects invalid input; no fixture PDF |
 | `ferrox` (binary) | 6 | Command-line parsing, installed server arguments |
 
 Most of `ferrox-shell` still cannot be tested — it holds a `wry::WebView` and

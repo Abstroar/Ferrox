@@ -6,7 +6,6 @@ members = [
     "crates/ferrox-config",
     "crates/ferrox-shell",
     "crates/ferrox-api",
-    "crates/ferrox-pdf",
 ]
 resolver = "2"
 

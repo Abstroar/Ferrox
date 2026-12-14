@@ -114,9 +114,11 @@ which is what keeps this safe: the callback must never touch UI state directly.
 
 ## System prompt
 
-Built by `system_prompt()`. With no page text it is a bare "helpful browser
+Built by `system_prompt()`. With no page it is a bare "helpful browser
 assistant" instruction; with page text, the text is embedded and the model is
-told the user is reading a page.
+told the user is reading a page. A page that gave no text — a PDF in the
+built-in viewer, an image, a canvas — is named by URL, and the model is told
+it cannot see the contents and should say so rather than answer blind.
 
 With a page, the prompt names its title and URL, says whether the text is the
 main content only, and wraps the text in `<page>` tags.
