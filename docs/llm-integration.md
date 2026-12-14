@@ -129,8 +129,8 @@ requires (`handle_message`).
 | `browser_new_tab` | `url?` | The new tab's id (no `url` opens the profile homepage) |
 | `browser_close_tab` | `tab_id` | OK |
 | `browser_switch_tab` | `tab_id` | OK |
-| `browser_go_back` | — | OK |
-| `browser_go_forward` | — | OK |
+| `browser_go_back` | — | OK, or an error when there is no page to go back to |
+| `browser_go_forward` | — | OK, or an error when there is nothing ahead |
 | `browser_reload` | — | OK |
 | `browser_execute_js` | `code` | The expression's value as JSON |
 | `browser_scroll` | `direction`, `pixels?` | OK |

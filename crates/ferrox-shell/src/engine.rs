@@ -17,7 +17,8 @@
 //!
 //! Today's one implementation is [`WebView2`]: `wry` 0.40 for the view, and
 //! WebView2's own COM API (through `webview2-com`) for what `wry` does not
-//! wrap — capture, in `capture.rs`.
+//! wrap — native back/forward/reload, the URL and history-state events here,
+//! and capture in `capture.rs`.
 
 use std::path::PathBuf;
 
@@ -109,7 +110,7 @@ impl Engine for WebView2 {
     ) -> anyhow::Result<Box<dyn PageView>> {
         let tx_title = events.clone();
         let tx_nav = events.clone();
-        let tx_load = events;
+        let tx_load = events.clone();
 
         let webview = WebViewBuilder::new_as_child(window)
             .with_bounds(rect(bounds))
@@ -129,12 +130,115 @@ impl Engine for WebView2 {
             })
             .build()
             .map_err(|e| anyhow::anyhow!("WebView build failed: {e}"))?;
+        // Not fatal: without them the address bar misses same-document
+        // changes and back/forward stay enabled, as before.
+        #[cfg(windows)]
+        if let Err(e) = watch_url_and_history(&webview, events) {
+            tracing::warn!("WebView2 URL/history events unavailable: {e}");
+        }
         Ok(Box::new(WebView2View { webview }))
     }
 }
 
+/// Subscribe to WebView2's `SourceChanged` and `HistoryChanged`, which `wry`
+/// does not wrap. `SourceChanged` is the only signal for a same-document
+/// navigation (`#hash`, `pushState`); `HistoryChanged` is the only way to know
+/// whether back and forward can do anything.
+#[cfg(windows)]
+fn watch_url_and_history(
+    webview: &wry::WebView,
+    tx: UnboundedSender<PageEvent>,
+) -> windows::core::Result<()> {
+    use webview2_com::{take_pwstr, HistoryChangedEventHandler, SourceChangedEventHandler};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::WinRT::EventRegistrationToken;
+    use wry::WebViewExtWindows;
+
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let tx_source = tx.clone();
+    let mut token = EventRegistrationToken::default();
+    unsafe {
+        core.add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |sender, args| {
+                let Some(sender) = sender else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                sender.Source(&mut uri)?;
+                let url = take_pwstr(uri);
+                let mut new_document = BOOL::from(true);
+                if let Some(args) = args {
+                    args.IsNewDocument(&mut new_document)?;
+                }
+                let _ = tx_source.send(PageEvent::UrlChanged {
+                    url,
+                    same_document: !new_document.as_bool(),
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        core.add_HistoryChanged(
+            &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(sender) = sender else {
+                    return Ok(());
+                };
+                let (mut back, mut forward) = (BOOL::default(), BOOL::default());
+                sender.CanGoBack(&mut back)?;
+                sender.CanGoForward(&mut forward)?;
+                let _ = tx.send(PageEvent::HistoryChanged {
+                    back: back.as_bool(),
+                    forward: forward.as_bool(),
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
 struct WebView2View {
     webview: wry::WebView,
+}
+
+/// A navigation `wry` 0.40 has no call for.
+#[derive(Clone, Copy)]
+enum Nav {
+    Back,
+    Forward,
+    Reload,
+}
+
+impl WebView2View {
+    /// Navigate natively through WebView2, so a page's CSP or a replaced
+    /// `history` object cannot defeat it; fall back to the page's own script
+    /// only when there is no WebView2 core to call.
+    fn navigate(&self, nav: Nav) {
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            if let Ok(core) = unsafe { self.webview.controller().CoreWebView2() } {
+                let done = unsafe {
+                    match nav {
+                        Nav::Back => core.GoBack(),
+                        Nav::Forward => core.GoForward(),
+                        Nav::Reload => core.Reload(),
+                    }
+                };
+                if let Err(e) = done {
+                    tracing::warn!("WebView2 navigation failed: {e}");
+                }
+                return;
+            }
+        }
+        self.run_script(match nav {
+            Nav::Back => "history.back()",
+            Nav::Forward => "history.forward()",
+            Nav::Reload => "location.reload()",
+        });
+    }
 }
 
 impl PageView for WebView2View {
@@ -157,15 +261,15 @@ impl PageView for WebView2View {
     }
 
     fn go_back(&self) {
-        self.run_script("history.back()");
+        self.navigate(Nav::Back);
     }
 
     fn go_forward(&self) {
-        self.run_script("history.forward()");
+        self.navigate(Nav::Forward);
     }
 
     fn reload(&self) {
-        self.run_script("location.reload()");
+        self.navigate(Nav::Reload);
     }
 
     fn set_bounds(&self, bounds: Bounds) {

@@ -882,6 +882,17 @@ enum PageEvent {
     NavStarted(String),
     /// A page finished loading; String is the final URL.
     NavFinished(String),
+    /// The page's URL changed. `same_document` is a `#hash` link or a
+    /// `pushState` router — no `NavStarted`/`NavFinished` comes with it.
+    UrlChanged {
+        url: String,
+        same_document: bool,
+    },
+    /// Whether back and forward can do anything now.
+    HistoryChanged {
+        back: bool,
+        forward: bool,
+    },
 }
 
 /// Incremental events from the AI streaming task, relayed to the main thread.
@@ -996,6 +1007,9 @@ struct TabState {
     is_bookmarked: bool,
 
     nav_loading: bool,
+    /// Whether back and forward can do anything, as the engine last said.
+    /// `None` until it says — then both buttons stay enabled.
+    can_go: Option<(bool, bool)>,
     /// The title the page has reported since its navigation started, if any.
     /// `page_title` keeps the previous page's title until then, so it cannot
     /// say which page a title belongs to.
@@ -1048,6 +1062,7 @@ impl TabState {
             sidebar_tab: SidebarTab::Ai,
             is_bookmarked: false,
             nav_loading: false,
+            can_go: None,
             nav_title: None,
             visit_recorded: false,
             focus_address_bar: false,
@@ -1104,10 +1119,17 @@ impl TabState {
     }
 
     fn reload(&mut self) {
-        if !self.current_url.is_empty() {
-            self.nav_loading = true;
-            self.view.reload();
-        }
+        self.nav_loading = true;
+        self.view.reload();
+    }
+
+    /// Whether going back can do anything; `true` when the engine has not said.
+    fn can_go_back(&self) -> bool {
+        self.can_go.is_none_or(|(back, _)| back)
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.can_go.is_none_or(|(_, forward)| forward)
     }
 
     /// Stage 1 of an AI query: ask the page for its text via JS. The callback
@@ -1173,6 +1195,30 @@ impl TabState {
                     self.url_input = url;
                     self.nav_title = None;
                     self.visit_recorded = false;
+                }
+                PageEvent::HistoryChanged { back, forward } => {
+                    self.can_go = Some((back, forward));
+                }
+                PageEvent::UrlChanged { url, same_document } => {
+                    let moved = url != self.current_url;
+                    self.current_url = url.clone();
+                    self.url_input = url.clone();
+                    // A new document is recorded by `NavFinished`. A same-document
+                    // move is a visit too — an SPA's pages are all this — so it is
+                    // recorded here, with the title the page has now.
+                    if same_document && moved {
+                        if let Some(s) = store {
+                            if records_history(&url) {
+                                let title =
+                                    Some(self.page_title.as_str()).filter(|t| !t.is_empty());
+                                storage.check("save history", s.add_history(&url, title));
+                                self.visit_recorded = true;
+                            }
+                            self.is_bookmarked = storage
+                                .check("read bookmarks", s.is_bookmarked(&url))
+                                .unwrap_or(false);
+                        }
+                    }
                 }
                 PageEvent::NavFinished(url) => {
                     self.nav_loading = false;
@@ -1877,13 +1923,27 @@ impl BrowserState {
                     let _ = tx.send(BrowserResponse::Error(format!("tab not found: {tab_id}")));
                 }
             }
+            // Told plainly when there is nowhere to go, rather than an OK
+            // for a press that did nothing.
             BrowserCommand::GoBack => {
-                self.go_back();
-                let _ = tx.send(BrowserResponse::Ok);
+                if self.tab().can_go_back() {
+                    self.go_back();
+                    let _ = tx.send(BrowserResponse::Ok);
+                } else {
+                    let _ = tx.send(BrowserResponse::Error(
+                        "there is no page to go back to in this tab".into(),
+                    ));
+                }
             }
             BrowserCommand::GoForward => {
-                self.go_forward();
-                let _ = tx.send(BrowserResponse::Ok);
+                if self.tab().can_go_forward() {
+                    self.go_forward();
+                    let _ = tx.send(BrowserResponse::Ok);
+                } else {
+                    let _ = tx.send(BrowserResponse::Error(
+                        "there is no page to go forward to in this tab".into(),
+                    ));
+                }
             }
             BrowserCommand::Reload => {
                 self.reload();
@@ -2687,11 +2747,23 @@ fn draw_toolbar(ctx: &egui::Context, state: &mut BrowserState) -> bool {
         .exact_height(TOOLBAR_H as f32)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                if ui.button("◀").clicked() {
+                let (back, forward) = (state.tab().can_go_back(), state.tab().can_go_forward());
+                if ui
+                    .add_enabled(back, egui::Button::new("◀"))
+                    .on_hover_text("Back (Alt+←)")
+                    .clicked()
+                {
                     state.go_back();
                 }
-                if ui.button("▶").clicked() {
+                if ui
+                    .add_enabled(forward, egui::Button::new("▶"))
+                    .on_hover_text("Forward (Alt+→)")
+                    .clicked()
+                {
                     state.go_forward();
+                }
+                if ui.button("⟳").on_hover_text("Reload (Ctrl+R)").clicked() {
+                    state.reload();
                 }
                 ui.separator();
 

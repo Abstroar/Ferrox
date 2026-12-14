@@ -214,6 +214,3 @@ Worth knowing before changing anything:
   and needs a window and an event loop, so the 145 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (36), `ferrox-ai` (28),
   `ferrox-config` (13), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (12).
-- **Back/forward/reload go through JavaScript** (`history.back()`), not wry's
-  native navigation. It works and it is fragile — see
-  [`modules/ferrox-shell.md`](modules/ferrox-shell.md).

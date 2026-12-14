@@ -154,18 +154,24 @@ restore already put a page in the first tab.
 
 ## Navigation
 
-`navigate` calls `webview.load_url()`. Back, forward, and reload do **not**:
+`navigate` calls `PageView::load_url`. Back, forward and reload are native
+WebView2 calls (`GoBack`, `GoForward`, `Reload` on `ICoreWebView2`, which
+`wry` 0.40 does not wrap), so a page's CSP or a replaced `history` object
+cannot defeat them; the page's own `history.back()` is only the fallback when
+there is no WebView2 core.
 
-```rust
-fn go_back(&mut self)  { let _ = self.webview.evaluate_script("history.back()"); }
-```
+Two WebView2 events `wry` does not wrap are subscribed in
+`engine::watch_url_and_history`:
 
-This injects JavaScript rather than using wry's native navigation. It works on
-ordinary pages and is fragile in the ways you would expect — a page with a
-strict CSP, or one that has overridden `history`, can defeat it, and it gives no
-way to know whether history is empty (so the back/forward buttons are always
-enabled, whether or not they can do anything). Replacing this with wry's native
-back/forward is on the roadmap.
+- **`HistoryChanged`** → `PageEvent::HistoryChanged { back, forward }`, kept in
+  `TabState::can_go`. The toolbar greys out a button that can do nothing, and
+  MCP `browser_go_back` / `go_forward` answer with an error instead of OK.
+  Until the first event both are assumed possible.
+- **`SourceChanged`** → `PageEvent::UrlChanged { url, same_document }`. It is
+  the only signal for a `#hash` link or a `pushState` route, so it is what
+  keeps the address bar right on single-page apps. A same-document change to a
+  new URL is recorded in history, as Chrome does; a new document is still
+  recorded by `NavFinished`.
 
 `normalise_url` turns bare input into a URL: something with no dot
 becomes `https://<input>.com`, anything else gets an `https://` prefix. There is

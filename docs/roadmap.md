@@ -105,9 +105,6 @@ Not urgent, but it compounds.
   (`paint_egui_software`). The old wgpu backend was welded to the deleted render
   pipeline and has been removed — a new one via `egui-wgpu` would be a clean
   rewrite, not a restoration.
-- **Native back/forward.** Currently `evaluate_script("history.back()")`, which a
-  strict CSP can defeat and which gives no way to know whether history is empty
-  — so the buttons are always enabled whether or not they do anything.
 
 ---
 
@@ -189,6 +186,9 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **Native back/forward/reload**, with the buttons greyed out when there is
+  nowhere to go, and an address bar that follows `#hash` and `pushState`
+  navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
 - **History pruning.** Visits older than `history.keep_days` (90) are deleted
