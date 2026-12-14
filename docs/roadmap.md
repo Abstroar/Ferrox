@@ -94,7 +94,6 @@ one, and it should not be the only one.
 - **Friendly error pages** for DNS failure, offline, and TLS errors.
 - **Downloads UI.** WebView2 handles downloads; ferrox shows nothing.
 - **History and bookmark management UI** beyond the sidebar list.
-- **Prune history.** One row per visit, forever, with nothing to trim it.
 
 ---
 
@@ -190,6 +189,10 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **History pruning.** Visits older than `history.keep_days` (90) are deleted
+  when a profile opens.
+- **Tab closing fixed.** Closing a background tab no longer leaves two pages
+  drawn over each other; closing the last tab gives a genuinely fresh tab.
 - **Tool allowlist per profile.** `[mcp]` `allow` and `deny` in `config.toml`;
   disallowed tools are left out of `tools/list` and refused if called.
 - **Audit log.** Every MCP command that reaches the browser is recorded in the

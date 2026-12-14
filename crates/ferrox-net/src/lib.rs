@@ -177,12 +177,6 @@ impl NetClient {
     }
 }
 
-impl Default for NetClient {
-    fn default() -> Self {
-        Self::new().expect("failed to build NetClient")
-    }
-}
-
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

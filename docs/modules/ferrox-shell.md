@@ -125,8 +125,12 @@ browsing.
 Every tab is a real WebView2 child window. Only the active one is visible;
 switching flips `set_visible` on both (`switch_tab`).
 
-Closing the **last** tab does not close the window — it blanks the tab in place
-(`close_tab`), so `tabs` is never empty and `tabs[active_tab]` is always valid.
+Tabs close through `close_tab_at(idx)`. Closing a background tab leaves the
+active one alone; closing the active tab activates its right-hand neighbour
+(or the left one at the end). Closing the **last** tab does not close the
+window — it opens a fresh tab first and then closes the old one, so nothing of
+the old page (star, favicon, find bar, conversation) survives, `tabs` is never
+empty, and `tabs[active_tab]` is always valid.
 That invariant is what lets `tab()`/`tab_mut()` index without bounds checks.
 
 Tab ids come from a monotonically increasing counter (`next_tab_id`) and are

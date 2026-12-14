@@ -1432,6 +1432,19 @@ impl BrowserState {
         );
 
         let audit = audit::AuditLog::load(store.as_ref(), &mut storage);
+        if let Some(s) = &store {
+            if let Some(n) = storage.check(
+                "trim old history",
+                s.prune_history(profile.history.keep_days),
+            ) {
+                if n > 0 {
+                    tracing::info!(
+                        "history: {n} visit(s) older than {} days deleted",
+                        profile.history.keep_days
+                    );
+                }
+            }
+        }
         let tool_policy = mcp::ToolPolicy::from_config(&profile.mcp);
         if let Some(e) = &tool_policy.error {
             tracing::warn!("{e}");
@@ -1550,23 +1563,38 @@ impl BrowserState {
         }
     }
 
+    /// Close the active tab.
     fn close_tab(&mut self) {
-        if self.tabs.len() == 1 {
-            let tab = &mut self.tabs[0];
-            let _ = tab.webview.load_url("about:blank");
-            tab.url_input.clear();
-            tab.current_url.clear();
-            tab.page_title.clear();
-            tab.nav_loading = false;
+        self.close_tab_at(self.active_tab);
+    }
+
+    /// Close the tab at `idx`. Closing a background tab leaves the active one
+    /// where it is; closing the active tab activates its neighbour. Closing
+    /// the only tab replaces it with a fresh one — a new `TabState`, so no
+    /// star, favicon, find bar or conversation survives from the old page.
+    fn close_tab_at(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
             return;
         }
-        let _ = self.tabs[self.active_tab].webview.set_visible(false);
-        self.tabs.remove(self.active_tab);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        if self.tabs.len() == 1 {
+            self.new_tab(None);
+            if self.tabs.len() == 1 {
+                // A new WebView could not be made; keep the one there is.
+                return;
+            }
         }
-        let _ = self.tabs[self.active_tab].webview.set_visible(true);
-        let _ = self.tabs[self.active_tab].webview.focus();
+        let was_active = idx == self.active_tab;
+        let _ = self.tabs[idx].webview.set_visible(false);
+        self.tabs.remove(idx);
+        if idx < self.active_tab || self.active_tab >= self.tabs.len() {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        }
+        if was_active {
+            let active = self.active_tab;
+            self.apply_webview_bounds(active, self.sidebar_width_for(active));
+            let _ = self.tabs[active].webview.set_visible(true);
+            let _ = self.tabs[active].webview.focus();
+        }
     }
 
     fn switch_tab(&mut self, new_idx: usize) {
@@ -1858,8 +1886,7 @@ impl BrowserState {
             }
             BrowserCommand::CloseTab { tab_id } => {
                 if let Some(i) = self.tabs.iter().position(|t| t.tab_id == tab_id) {
-                    self.active_tab = i;
-                    self.close_tab();
+                    self.close_tab_at(i);
                     let _ = tx.send(BrowserResponse::Ok);
                 } else {
                     let _ = tx.send(BrowserResponse::Error(format!("tab not found: {tab_id}")));
@@ -2938,9 +2965,7 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                     }
                 }
                 if let Some(i) = close_idx {
-                    state.tabs[i].group_id = None;
-                    state.active_tab = i;
-                    state.close_tab();
+                    state.close_tab_at(i);
                 }
             });
         });

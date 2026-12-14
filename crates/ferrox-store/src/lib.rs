@@ -245,6 +245,18 @@ impl Store {
         Ok(())
     }
 
+    /// Delete visits older than `days` days; `0` deletes nothing. Returns how
+    /// many were deleted. Bookmarks are not touched.
+    pub fn prune_history(&self, days: u32) -> Result<usize> {
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = unix_now() - i64::from(days) * 86_400;
+        Ok(self
+            .conn
+            .execute("DELETE FROM history WHERE visited_at < ?1", params![cutoff])?)
+    }
+
     /// Return the most recent N history entries.
     pub fn recent_history(&self, limit: u32) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(
@@ -595,6 +607,28 @@ mod tests {
         // Fewer rows than `keep`: nothing deleted.
         assert_eq!(store.tidy_audit(100).unwrap(), 0);
         assert_eq!(store.recent_audit(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn pruning_deletes_only_visits_older_than_the_cutoff() {
+        let store = Store::open_in_memory().unwrap();
+        let now = unix_now();
+        for (url, age_days) in [("https://old.test/", 100), ("https://new.test/", 10)] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO history (url, title, visited_at) VALUES (?1, NULL, ?2)",
+                    params![url, now - age_days * 86_400],
+                )
+                .unwrap();
+        }
+        store.add_bookmark("https://old.test/", None).unwrap();
+        assert_eq!(store.prune_history(0).unwrap(), 0, "0 keeps everything");
+        assert_eq!(store.prune_history(90).unwrap(), 1);
+        let left = store.recent_history(10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].url, "https://new.test/");
+        assert_eq!(store.bookmarks().unwrap().len(), 1, "bookmarks untouched");
     }
 
     #[test]

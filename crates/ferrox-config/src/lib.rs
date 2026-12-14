@@ -123,6 +123,29 @@ pub struct AiConfig {
     pub model: Option<String>,
 }
 
+// ── History ───────────────────────────────────────────────────────────────────
+
+/// How long browsing history is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryConfig {
+    /// Visits older than this many days are deleted when the profile opens.
+    /// `0` keeps history forever. Chrome's default is the same 90 days.
+    #[serde(default = "default_keep_days")]
+    pub keep_days: u32,
+}
+
+fn default_keep_days() -> u32 {
+    90
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            keep_days: default_keep_days(),
+        }
+    }
+}
+
 // ── MCP ───────────────────────────────────────────────────────────────────────
 
 /// Which MCP tools this profile offers a model. Unset offers all of them.
@@ -202,6 +225,10 @@ pub struct ProfileConfig {
     /// Which MCP tools a model may use in this profile.
     #[serde(default)]
     pub mcp: McpConfig,
+
+    /// How long history is kept.
+    #[serde(default)]
+    pub history: HistoryConfig,
 }
 
 impl ProfileConfig {
@@ -215,6 +242,7 @@ impl ProfileConfig {
             startup: StartupConfig::default(),
             ai: AiConfig::default(),
             mcp: McpConfig::default(),
+            history: HistoryConfig::default(),
         }
     }
 }
@@ -532,6 +560,15 @@ mod tests {
         // A config written before the field existed still loads.
         let old: ProfileConfig = toml::from_str("name = \"old\"\n").unwrap();
         assert_eq!(old.ai, AiConfig::default());
+    }
+
+    #[test]
+    fn history_is_kept_ninety_days_unless_set() {
+        let old: ProfileConfig = toml::from_str("name = \"old\"\n").unwrap();
+        assert_eq!(old.history.keep_days, 90);
+        let cfg: ProfileConfig =
+            toml::from_str("name = \"x\"\n[history]\nkeep_days = 0\n").unwrap();
+        assert_eq!(cfg.history.keep_days, 0);
     }
 
     #[test]

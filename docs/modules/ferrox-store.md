@@ -74,9 +74,11 @@ audit      (id, started_at ms, tool, args, outcome, detail, duration_ms)
 [ferrox-shell.md](ferrox-shell.md). Like the API key, it is plaintext:
 arguments include anything a model typed into a page.
 
-`add_history` inserts a row **per visit**, never deduplicating. A long-lived
-profile accumulates one row per page load forever; nothing prunes it. This is
-also what makes `search_history` need `GROUP BY url` with `MAX(visited_at)`.
+`add_history` inserts a row **per visit**, never deduplicating, which is what
+makes `search_history` need `GROUP BY url` with `MAX(visited_at)`.
+`prune_history(days)` deletes visits older than `days` (0 keeps everything);
+the shell calls it when a profile opens, with the profile's
+`history.keep_days` (90 by default, as in Chrome). Bookmarks are never pruned.
 
 The shell records a visit when its navigation finishes, with the title the page
 reported since that navigation started, if any. A title that arrives later —
@@ -113,8 +115,8 @@ typing, so a failure there means no suggestions and is not recorded.
 
 ## Testing
 
-Eleven tests, all in memory: history and bookmark round trips, late titles,
-the audit log's begin/finish and its tidying,
+Twelve tests, all in memory: history and bookmark round trips, late titles,
+the audit log's begin/finish and its tidying, history pruning,
 `search_history` (URL or title, one row per URL, `%` and `_` stripped), the
 API-key setting, and the migrations — a new database lands at the current
 version, an unversioned one with data is upgraded without losing it, migrating
