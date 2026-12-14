@@ -32,11 +32,9 @@ This is the substance of the project.
 `browser_screenshot` returns the active tab's visible area, or with `full_page`
 the whole document up to 4096 px, as an image block captured through
 `ICoreWebView2::CapturePreview`, sized to a pixel budget and captioned with what
-was delivered. See [llm-integration.md](llm-integration.md#screenshots).
-
-What remains:
-
-- **Element capture** cropped to a selector or a snapshot `ref`.
+was delivered. With a `ref` or selector it captures one element, cropped to
+its box. See [llm-integration.md](llm-integration.md#screenshots). Vision has
+no open items.
 
 ### Structured interaction
 
@@ -185,6 +183,8 @@ For context on how the current shape came about.
   browser's own editing path, so frameworks see trusted input events; native
   `<select>` by value or label; keys with the browser's default actions
   (Enter submits, Tab moves focus) performed unless the page cancels them.
+- **Element capture.** `browser_screenshot` with a `ref` or selector: scrolled
+  into view, cropped to the element's box, captioned with its snapshot name.
 - **`browser_wait_for`.** An element visible or gone, text present or gone, or
   the page settled; polled by probe, so it keeps waiting across a navigation.
 - **Cleanup and correctness pass.** The list that used to head this document:

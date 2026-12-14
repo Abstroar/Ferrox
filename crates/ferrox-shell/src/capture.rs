@@ -203,6 +203,8 @@ pub fn fit(png: &[u8], opts: &CaptureOptions, scope: CaptureScope) -> Result<Cap
     // the same picture — and a re-encode is not guaranteed to be smaller.
     if opts.format == ImageFormat::Png && (tw, th) == (sw, sh) {
         return Ok(CapturedImage {
+            subject:       None,
+            notes:         Vec::new(),
             format:        ImageFormat::Png,
             bytes:         png.to_vec(),
             width:         sw,
@@ -213,8 +215,38 @@ pub fn fit(png: &[u8], opts: &CaptureOptions, scope: CaptureScope) -> Result<Cap
         });
     }
 
-    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .map_err(|e| format!("could not decode the capture: {e}"))?;
+    fit_decoded(decode(png)?, opts, scope)
+}
+
+/// [`fit`], for one rectangle of the capture rather than all of it — an
+/// element capture. The region is in the capture's own pixels, as
+/// [`element_region`] computes it, and the reported source size is the
+/// region's, since that is what the model is looking at.
+pub fn fit_region(
+    png: &[u8], opts: &CaptureOptions, scope: CaptureScope, region: Region,
+) -> Result<CapturedImage, String> {
+    let img = decode(png)?;
+    if region.width == 0 || region.height == 0
+        || region.x + region.width > img.width() || region.y + region.height > img.height()
+    {
+        return Err(format!(
+            "the element's box {region:?} does not lie inside the {}\u{d7}{} capture",
+            img.width(), img.height(),
+        ));
+    }
+    fit_decoded(img.crop_imm(region.x, region.y, region.width, region.height), opts, scope)
+}
+
+fn decode(png: &[u8]) -> Result<image::DynamicImage, String> {
+    image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| format!("could not decode the capture: {e}"))
+}
+
+fn fit_decoded(
+    img: image::DynamicImage, opts: &CaptureOptions, scope: CaptureScope,
+) -> Result<CapturedImage, String> {
+    let (sw, sh) = (img.width(), img.height());
+    let (tw, th) = fit_within(sw, sh, opts.max_width);
 
     // `resize` fits inside the box preserving aspect ratio, so it can land a
     // pixel under what was asked for. The delivered dimensions are read back
@@ -227,6 +259,8 @@ pub fn fit(png: &[u8], opts: &CaptureOptions, scope: CaptureScope) -> Result<Cap
 
     let bytes = encode(&img, opts.format)?;
     Ok(CapturedImage {
+        subject:       None,
+        notes:         Vec::new(),
         format:        opts.format,
         width:         img.width(),
         height:        img.height(),
@@ -235,6 +269,77 @@ pub fn fit(png: &[u8], opts: &CaptureOptions, scope: CaptureScope) -> Result<Cap
         scope,
         bytes,
     })
+}
+
+/// A rectangle of a capture, in the capture's own pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub x:      u32,
+    pub y:      u32,
+    pub width:  u32,
+    pub height: u32,
+}
+
+/// Where an element sits, as the page measured it: its bounding box in CSS
+/// pixels relative to the viewport, and the viewport's own width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementBox {
+    pub x:              f64,
+    pub y:              f64,
+    pub width:          f64,
+    pub height:         f64,
+    pub viewport_width: f64,
+}
+
+/// The part of a `png_w` × `png_h` viewport capture that `b` covers, and
+/// whether any of the element fell outside it.
+///
+/// The scale comes from the capture itself — its pixel width over the page's
+/// `innerWidth` — rather than from `devicePixelRatio`, so a zoomed page or a
+/// DPI change between measuring and capturing cannot misplace the crop. The box
+/// is rounded outwards, so an element is never shaved by a pixel. `None` when
+/// nothing of it is inside the capture.
+pub fn element_region(b: &ElementBox, png_w: u32, png_h: u32) -> Option<(Region, bool)> {
+    if !(b.viewport_width > 0.0) || png_w == 0 || png_h == 0 {
+        return None;
+    }
+    let s = f64::from(png_w) / b.viewport_width;
+    let (left, top)     = (b.x * s, b.y * s);
+    let (right, bottom) = ((b.x + b.width) * s, (b.y + b.height) * s);
+    let x0 = left.floor().max(0.0);
+    let y0 = top.floor().max(0.0);
+    let x1 = right.ceil().min(f64::from(png_w));
+    let y1 = bottom.ceil().min(f64::from(png_h));
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return None;
+    }
+    // A pixel of slack: sub-pixel layout puts edges a hair past the viewport.
+    let clipped = left < -1.0 || top < -1.0
+        || right > f64::from(png_w) + 1.0 || bottom > f64::from(png_h) + 1.0;
+    let region = Region { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
+    Some((region, clipped))
+}
+
+/// An element capture, start to finish: find `b` in the viewport capture `png`,
+/// crop it out, size it like any capture, and caption it with `subject`, its
+/// size on the page, and `notes`.
+pub fn fit_element(
+    png: &[u8], opts: &CaptureOptions, b: &ElementBox, subject: String, notes: Vec<String>,
+) -> Result<CapturedImage, String> {
+    let (w, h) = png_dimensions(png)?;
+    let (region, clipped) = element_region(b, w, h).ok_or_else(|| format!(
+        "{subject} was not inside the captured viewport — it may have moved or been \
+         hidden between measuring and capturing. Try again."
+    ))?;
+    let scope = CaptureScope::Element {
+        clipped,
+        css_width:  b.width.round().max(0.0) as u32,
+        css_height: b.height.round().max(0.0) as u32,
+    };
+    let mut image = fit_region(png, opts, scope, region)?;
+    image.subject = Some(subject);
+    image.notes   = notes;
+    Ok(image)
 }
 
 /// Tallest page ferrox will resize a WebView to in order to photograph it.
@@ -363,6 +468,58 @@ mod tests {
     /// so only the tests that are *about* scope pass anything else.
     fn fit_viewport(png: &[u8], opts: &CaptureOptions) -> Result<CapturedImage, String> {
         fit(png, opts, CaptureScope::Viewport)
+    }
+
+    // ── element capture ───────────────────────────────────────────────────────
+
+    fn boxed(x: f64, y: f64, width: f64, height: f64) -> ElementBox {
+        ElementBox { x, y, width, height, viewport_width: 1000.0 }
+    }
+
+    #[test]
+    fn an_element_maps_onto_the_capture_at_its_scale() {
+        // A 1.5x display: 1000 CSS px across, 1500 captured.
+        let (r, clipped) = element_region(&boxed(100.0, 40.0, 200.0, 30.0), 1500, 900).unwrap();
+        assert_eq!(r, Region { x: 150, y: 60, width: 300, height: 45 });
+        assert!(!clipped);
+    }
+
+    #[test]
+    fn a_fractional_box_is_rounded_outwards() {
+        let (r, _) = element_region(&boxed(10.4, 10.6, 20.2, 5.1), 1000, 800).unwrap();
+        assert_eq!(r, Region { x: 10, y: 10, width: 21, height: 6 });
+    }
+
+    #[test]
+    fn an_element_past_the_viewport_is_clipped_and_says_so() {
+        let (r, clipped) = element_region(&boxed(0.0, 500.0, 1000.0, 2000.0), 1000, 800).unwrap();
+        assert_eq!(r, Region { x: 0, y: 500, width: 1000, height: 300 });
+        assert!(clipped);
+        // Half a pixel over is layout rounding, not clipping.
+        let (_, clipped) = element_region(&boxed(0.0, 0.0, 1000.5, 10.0), 1000, 800).unwrap();
+        assert!(!clipped);
+    }
+
+    #[test]
+    fn an_element_wholly_outside_the_capture_has_no_region() {
+        assert_eq!(element_region(&boxed(0.0, 900.0, 50.0, 50.0), 1000, 800), None);
+        assert_eq!(element_region(&boxed(0.0, 0.0, 0.0, 10.0), 1000, 800), None);
+        let mut b = boxed(0.0, 0.0, 10.0, 10.0);
+        b.viewport_width = 0.0;
+        assert_eq!(element_region(&b, 1000, 800), None);
+    }
+
+    #[test]
+    fn a_region_is_cropped_out_and_reported_at_its_own_size() {
+        let scope = CaptureScope::Element { clipped: false, css_width: 300, css_height: 100 };
+        let region = Region { x: 50, y: 20, width: 300, height: 100 };
+        let out = fit_region(&png(800, 600), &opts(ImageFormat::Png, None), scope, region).unwrap();
+        assert_eq!((out.width, out.height), (300, 100));
+        assert_eq!((out.source_width, out.source_height), (300, 100));
+        assert_eq!(out.scope, scope);
+
+        let outside = Region { x: 700, y: 0, width: 300, height: 100 };
+        assert!(fit_region(&png(800, 600), &opts(ImageFormat::Png, None), scope, outside).is_err());
     }
 
     // ── fit_within ────────────────────────────────────────────────────────────

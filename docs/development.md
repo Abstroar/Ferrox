@@ -20,7 +20,7 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 177 tests, all offline
+cargo test --workspace             # 186 tests, all offline
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -94,12 +94,12 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-177 offline tests, unevenly distributed:
+186 offline tests, unevenly distributed:
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 112 | URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
-| `ferrox-api` | 32 | Good |
+| `ferrox-shell` | 119 | URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-api` | 34 | Good |
 | `ferrox-ai` | 15 | Truncation, prompt building, SSE parser |
 | `ferrox-config` | 10 | Good for pure logic; no filesystem tests |
 | `ferrox-net` | 5 | Client options; one `#[ignore]`d network test |

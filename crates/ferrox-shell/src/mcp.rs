@@ -239,7 +239,9 @@ fn catalogue() -> Value {
         t("browser_screenshot",
           "Capture what the current page looks like and return it as an image. \
            Captures the visible viewport by default; set full_page to take in \
-           the whole document at once. Use this to check layout, read text that \
+           the whole document at once, or give a ref or selector to capture just \
+           that element, scrolled into view first and cropped to its box — the \
+           cheapest way to look closely at one thing. Use this to check layout, read text that \
            is in images, or confirm an action had the effect you expected. A \
            large capture is scaled down to stay affordable, and the reply says \
            so when that happens.",
@@ -273,7 +275,19 @@ fn catalogue() -> Value {
                                   visible to the user; only one can run at a \
                                   time. Very long documents are captured from \
                                   the top and the reply says how much was left \
-                                  off."
+                                  off. Not with ref or selector."
+              },
+              "ref": {
+                  "type": "string",
+                  "description": "Capture only this element: a ref from the \
+                                  latest browser_snapshot, like e12. An element \
+                                  taller or wider than the viewport is captured \
+                                  from its top-left, and the reply says it was cut."
+              },
+              "selector": {
+                  "type": "string",
+                  "description": "Capture only the first element matching this \
+                                  CSS selector, if there is no ref to use."
               }
           }})),
 
@@ -566,9 +580,17 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
             url:   req_str(args, "url")?,
             title: req_str(args, "title")?,
         },
-        "browser_screenshot"   => BrowserCommand::Screenshot {
-            options: capture_options(args)?,
-        },
+        "browser_screenshot"   => {
+            let options = capture_options(args)?;
+            match optional_target(args)? {
+                None => BrowserCommand::Screenshot { options },
+                Some(_) if options.full_page => return Err((
+                    -32602,
+                    "full_page captures the whole document; leave it out to capture one element".into(),
+                )),
+                Some(target) => BrowserCommand::ScreenshotElement { target, options },
+            }
+        }
         // Clamped rather than rejected, like `max_width`: an oversized limit
         // only means "all of them", and zero would be a request for nothing.
         "browser_snapshot"     => BrowserCommand::Snapshot {
@@ -837,6 +859,8 @@ mod tests {
     /// are about the encoding rather than about image processing.
     fn sample_capture(width: u32, source_width: u32) -> ferrox_api::CapturedImage {
         ferrox_api::CapturedImage {
+            subject:       None,
+            notes:         Vec::new(),
             format:        ImageFormat::Png,
             // The PNG signature, so the encoding is exercised on bytes that are
             // not valid UTF-8 — the case a text block could not carry at all.
@@ -894,6 +918,8 @@ mod tests {
         // `resources/read` serves JSON and has nowhere to put an image block.
         // Better to say what was withheld than to inline a megabyte of base64.
         let text = response_text(BrowserResponse::Image(ferrox_api::CapturedImage {
+            subject:       None,
+            notes:         Vec::new(),
             bytes: vec![0; 2048],
             ..sample_capture(200, 200)
         }));
@@ -1178,6 +1204,25 @@ mod tests {
             json!({ "text": "x", "timeout_ms": "soon" }),
         ] {
             assert_eq!(wait(args.clone()).map(|_| ()), Err(-32602), "{args}");
+        }
+    }
+
+    #[test]
+    fn a_screenshot_with_a_target_is_of_that_element() {
+        match parse_command("browser_screenshot", &json!({ "ref": "[e8]", "max_width": 300 })).unwrap() {
+            BrowserCommand::ScreenshotElement { target, options } => {
+                assert_eq!(target, ElementTarget::Ref("e8".into()));
+                assert_eq!(options.max_width, Some(300));
+            }
+            other => panic!("expected an element capture, got {other:?}"),
+        }
+        assert!(matches!(
+            parse_command("browser_screenshot", &json!({})).unwrap(),
+            BrowserCommand::Screenshot { .. },
+        ));
+        for args in [json!({ "ref": "e8", "full_page": true }), json!({ "ref": "e8", "selector": "a" })] {
+            let err = parse_command("browser_screenshot", &args).expect_err("should reject");
+            assert_eq!(err.0, -32602, "{args}");
         }
     }
 

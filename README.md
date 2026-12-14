@@ -22,8 +22,8 @@ history, bookmarks, theme), tab groups, find-in-page, session restore, favicons,
 address-bar history suggestions, a streaming Claude sidebar, and a 25-tool MCP
 server.
 
-**What doesn't yet:** no element-cropped screenshots. A model can snapshot the
-page, click, hover, type, select and press keys by element ref, and wait for
+**What doesn't yet:** a model can snapshot the page, screenshot it or one
+element of it, click, hover, type, select and press keys by element ref, and wait for
 an element, text, or the page settling — but it asks to wait; nothing pushes
 page changes to it. No tool
 allowlists or confirmation prompts, which is why you should give a model its own

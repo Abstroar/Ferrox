@@ -255,6 +255,25 @@ Lanczos3 downscale of a 1280×3427 capture. In a release build that is a fractio
 of the 0.3 s total. Unoptimised it was ~4 s with the window frozen, so the root
 `Cargo.toml` builds `image` and its codecs at `opt-level = 3` even in dev.
 
+### Element capture
+
+`BrowserCommand::ScreenshotElement` starts an `ElementShotJob` in
+`BrowserState::element_shots` (`capture_element`), advanced by
+`poll_element_shots`: `Measuring` (`element.js`, answered as
+`ElementShotEvent::Measured` and read by `parse_element_measure`), `Painting`
+for `PAINT_GRACE` only if the script scrolled, `Capturing` (`capture_png`,
+answered as `Captured`). Events carry the job id; `ELEMENT_CAPTURE_TIMEOUT`
+(10 s) ends a job whose callback never comes. Several may run at once — none
+resizes the WebView.
+
+The image work is pure and in `capture.rs`: `element_region` maps the CSS box
+onto the capture's pixels (scale = capture width / `innerWidth`, rounded
+outwards, clipped to the capture, reporting whether it clipped),
+`fit_region` crops then sizes like `fit`, and `fit_element` does both and sets
+`CapturedImage::subject` and `notes` for the caption. `resolveTarget` — ref or
+selector to element — moved from `action.js` into `page.js` so the capture
+resolves exactly as the actions do.
+
 ## Element snapshot
 
 `browser_snapshot` is a plain `inject_js` with `JsTransformer::Snapshot`: one
@@ -402,7 +421,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-112 tests, covering everything here that runs without a window: `normalise_url`,
+119 tests, covering everything here that runs without a window: `normalise_url`,
 `page_origin`, `build_visuals` (including the readability guard on
 `theme.text_color`), `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
 the full-page job's timing (`next_full_page_action`), settle and regrow rules

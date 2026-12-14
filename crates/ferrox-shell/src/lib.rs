@@ -289,6 +289,88 @@ fn wait_timeout_message(timeout: Duration, last_seen: Option<&str>) -> String {
     )
 }
 
+// ── Element capture ───────────────────────────────────────────────────────────
+//
+// `browser_screenshot` with a ref or selector: measure the element (scrolling
+// it into view if need be), let the page paint if it scrolled, capture the
+// viewport, crop. Two callbacks and a wait between them, so a job advanced from
+// `poll()` like the full-page capture — but many may run, since none of them
+// resizes anything.
+
+/// The body of the element-capture measuring script.
+const ELEMENT_JS: &str = include_str!("element.js");
+
+/// Measure, paint and capture, together. Each is quick; this only catches a
+/// callback that never comes.
+const ELEMENT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn element_capture_script(target: &ElementTarget) -> String {
+    let args = match target {
+        ElementTarget::Ref(r)      => serde_json::json!({ "ref": r }),
+        ElementTarget::Selector(s) => serde_json::json!({ "selector": s }),
+    };
+    page_script("args", &args.to_string(), ELEMENT_JS)
+}
+
+/// What the measuring script found.
+#[derive(Debug, PartialEq)]
+struct ElementMeasure {
+    /// The element as a snapshot names it: `[e8] button "Pay now"`.
+    subject:  String,
+    notes:    Vec<String>,
+    bbox:     capture::ElementBox,
+    /// It was scrolled into view, so the page needs a moment to paint.
+    scrolled: bool,
+}
+
+fn parse_element_measure(raw: &str) -> Result<ElementMeasure, String> {
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_string());
+    }
+    let num = |k: &str| v[k].as_f64();
+    let (Some(x), Some(y), Some(width), Some(height), Some(viewport_width)) =
+        (num("x"), num("y"), num("width"), num("height"), num("viewport_width"))
+    else {
+        return Err(format!(
+            "the page did not report where the element is; it answered: {}",
+            raw.chars().take(200).collect::<String>(),
+        ));
+    };
+    let element: ferrox_api::SnapshotElement = serde_json::from_value(v["element"].clone())
+        .map_err(|e| format!("the page described the element unreadably ({e})"))?;
+    Ok(ElementMeasure {
+        subject:  element.render(),
+        notes:    v["notes"].as_array().into_iter().flatten()
+            .filter_map(|n| n.as_str().map(String::from)).collect(),
+        bbox:     capture::ElementBox { x, y, width, height, viewport_width },
+        scrolled: v["scrolled"].as_bool().unwrap_or(false),
+    })
+}
+
+struct ElementShotJob {
+    id:        u64,
+    tab_id:    String,
+    options:   CaptureOptions,
+    reply:     oneshot::Sender<BrowserResponse>,
+    issued_at: Instant,
+    stage:     ElementShotStage,
+}
+
+enum ElementShotStage {
+    /// Waiting on `element.js`.
+    Measuring,
+    /// Scrolled; letting the page paint until `until`.
+    Painting  { until: Instant, measure: ElementMeasure },
+    /// `CapturePreview` is running.
+    Capturing { measure: ElementMeasure },
+}
+
+enum ElementShotEvent {
+    Measured(String),
+    Captured(Result<Vec<u8>, String>),
+}
+
 // ── Pending WebView2 callbacks ────────────────────────────────────────────────
 
 /// How long a command waits for its WebView2 callback before its reply channel
@@ -988,6 +1070,12 @@ struct BrowserState {
     full_page:         Option<FullPageJob>,
     next_full_page_id: u64,
 
+    /// Element captures in progress, and their callbacks tagged by job id.
+    element_tx:           mpsc::UnboundedSender<(u64, ElementShotEvent)>,
+    element_rx:           mpsc::UnboundedReceiver<(u64, ElementShotEvent)>,
+    element_shots:        Vec<ElementShotJob>,
+    next_element_shot_id: u64,
+
     /// Probe answers for `browser_wait_for`, tagged with their job's id.
     wait_tx:      mpsc::UnboundedSender<(u64, String)>,
     wait_rx:      mpsc::UnboundedReceiver<(u64, String)>,
@@ -1008,6 +1096,7 @@ impl BrowserState {
         let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
         let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
         let (wait_tx, wait_rx) = mpsc::unbounded_channel::<(u64, String)>();
+        let (element_tx, element_rx) = mpsc::unbounded_channel::<(u64, ElementShotEvent)>();
         let initial_tab = TabState::new(webview, event_rx, "tab-0".to_string());
 
         Ok(Self {
@@ -1037,6 +1126,10 @@ impl BrowserState {
             full_page_rx:        full_page_rx,
             full_page:           None,
             next_full_page_id:   0,
+            element_tx,
+            element_rx,
+            element_shots:        Vec::new(),
+            next_element_shot_id: 0,
             wait_tx,
             wait_rx,
             waits:        Vec::new(),
@@ -1179,6 +1272,7 @@ impl BrowserState {
 
         self.poll_full_page();
         self.poll_waits();
+        self.poll_element_shots();
     }
 
     // ── Navigation proxy methods ──────────────────────────────────────────────
@@ -1396,6 +1490,9 @@ impl BrowserState {
             }
             BrowserCommand::Screenshot { options } => {
                 self.capture_viewport(options, tx);
+            }
+            BrowserCommand::ScreenshotElement { target, options } => {
+                self.capture_element(&target, options, tx);
             }
             BrowserCommand::Snapshot { limit } => {
                 self.inject_js(&snapshot_script(limit), JsTransformer::Snapshot, tx);
@@ -1688,6 +1785,106 @@ impl BrowserState {
                 let _ = tx.send((id, wrap(raw)));
             })
             .map_err(|e| format!("script evaluation failed: {e}"))
+    }
+
+    // -- Element capture ------------------------------------------------------
+
+    /// Begin capturing one element of the active tab.
+    fn capture_element(
+        &mut self,
+        target:  &ElementTarget,
+        options: CaptureOptions,
+        tx:      oneshot::Sender<BrowserResponse>,
+    ) {
+        let id = self.next_element_shot_id;
+        self.next_element_shot_id += 1;
+        let ev_tx = self.element_tx.clone();
+        let sent = self.tab().webview.evaluate_script_with_callback(
+            &element_capture_script(target),
+            move |raw| { let _ = ev_tx.send((id, ElementShotEvent::Measured(raw))); },
+        );
+        if let Err(e) = sent {
+            let _ = tx.send(BrowserResponse::Error(format!("script evaluation failed: {e}")));
+            return;
+        }
+        self.element_shots.push(ElementShotJob {
+            id,
+            tab_id:    self.tab().tab_id.clone(),
+            options,
+            reply:     tx,
+            issued_at: Instant::now(),
+            stage:     ElementShotStage::Measuring,
+        });
+    }
+
+    fn poll_element_shots(&mut self) {
+        while let Ok((id, event)) = self.element_rx.try_recv() {
+            let Some(i) = self.element_shots.iter().position(|j| j.id == id) else { continue };
+            match event {
+                ElementShotEvent::Measured(raw) => match parse_element_measure(&raw) {
+                    Err(e) => self.finish_element_shot(i, Err(e)),
+                    Ok(measure) if measure.scrolled => {
+                        let until = Instant::now() + PAINT_GRACE;
+                        self.element_shots[i].stage = ElementShotStage::Painting { until, measure };
+                    }
+                    Ok(measure) => self.start_element_capture(i, measure),
+                },
+                ElementShotEvent::Captured(result) => {
+                    let job = self.element_shots.swap_remove(i);
+                    let image = match job.stage {
+                        ElementShotStage::Capturing { measure } => result.and_then(|png| {
+                            capture::fit_element(
+                                &png, &job.options, &measure.bbox, measure.subject, measure.notes,
+                            )
+                        }),
+                        _ => Err("internal error: a capture arrived before its measurement".into()),
+                    };
+                    let _ = job.reply.send(match image {
+                        Ok(image) => BrowserResponse::Image(image),
+                        Err(e)    => BrowserResponse::Error(e),
+                    });
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.element_shots.len() {
+            let job = &self.element_shots[i];
+            if now.duration_since(job.issued_at) >= ELEMENT_CAPTURE_TIMEOUT {
+                self.finish_element_shot(i, Err("the element capture did not complete in time".into()));
+                continue;
+            }
+            if matches!(job.stage, ElementShotStage::Painting { until, .. } if now >= until) {
+                let stage = std::mem::replace(&mut self.element_shots[i].stage, ElementShotStage::Measuring);
+                if let ElementShotStage::Painting { measure, .. } = stage {
+                    self.start_element_capture(i, measure);
+                    continue; // it may have finished, and moved another job into `i`
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Photograph the viewport of job `i`'s tab, now that its element is in view.
+    fn start_element_capture(&mut self, i: usize, measure: ElementMeasure) {
+        let job = &self.element_shots[i];
+        let Some(idx) = self.tab_index(&job.tab_id) else {
+            return self.finish_element_shot(i, Err("the tab was closed mid-capture".into()));
+        };
+        let (id, ev_tx) = (job.id, self.element_tx.clone());
+        self.element_shots[i].stage = ElementShotStage::Capturing { measure };
+        capture::capture_png(&self.tabs[idx].webview, move |result| {
+            let _ = ev_tx.send((id, ElementShotEvent::Captured(result)));
+        });
+    }
+
+    /// End job `i` with an error.
+    fn finish_element_shot(&mut self, i: usize, result: Result<(), String>) {
+        let job = self.element_shots.swap_remove(i);
+        if let Err(e) = result {
+            let _ = job.reply.send(BrowserResponse::Error(e));
+        }
     }
 
     // -- Waiting --------------------------------------------------------------
@@ -2966,7 +3163,7 @@ mod tests {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with("//"))
             .collect::<Vec<_>>();
-        for (file, src) in [("page.js", PAGE_JS), ("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS), ("wait.js", WAIT_JS)] {
+        for (file, src) in [("page.js", PAGE_JS), ("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS), ("wait.js", WAIT_JS), ("element.js", ELEMENT_JS)] {
             let lines = code_lines(src);
             assert!(!lines[0].starts_with("(function"), "{file} must not wrap itself");
         }
@@ -2974,7 +3171,7 @@ mod tests {
             !PAGE_JS.lines().any(|l| l.starts_with("return")),
             "page.js runs ahead of every body and must not return",
         );
-        for (file, src) in [("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS), ("wait.js", WAIT_JS)] {
+        for (file, src) in [("snapshot.js", SNAPSHOT_JS), ("action.js", ACTION_JS), ("wait.js", WAIT_JS), ("element.js", ELEMENT_JS)] {
             let last = code_lines(src).last().copied().unwrap_or_default();
             assert!(last.starts_with("return "), "{file} must end by returning its result");
         }
@@ -3022,6 +3219,27 @@ mod tests {
 
         let js = action_script("press", None, serde_json::json!({ "key": "Shift+Tab" }));
         assert_eq!(arg_of(&js), serde_json::json!({ "op": "press", "key": "Shift+Tab" }));
+    }
+
+    #[test]
+    fn an_element_measurement_parses_or_carries_the_pages_reason() {
+        let m = parse_element_measure(
+            r#"{"element":{"ref":"e8","role":"button","name":"Pay now"},"notes":["n"],
+                "scrolled":true,"x":10.5,"y":20,"width":100,"height":40,"viewport_width":1280}"#,
+        ).unwrap();
+        assert_eq!(m.subject, r#"[e8] button "Pay now""#);
+        assert_eq!(m.notes, vec!["n".to_string()]);
+        assert!(m.scrolled);
+        assert_eq!(m.bbox, capture::ElementBox {
+            x: 10.5, y: 20.0, width: 100.0, height: 40.0, viewport_width: 1280.0,
+        });
+
+        assert_eq!(
+            parse_element_measure(r#"{"error":"[e3] link is not visible."}"#),
+            Err("[e3] link is not visible.".to_string()),
+        );
+        // A script that threw comes back as null.
+        assert!(parse_element_measure("null").unwrap_err().contains("did not report"));
     }
 
     #[test]

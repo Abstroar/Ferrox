@@ -118,6 +118,10 @@ pub enum CaptureScope {
     /// The top of a document too tall to capture whole. `document_height` is
     /// what the full document measures, in CSS pixels.
     FullPageTruncated { document_height: u32 },
+    /// One element, cropped out of the viewport. `clipped` when the element
+    /// did not fit in the viewport, so only part of it was captured; its size
+    /// on the page, in CSS pixels, is `css_width` × `css_height`.
+    Element { clipped: bool, css_width: u32, css_height: u32 },
 }
 
 /// A captured image, and what it cost to fit inside the response budget.
@@ -136,6 +140,12 @@ pub struct CapturedImage {
     pub source_height: u32,
     /// How much of the page these pixels cover.
     pub scope:         CaptureScope,
+    /// What the image is of, when that is narrower than the page: the element
+    /// of an element capture, as a snapshot names it — `[e8] button "Pay now"`.
+    pub subject:       Option<String>,
+    /// Anything else the model should know about the capture, each sent on its
+    /// own line after the caption: a selector that matched several elements.
+    pub notes:         Vec<String>,
 }
 
 impl CapturedImage {
@@ -163,6 +173,8 @@ impl CapturedImage {
             CaptureScope::FullPage                 => "the full page".to_string(),
             CaptureScope::FullPageTruncated { .. } =>
                 format!("the top {} px of the page", self.source_height),
+            CaptureScope::Element { .. } =>
+                self.subject.clone().unwrap_or_else(|| "one element".to_string()),
         };
 
         let mut line = if self.was_downscaled() {
@@ -182,7 +194,48 @@ impl CapturedImage {
                  scroll or read the page text to reach the rest.",
             ));
         }
+        if let CaptureScope::Element { clipped: true, css_width, css_height } = self.scope {
+            line.push_str(&format!(
+                " The element is {css_width}\u{d7}{css_height} px on the page, larger than the \
+                 viewport, so this is only the part that fits on screen.",
+            ));
+        }
+        for note in &self.notes {
+            line.push('\n');
+            line.push_str(note);
+        }
         line
+    }
+}
+
+#[cfg(test)]
+mod element_capture_tests {
+    use super::*;
+
+    fn element_image(clipped: bool, notes: Vec<String>) -> CapturedImage {
+        CapturedImage {
+            format: ImageFormat::Png, bytes: vec![], width: 240, height: 80,
+            source_width: 240, source_height: 80,
+            scope: CaptureScope::Element { clipped, css_width: 160, css_height: 2400 },
+            subject: Some(r#"[e8] button "Pay now""#.into()),
+            notes,
+        }
+    }
+
+    #[test]
+    fn an_element_capture_is_captioned_with_the_element() {
+        assert_eq!(
+            element_image(false, vec![]).describe(),
+            "PNG screenshot of [e8] button \"Pay now\", 240\u{d7}80.",
+        );
+    }
+
+    #[test]
+    fn a_clipped_element_says_it_was_cut_and_notes_follow() {
+        let line = element_image(true, vec![".pay matched 2 elements; this was the first.".into()])
+            .describe();
+        assert!(line.contains("160\u{d7}2400 px on the page"), "{line}");
+        assert!(line.ends_with("\n.pay matched 2 elements; this was the first."), "{line}");
     }
 }
 
@@ -287,7 +340,9 @@ impl PageSnapshot {
 }
 
 impl SnapshotElement {
-    fn render(&self) -> String {
+    /// The element's snapshot line: `[e8] button "Pay now"`, then whatever
+    /// value and state it carries.
+    pub fn render(&self) -> String {
         let Some(reference) = &self.reference else {
             let level = usize::from(self.level.unwrap_or(1).clamp(1, 6));
             return format!("{} {}", "#".repeat(level), self.name);
@@ -417,6 +472,9 @@ pub enum BrowserCommand {
     /// The viewport by default, or the whole document when
     /// `options.full_page` is set. Answered with [`BrowserResponse::Image`].
     Screenshot     { options: CaptureOptions },
+    /// Capture one element of the active tab: scrolled into view if it is not,
+    /// then cropped out of the viewport. Answered with [`BrowserResponse::Image`].
+    ScreenshotElement { target: ElementTarget, options: CaptureOptions },
     /// List the active tab's visible interactive elements, each with a `ref`,
     /// up to `limit` of them. Answered with [`BrowserResponse::Snapshot`].
     Snapshot       { limit: usize },
@@ -721,6 +779,8 @@ mod tests {
     /// survives a trip somewhere.
     fn sample_image() -> CapturedImage {
         CapturedImage {
+            subject:       None,
+            notes:         Vec::new(),
             format:        ImageFormat::Png,
             // The PNG magic number — enough to prove the bytes arrive intact.
             bytes:         vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
@@ -804,6 +864,8 @@ mod tests {
     #[test]
     fn a_downscaled_capture_reports_both_sizes() {
         let image = CapturedImage {
+            subject:       None,
+            notes:         Vec::new(),
             format: ImageFormat::Jpeg,
             width: 640,
             height: 352,
@@ -848,6 +910,8 @@ mod tests {
     #[test]
     fn a_full_page_capture_says_so_rather_than_claiming_the_viewport() {
         let image = CapturedImage {
+            subject:       None,
+            notes:         Vec::new(),
             height:        3000,
             source_height: 3000,
             scope:         CaptureScope::FullPage,
@@ -864,6 +928,8 @@ mod tests {
     #[test]
     fn a_truncated_capture_names_both_what_it_shows_and_what_it_missed() {
         let image = CapturedImage {
+            subject:       None,
+            notes:         Vec::new(),
             width:         490,
             height:        1568,
             source_width:  1280,

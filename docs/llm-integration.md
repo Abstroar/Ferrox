@@ -88,7 +88,7 @@ requires (`mcp.rs:95`).
 | `browser_get_history` | `limit?` | JSON array of history entries |
 | `browser_get_bookmarks` | — | JSON array of bookmarks |
 | `browser_add_bookmark` | `url`, `title` | OK |
-| `browser_screenshot` | `format?`, `max_width?`, `full_page?` | The viewport or whole document as an MCP `image` block, captioned with its size |
+| `browser_screenshot` | `format?`, `max_width?`, `full_page?` or `ref?`/`selector?` | The viewport, the whole document, or one element as an MCP `image` block, captioned with its size — see [Element capture](#element-capture) |
 | `browser_snapshot` | `limit?` | Visible interactive elements, one per line, each with a `ref` — see [Snapshots](#snapshots) |
 | `browser_click` | `ref` or `selector` | `Clicked [e8] button "Pay now".`, or why it refused — see [Acting on elements](#acting-on-elements) |
 | `browser_hover` | `ref` or `selector` | `Hovered [e3] generic "Products".`, or why it refused |
@@ -208,6 +208,23 @@ to the content area, so a capture contains the page and none of ferrox's toolbar
 tab strip, or sidebar — the frame a model driving the page should be reasoning
 about.
 
+### Element capture
+
+With a `ref` or `selector` (not with `full_page`), the capture is of one
+element: `element.js` resolves it like the action tools and refuses if it is
+hidden; if it is not wholly on screen it is scrolled into view — centred if it
+fits, top-left first if not — and given 150 ms to paint; the viewport is
+captured; and the element's box is cropped out. The crop's scale is the
+capture's width over the page's `innerWidth`, so display scaling and zoom need
+no special case. The result is sized like any capture, so `max_width` and
+`format` apply.
+
+The caption names the element as a snapshot would — `PNG screenshot of [e8]
+button "Pay now", 240×80.` — and adds a line when a selector matched several
+elements. An element larger than the viewport is captured from its top-left
+and the caption says so, giving its full size on the page. Verified by decoding
+the returned pixels, at the display's own scaling.
+
 ### Full-page capture
 
 `full_page: true` photographs the whole document by briefly *making the viewport
@@ -269,8 +286,6 @@ Honest gaps, not planned features dressed up as limitations:
 
 - **A wait blocks the server.** Requests are handled one at a time, so other
   tools wait behind a `browser_wait_for` — up to its 30 s cap.
-- **No element capture.** A screenshot is the viewport or the whole document;
-  there is no way to crop to one element. See [roadmap.md](roadmap.md).
 - **No page-change notification.** MCP is strictly request/response here; the
   model cannot subscribe to navigations or DOM mutations.
 - **No file uploads, and no custom dropdowns in one call.** A file input

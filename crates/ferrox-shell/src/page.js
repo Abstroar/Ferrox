@@ -143,3 +143,47 @@ function queryDeep(root, selector, out) {
   }
   return out;
 }
+
+// The element a tool call names: `t.ref`, from a snapshot, or else the first
+// match for `t.selector`. Returns `{ el, notes }`, or `{ error }` with a
+// sentence the model can act on.
+function resolveTarget(t) {
+  if (t.ref) {
+    var weak = reg.byRef.get(t.ref);
+    if (!weak) {
+      return { error: reg.next === 1
+        ? "There is no " + t.ref + " on this page: no snapshot has been taken " +
+          "since it loaded, and refs do not survive a navigation. Take a " +
+          "browser_snapshot and use a ref from it."
+        : "There is no " + t.ref + " on this page. Refs do not survive a " +
+          "navigation; take a new browser_snapshot and use a ref from it." };
+    }
+    var el = weak.deref();
+    // A removed element can outlive its removal until it is collected, so
+    // dereferencing is not enough: it has to still be in the document.
+    if (!el || !el.isConnected) {
+      return { error: t.ref + " is stale: that element has been removed from " +
+        "the page since the snapshot. Take a new browser_snapshot." };
+    }
+    return { el: el, notes: [] };
+  }
+
+  var matches;
+  try {
+    matches = queryDeep(document, t.selector, []);
+  } catch (e) {
+    return { error: "Not a valid CSS selector: " + JSON.stringify(t.selector) +
+      " (" + e.message + ")." };
+  }
+  if (!matches.length) {
+    return { error: "Nothing on the page matches " + JSON.stringify(t.selector) +
+      ". Take a browser_snapshot to see what is there." };
+  }
+  // A selector naming several things is acted on at the first, but said so:
+  // "the first .btn" is rarely what the model meant.
+  var notes = matches.length > 1
+    ? [t.selector + " matched " + matches.length + " elements; this was the first " +
+       "in document order. Use a ref from browser_snapshot to pick another."]
+    : [];
+  return { el: matches[0], notes: notes };
+}

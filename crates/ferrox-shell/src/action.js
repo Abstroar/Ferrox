@@ -24,47 +24,6 @@
 // is inserted — are performed here, and only when the page did not cancel the
 // keydown. See `pressKey`.
 
-function resolve() {
-  if (args.ref) {
-    var weak = reg.byRef.get(args.ref);
-    if (!weak) {
-      return { error: reg.next === 1
-        ? "There is no " + args.ref + " on this page: no snapshot has been taken " +
-          "since it loaded, and refs do not survive a navigation. Take a " +
-          "browser_snapshot and use a ref from it."
-        : "There is no " + args.ref + " on this page. Refs do not survive a " +
-          "navigation; take a new browser_snapshot and use a ref from it." };
-    }
-    var el = weak.deref();
-    // A removed element can outlive its removal until it is collected, so
-    // dereferencing is not enough: it has to still be in the document.
-    if (!el || !el.isConnected) {
-      return { error: args.ref + " is stale: that element has been removed from " +
-        "the page since the snapshot. Take a new browser_snapshot." };
-    }
-    return { el: el, notes: [] };
-  }
-
-  var matches;
-  try {
-    matches = queryDeep(document, args.selector, []);
-  } catch (e) {
-    return { error: "Not a valid CSS selector: " + JSON.stringify(args.selector) +
-      " (" + e.message + ")." };
-  }
-  if (!matches.length) {
-    return { error: "Nothing on the page matches " + JSON.stringify(args.selector) +
-      ". Take a browser_snapshot to see what is there." };
-  }
-  // A selector naming several things is acted on at the first, but said so:
-  // "the first .btn" is rarely what the model meant.
-  var notes = matches.length > 1
-    ? [args.selector + " matched " + matches.length + " elements; this was the first " +
-       "in document order. Use a ref from browser_snapshot to pick another."]
-    : [];
-  return { el: matches[0], notes: notes };
-}
-
 // Whether `node` is `el` or inside it, crossing shadow boundaries upwards.
 function within(node, el) {
   for (var n = node; n; n = n.parentNode || n.host) {
@@ -618,7 +577,7 @@ function pressAction(el, notes, targeted) {
 var targeted = !!(args.ref || args.selector);
 var el, notes;
 if (targeted) {
-  var found = resolve();
+  var found = resolveTarget(args);
   if (found.error) return found;
   el = found.el;
   notes = found.notes;

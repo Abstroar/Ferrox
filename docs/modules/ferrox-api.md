@@ -3,7 +3,7 @@
 **The typed vocabulary the MCP server and the browser event loop share.**
 
 A leaf crate: it depends on `tokio`, `serde`, and `serde_json`, and on nothing in
-ferrox. That is the point. It is the smallest crate and the best tested — 32
+ferrox. That is the point. It is the smallest crate and the best tested — 34
 tests, 980 lines.
 
 ## Why it exists
@@ -60,7 +60,7 @@ the worst case.
 |---|---|
 | `ImageFormat` | `Png` (default) or `Jpeg`; owns `mime()` and the wire spelling in `parse()` |
 | `CaptureOptions` | `format`, optional `max_width`, and `full_page` — the one field that makes a capture *more* expensive |
-| `CaptureScope` | What the pixels cover: `Viewport`, `FullPage`, or `FullPageTruncated { document_height }` |
+| `CaptureScope` | What the pixels cover: `Viewport`, `FullPage`, `FullPageTruncated { document_height }`, or `Element { clipped, css_width, css_height }` |
 | `CapturedImage` | bytes, delivered `width`/`height`, `source_width`/`source_height`, and its `scope` |
 
 `CapturedImage` keeps **both** sizes so `describe()` can say when the image is
@@ -142,7 +142,7 @@ the model as MCP errors.
 
 ## Testing
 
-32 tests, all offline, covering send/receive round trips per command shape,
+34 tests, all offline, covering send/receive round trips per command shape,
 `Send + Clone` bounds on the sender, serde round trips for every data type, the
 sender-after-receiver-drop error path, every wording `CapturedImage::describe`
 can produce, snapshot parsing and rendering — including a name that tries to
