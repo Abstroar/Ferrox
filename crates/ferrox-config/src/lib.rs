@@ -43,7 +43,7 @@ pub enum ConfigError {
 /// placements while the toolbar stayed a hardcoded top panel, which is a worse
 /// failure than not offering the setting at all. Unknown keys in `config.toml`
 /// are ignored, so files that still carry one keep loading.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeConfig {
     /// Accent color used for active tabs, buttons, and highlights. Hex `#rrggbb`.
     #[serde(default = "default_primary_color")]
@@ -99,7 +99,7 @@ impl ThemeConfig {
 // ── Network ───────────────────────────────────────────────────────────────────
 
 /// Per-profile network settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkConfig {
     /// Optional HTTP/HTTPS proxy URL, e.g. `"http://proxy.corp:8080"`.
     ///
@@ -217,7 +217,7 @@ pub struct McpConfig {
 // ── Startup ───────────────────────────────────────────────────────────────────
 
 /// Behaviour when the profile is first opened.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartupConfig {
     /// URL opened in the first tab at launch and in every new tab. An empty
     /// string — the default — leaves new tabs blank. Bare input like
@@ -256,7 +256,7 @@ impl Default for StartupConfig {
 
 /// Top-level profile configuration, serialized as `config.toml` inside the
 /// profile directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     /// Human-readable display name (same as the directory name).
     pub name: String,

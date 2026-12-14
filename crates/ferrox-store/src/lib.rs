@@ -257,6 +257,19 @@ impl Store {
             .execute("DELETE FROM history WHERE visited_at < ?1", params![cutoff])?)
     }
 
+    /// Delete every visit to `url`. Returns how many were deleted.
+    pub fn delete_history_url(&self, url: &str) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM history WHERE url = ?1", params![url])?)
+    }
+
+    /// Delete all history. Bookmarks are not touched. Returns how many visits
+    /// were deleted.
+    pub fn clear_history(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM history", [])?)
+    }
+
     /// Return the most recent N history entries.
     pub fn recent_history(&self, limit: u32) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(
@@ -315,6 +328,17 @@ impl Store {
     pub fn remove_bookmark(&self, url: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        Ok(())
+    }
+
+    /// Rename a bookmark; an empty title clears it. Does nothing when `url`
+    /// is not bookmarked.
+    pub fn set_bookmark_title(&self, url: &str, title: &str) -> Result<()> {
+        let title = Some(title.trim()).filter(|t| !t.is_empty());
+        self.conn.execute(
+            "UPDATE bookmarks SET title = ?2 WHERE url = ?1",
+            params![url, title],
+        )?;
         Ok(())
     }
 
@@ -607,6 +631,43 @@ mod tests {
         // Fewer rows than `keep`: nothing deleted.
         assert_eq!(store.tidy_audit(100).unwrap(), 0);
         assert_eq!(store.recent_audit(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn history_can_be_deleted_by_url_or_all_at_once() {
+        let store = Store::open_in_memory().unwrap();
+        store.add_history("https://a.test/", Some("A")).unwrap();
+        store.add_history("https://a.test/", Some("A")).unwrap();
+        store.add_history("https://b.test/", None).unwrap();
+        store.add_bookmark("https://a.test/", Some("A")).unwrap();
+
+        assert_eq!(store.delete_history_url("https://a.test/").unwrap(), 2);
+        let left: Vec<_> = store
+            .recent_history(10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.url)
+            .collect();
+        assert_eq!(left, ["https://b.test/"]);
+
+        assert_eq!(store.clear_history().unwrap(), 1);
+        assert!(store.recent_history(10).unwrap().is_empty());
+        assert!(
+            store.is_bookmarked("https://a.test/").unwrap(),
+            "bookmarks stay"
+        );
+    }
+
+    #[test]
+    fn a_bookmark_can_be_renamed() {
+        let store = Store::open_in_memory().unwrap();
+        store.add_bookmark("https://a.test/", Some("Old")).unwrap();
+        store
+            .set_bookmark_title("https://a.test/", " New ")
+            .unwrap();
+        assert_eq!(store.bookmarks().unwrap()[0].title.as_deref(), Some("New"));
+        store.set_bookmark_title("https://a.test/", "  ").unwrap();
+        assert_eq!(store.bookmarks().unwrap()[0].title, None);
     }
 
     #[test]

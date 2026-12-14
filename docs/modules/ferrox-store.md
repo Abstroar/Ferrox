@@ -76,7 +76,7 @@ arguments include anything a model typed into a page.
 
 `add_history` inserts a row **per visit**, never deduplicating, which is what
 makes `search_history` need `GROUP BY url` with `MAX(visited_at)`.
-`prune_history(days)` deletes visits older than `days` (0 keeps everything);
+`delete_history_url(url)` drops every visit to one URL and `clear_history()` all of them (bookmarks untouched); `set_bookmark_title(url, title)` renames a bookmark, an empty title clearing it. `prune_history(days)` deletes visits older than `days` (0 keeps everything);
 the shell calls it when a profile opens, with the profile's
 `history.keep_days` (90 by default, as in Chrome). Bookmarks are never pruned.
 
