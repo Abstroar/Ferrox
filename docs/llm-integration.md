@@ -58,7 +58,9 @@ Claude Code takes the same command line, in a project's `.mcp.json` or with
 claude mcp add ferrox -- C:/path/to/ferrox.exe --mcp --profile agent
 ```
 
-The browser does not exit when the MCP client disconnects; close its window.
+A browser started with `--mcp` exits when its MCP client disconnects (stdin
+closes), saving its session first. It exists for that client; a browser you
+opened yourself, without `--mcp`, is unaffected.
 
 ### Protocol
 

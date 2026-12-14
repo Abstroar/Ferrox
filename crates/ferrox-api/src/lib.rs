@@ -664,6 +664,13 @@ impl CommandReceiver {
         self.0.try_recv().ok()
     }
 
+    /// Whether every sender is gone: the MCP server has stopped, because its
+    /// client closed stdin or the pipe broke. Commands already queued can
+    /// still be received; drain with [`try_recv`](Self::try_recv) first.
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
     /// Blocking async receive — for use in the ferrox-mcp server task.
     pub async fn recv(&mut self) -> Option<CommandRequest> {
         self.0.recv().await
@@ -694,6 +701,17 @@ mod tests {
         assert_send(&sender);
         assert_clone(&sender);
         let _ = sender.clone();
+    }
+
+    #[test]
+    fn the_bus_reports_closed_once_every_sender_is_gone() {
+        let (sender, rx) = command_bus();
+        let other = sender.clone();
+        assert!(!rx.is_closed());
+        drop(sender);
+        assert!(!rx.is_closed());
+        drop(other);
+        assert!(rx.is_closed());
     }
 
     #[test]

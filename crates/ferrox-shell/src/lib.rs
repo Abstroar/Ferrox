@@ -3920,6 +3920,17 @@ impl ApplicationHandler for App {
                     let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
                 }
             }
+            // The MCP server stopped: its client went away. A browser started
+            // with `--mcp` exists for that client, so it goes too, saving its
+            // session as a closed window would.
+            if rx.is_closed() {
+                tracing::info!("MCP client disconnected — exiting");
+                if let Some(st) = browser_state.as_mut() {
+                    st.save_session();
+                }
+                event_loop.exit();
+                return;
+            }
         }
         if repaint_at.is_some_and(|at| at <= Instant::now()) {
             *repaint_at = None;

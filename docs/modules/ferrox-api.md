@@ -131,11 +131,14 @@ impl CommandSender {
 // Event loop — never blocks
 impl CommandReceiver {
     pub fn try_recv(&mut self) -> Option<CommandRequest>;
+    pub fn is_closed(&self) -> bool;
     pub async fn recv(&mut self) -> Option<CommandRequest>;
 }
 ```
 
-`try_recv` is what the event loop uses. `recv` exists for async consumers and is
+`try_recv` is what the event loop uses. `is_closed` is true once every
+`CommandSender` is dropped — the MCP server has stopped — and is how the event
+loop knows its client went away. `recv` exists for async consumers and is
 currently unused by the shell.
 
 Errors are `String`, not a typed error enum — `"browser closed"` if the receiver

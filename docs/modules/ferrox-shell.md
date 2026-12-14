@@ -128,7 +128,9 @@ sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-t
 With `--mcp`, `run()` creates the `ferrox-api` command bus and spawns the
 `ferrox-mcp` OS thread with a current-thread tokio runtime. `about_to_wait`
 drains the receiver with `try_recv()` and hands each command to
-`dispatch_command`.
+`dispatch_command`. When `serve` returns — stdin closed, or a read or write
+failed — its sender drops, `is_closed()` turns true, and `about_to_wait` saves
+the session and exits the loop: a `--mcp` browser lives as long as its client.
 
 Most commands answer immediately. Two kinds cannot, because WebView2 answers them
 through a callback rather than a return value:

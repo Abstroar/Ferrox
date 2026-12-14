@@ -196,6 +196,8 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **A `--mcp` browser exits with its client.** When stdin closes, the session
+  is saved and the process ends, instead of leaving an orphaned window.
 - **`ferrox-pdf` deleted.** It was never depended on. A page with no readable
   text — a PDF among them — is now named to the model as unreadable instead of
   sent as nothing.
