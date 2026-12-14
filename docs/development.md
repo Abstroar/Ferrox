@@ -102,8 +102,8 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 | `ferrox-api` | 35 | Good |
 | `ferrox-ai` | 27 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
 | `ferrox-config` | 11 | Good for pure logic; no filesystem tests |
-| `ferrox-net` | 5 | Client options; one `#[ignore]`d network test |
-| `ferrox-store` | 2 | Thin |
+| `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |
+| `ferrox-store` | 3 | Thin |
 | `ferrox-pdf` | 1 | Rejects invalid input; no fixture PDF |
 
 Most of `ferrox-shell` still cannot be tested — it holds a `wry::WebView` and

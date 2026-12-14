@@ -38,7 +38,7 @@ resp.status               // reqwest::StatusCode
 resp.kind                 // ContentKind
 resp.body                 // Bytes
 resp.text()               // Cow<str>, lossy UTF-8
-resp.etag / .last_modified / .max_age / .content_disposition
+resp.content_disposition
 ```
 
 `ContentKind` is `Html | Pdf | PlainText | Image(String) | Other(String)`,
@@ -66,21 +66,17 @@ Most of this crate is unreferenced:
 | Item | Status |
 |---|---|
 | `fetch()` | **Used** — favicons |
-| `fetch_conditional(url, etag, last_modified)` | Only called by `fetch()` with `None, None` |
-| `fetch_file()` — `file://` reads | Unreachable; WebView2 handles `file://` |
 | `ContentKind` variants | Constructed, never matched on by any caller |
-| `etag`, `last_modified`, `max_age`, `content_disposition` | Populated, never read |
+| `content_disposition` | Populated, never read |
 | `NetClient::default()` | Never called — and it `expect()`s, so it can panic |
 
-The conditional-GET machinery pairs with `ferrox-store`'s dead `http_cache`
-table: together they are two halves of an HTTP caching layer that was never
-finished and is no longer needed. See
-[`_internal/dead-code.md`](../_internal/dead-code.md).
+The conditional-GET half of an unfinished HTTP cache — `fetch_conditional`,
+`fetch_file` for `file://`, and the `etag` / `last_modified` / `max_age`
+validators — was deleted in December 2026 along with `ferrox-store`'s
+`http_cache` table. WebView2 caches pages; nothing else here needed it.
 
 ## Testing
 
-Five offline tests: the default options, client construction with a valid, blank,
-and unparseable proxy, and `parse_max_age`. One further test is `#[ignore]`d
-because it hits the real network (`cargo test -p ferrox-net -- --ignored`).
-
-`fetch_file` could be tested against a temp file, and is not.
+Four offline tests: the default options, and client construction with a
+valid, blank, and unparseable proxy. One further test is `#[ignore]`d because
+it hits the real network (`cargo test -p ferrox-net -- --ignored`).

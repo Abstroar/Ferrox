@@ -39,9 +39,10 @@ EXISTS`). WAL journalling is on.
 history    (id, url, title, visited_at)      -- + indexes on url, visited_at DESC
 bookmarks  (id, url UNIQUE, title, created_at)
 settings   (key PRIMARY KEY, value)
-http_cache (url PRIMARY KEY, etag, last_modified, body, content_type,
-            cached_at, max_age)
 ```
+
+`open()` also runs `DROP TABLE IF EXISTS http_cache`, removing the always-empty
+table older profiles were created with.
 
 There is **no migration versioning** — no `user_version`, no numbered steps. New
 columns can be added by extending the batch, but nothing can ever be renamed or
@@ -51,17 +52,6 @@ carries data anyone would miss.
 `add_history` inserts a row **per visit**, never deduplicating. A long-lived
 profile accumulates one row per page load forever; nothing prunes it. This is
 also what makes `search_history` need `GROUP BY url` with `MAX(visited_at)`.
-
-## The `http_cache` table is dead
-
-It, and `cache_get` / `cache_put` / `cache_is_fresh`, are left from when ferrox
-fetched and rendered pages itself. WebView2 now owns HTTP caching entirely and
-nothing calls any of it. The table is still created on every open.
-
-Retained rather than deleted because a future non-page cache (favicons, feed
-polling) would want roughly this shape — but as written it is unreferenced code
-that implies a caching layer ferrox does not have. Tracked in
-[`_internal/dead-code.md`](../_internal/dead-code.md).
 
 ## Settings and the API key
 
@@ -84,8 +74,8 @@ failing write looks exactly like a successful one from the UI.
 
 ## Testing
 
-Two tests: a history round trip and a bookmark round trip, both against
-`open_in_memory()`.
+Three tests: a history round trip, a bookmark round trip, and dropping the
+old `http_cache` table, all against `open_in_memory()`.
 
 Thin for a persistence layer. `search_history` — the one method with non-trivial
 SQL (`LIKE` escaping, `GROUP BY`, dedup) — is untested, as is the settings table

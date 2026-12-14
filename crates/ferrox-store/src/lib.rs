@@ -62,15 +62,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS history_url     ON history(url);
             CREATE INDEX IF NOT EXISTS history_visited ON history(visited_at DESC);
 
-            CREATE TABLE IF NOT EXISTS http_cache (
-                url           TEXT    PRIMARY KEY,
-                etag          TEXT,
-                last_modified TEXT,
-                body          BLOB    NOT NULL,
-                content_type  TEXT    NOT NULL,
-                cached_at     INTEGER NOT NULL,  -- Unix timestamp
-                max_age       INTEGER             -- Cache-Control max-age in seconds
-            );
+            -- An HTTP cache from before WebView2 fetched pages. It was created
+            -- on every open and never read or written, so it is always empty.
+            DROP TABLE IF EXISTS http_cache;
 
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
@@ -183,57 +177,6 @@ impl Store {
         Ok(())
     }
 
-    // ── HTTP cache ────────────────────────────────────────────────────────────
-
-    /// Look up a cached response. Returns `None` if not cached.
-    pub fn cache_get(&self, url: &str) -> Result<Option<CachedResponse>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT etag, last_modified, body, content_type, cached_at, max_age FROM http_cache WHERE url = ?1"
-        )?;
-        let mut rows = stmt.query_map(params![url], |row| {
-            Ok(CachedResponse {
-                etag: row.get(0)?,
-                last_modified: row.get(1)?,
-                body: row.get(2)?,
-                content_type: row.get(3)?,
-                cached_at: row.get(4)?,
-                max_age: row.get(5)?,
-            })
-        })?;
-        Ok(rows.next().transpose()?)
-    }
-
-    /// Store or refresh a cached response.
-    pub fn cache_put(
-        &self,
-        url: &str,
-        etag: Option<&str>,
-        last_modified: Option<&str>,
-        body: &[u8],
-        content_type: &str,
-        max_age: Option<u32>,
-    ) -> Result<()> {
-        let now = unix_now();
-        self.conn.execute(
-            "INSERT OR REPLACE INTO http_cache
-             (url, etag, last_modified, body, content_type, cached_at, max_age)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![url, etag, last_modified, body, content_type, now, max_age],
-        )?;
-        Ok(())
-    }
-
-    /// Check if a cached response is still fresh (within max-age).
-    pub fn cache_is_fresh(cached: &CachedResponse) -> bool {
-        if let Some(max_age) = cached.max_age {
-            let now = unix_now();
-            let age = (now - cached.cached_at).max(0) as u64;
-            age < max_age as u64
-        } else {
-            false
-        }
-    }
-
     /// Check whether a URL is currently bookmarked.
     pub fn is_bookmarked(&self, url: &str) -> Result<bool> {
         let count: i64 = self.conn.query_row(
@@ -278,17 +221,6 @@ pub struct Bookmark {
     pub created_at: i64,
 }
 
-/// A cached HTTP response body + validators.
-#[derive(Debug, Clone)]
-pub struct CachedResponse {
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-    pub body: Vec<u8>,
-    pub content_type: String,
-    pub cached_at: i64,
-    pub max_age: Option<u32>,
-}
-
 fn unix_now() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -326,5 +258,29 @@ mod tests {
         store.remove_bookmark("https://example.com").unwrap();
         let bookmarks = store.bookmarks().unwrap();
         assert_eq!(bookmarks.len(), 0);
+    }
+
+    /// A profile database from before the cache was deleted still has the
+    /// table; opening it drops the table and leaves everything else.
+    #[test]
+    fn opening_drops_the_old_http_cache_table() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch("CREATE TABLE http_cache (url TEXT PRIMARY KEY)")
+            .unwrap();
+        store.add_bookmark("https://example.com", None).unwrap();
+        store.migrate().unwrap();
+
+        let tables: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'http_cache'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        assert_eq!(store.bookmarks().unwrap().len(), 1);
     }
 }
