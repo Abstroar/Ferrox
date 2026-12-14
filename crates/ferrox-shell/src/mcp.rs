@@ -7,7 +7,7 @@
 //!
 //! Flow per request:
 //!   stdin → read_message() → handle_message() → CommandSender::send().await
-//!         → BrowserState::dispatch_command() (main thread, AboutToWait poll)
+//!         → BrowserState::dispatch_audited() (main thread, about_to_wait)
 //!         → oneshot response → write_message() → stdout
 
 use ferrox_api::{
@@ -15,7 +15,108 @@ use ferrox_api::{
     PageSnapshot, ScrollDirection, TextScope, WaitCondition,
 };
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+// ── Tool policy ───────────────────────────────────────────────────────────────
+
+/// Which tools the open profile offers, from its `[mcp]` settings.
+///
+/// Enforced in two places, for two reasons. `tools/list` (and
+/// `resources/list`) leave out what is not allowed, so a model is never shown a
+/// tool it cannot use. `BrowserState::dispatch_audited` refuses what is not
+/// allowed, so a model that calls a tool by name anyway is stopped — and the
+/// refusal is in the audit log. The second is the one that matters; the first
+/// is courtesy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolPolicy {
+    allowed: Vec<String>,
+    /// What is wrong with the settings, if anything. Then nothing is allowed.
+    pub(crate) error: Option<String>,
+}
+
+impl ToolPolicy {
+    pub(crate) fn from_config(cfg: &ferrox_config::McpConfig) -> Self {
+        let known = tool_names();
+        let unknown: Vec<&str> = cfg
+            .allow
+            .iter()
+            .flatten()
+            .chain(&cfg.deny)
+            .map(String::as_str)
+            .filter(|name| !known.iter().any(|k| k == name))
+            .collect();
+        if !unknown.is_empty() {
+            // A misspelt deny would leave the tool open; fail closed instead.
+            return Self {
+                allowed: Vec::new(),
+                error: Some(format!(
+                    "config.toml [mcp] names unknown tools ({}), so no MCP tools are \
+                     offered until it is fixed",
+                    unknown.join(", ")
+                )),
+            };
+        }
+        let allowed = known
+            .into_iter()
+            .filter(|name| cfg.allow.as_ref().map_or(true, |a| a.contains(name)))
+            .filter(|name| !cfg.deny.contains(name))
+            .collect();
+        Self {
+            allowed,
+            error: None,
+        }
+    }
+
+    pub(crate) fn permits(&self, tool: &str) -> bool {
+        self.allowed.iter().any(|t| t == tool)
+    }
+
+    /// How many of the catalogue's tools are allowed, out of how many.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.allowed.len(), tool_names().len())
+    }
+}
+
+/// The open profile's policy. One process opens one profile, once, so this is
+/// set once — by `BrowserState::new` — and read by the MCP thread.
+pub(crate) static TOOL_POLICY: OnceLock<ToolPolicy> = OnceLock::new();
+
+/// How long `tools/list` waits for a profile to be opened — the profile picker
+/// may be showing — before answering with an error.
+const POLICY_WAIT: Duration = Duration::from_secs(60);
+
+async fn open_policy() -> Result<&'static ToolPolicy, (i64, String)> {
+    let step = Duration::from_millis(50);
+    let mut waited = Duration::ZERO;
+    loop {
+        if let Some(policy) = TOOL_POLICY.get() {
+            return Ok(policy);
+        }
+        if waited >= POLICY_WAIT {
+            return Err((
+                -32603,
+                "no profile is open yet: choose one in the ferrox window, then reconnect".into(),
+            ));
+        }
+        tokio::time::sleep(step).await;
+        waited += step;
+    }
+}
+
+/// Every tool name in the catalogue.
+fn tool_names() -> Vec<String> {
+    catalogue()
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -149,9 +250,9 @@ async fn handle_message(msg: Value, sender: &CommandSender) -> Option<Value> {
 
     let result: Result<Value, (i64, String)> = match method.as_str() {
         "initialize" => Ok(initialize()),
-        "tools/list" => Ok(tools_list()),
+        "tools/list" => open_policy().await.map(tools_list),
         "tools/call" => tools_call(&params, sender).await,
-        "resources/list" => Ok(resources_list()),
+        "resources/list" => open_policy().await.map(resources_list),
         "resources/read" => resources_read(&params, sender).await,
         "ping" => Ok(json!({})),
         other => Err((-32601, format!("method not found: {other}"))),
@@ -182,8 +283,16 @@ fn initialize() -> Value {
 
 // ── tools/list ────────────────────────────────────────────────────────────────
 
-fn tools_list() -> Value {
-    json!({ "tools": catalogue() })
+/// The catalogue, less what the profile does not allow.
+fn tools_list(policy: &ToolPolicy) -> Value {
+    let tools: Vec<Value> = catalogue()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["name"].as_str().is_some_and(|n| policy.permits(n)))
+        .cloned()
+        .collect();
+    json!({ "tools": tools })
 }
 
 fn t(name: &str, desc: &str, schema: Value) -> Value {
@@ -920,7 +1029,31 @@ fn response_text(resp: BrowserResponse) -> String {
 
 // ── resources ─────────────────────────────────────────────────────────────────
 
-fn resources_list() -> Value {
+/// The resources, less any that read through a tool the profile does not
+/// allow. Reading one is the same command as the tool, and is refused the same.
+fn resources_list(policy: &ToolPolicy) -> Value {
+    let needs: [(&str, &[&str]); 3] = [
+        (
+            "browser://current-page",
+            &["browser_get_url", "browser_get_page_text"],
+        ),
+        ("browser://tabs", &["browser_list_tabs"]),
+        ("browser://bookmarks", &["browser_get_bookmarks"]),
+    ];
+    let mut all = all_resources();
+    if let Some(list) = all["resources"].as_array_mut() {
+        list.retain(|r| {
+            let uri = r["uri"].as_str().unwrap_or_default();
+            needs
+                .iter()
+                .find(|(u, _)| *u == uri)
+                .is_some_and(|(_, tools)| tools.iter().all(|t| policy.permits(t)))
+        });
+    }
+    all
+}
+
+fn all_resources() -> Value {
     json!({ "resources": [
         { "uri": "browser://current-page", "name": "Current Page",
           "description": "URL and text content of the active tab",
@@ -1613,5 +1746,74 @@ mod tests {
         let framed = String::from_utf8(framed).expect("utf8");
         assert!(framed.starts_with("Content-Length: "));
         assert!(!framed.ends_with('\n'));
+    }
+
+    // ── Tool policy ───────────────────────────────────────────────────────────
+
+    fn policy(allow: Option<&[&str]>, deny: &[&str]) -> ToolPolicy {
+        ToolPolicy::from_config(&ferrox_config::McpConfig {
+            allow: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+        })
+    }
+
+    fn listed(v: &Value, key: &str, field: &str) -> Vec<String> {
+        v[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t[field].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn with_no_settings_every_tool_is_allowed() {
+        let p = policy(None, &[]);
+        assert!(p.error.is_none());
+        let (allowed, all) = p.counts();
+        assert_eq!(allowed, all);
+        assert_eq!(
+            listed(&tools_list(&p), "tools", "name").len(),
+            catalogue().as_array().unwrap().len()
+        );
+        assert_eq!(listed(&resources_list(&p), "resources", "uri").len(), 3);
+    }
+
+    #[test]
+    fn deny_removes_a_tool_from_the_list_and_the_policy() {
+        let p = policy(None, &["browser_execute_js"]);
+        assert!(!p.permits("browser_execute_js"));
+        assert!(p.permits("browser_navigate"));
+        let names = listed(&tools_list(&p), "tools", "name");
+        assert!(!names.iter().any(|n| n == "browser_execute_js"));
+        assert_eq!(names.len(), p.counts().1 - 1);
+    }
+
+    #[test]
+    fn allow_is_the_only_tools_and_deny_wins_over_it() {
+        let p = policy(
+            Some(&[
+                "browser_navigate",
+                "browser_get_page_text",
+                "browser_get_url",
+            ]),
+            &["browser_get_url"],
+        );
+        assert_eq!(
+            listed(&tools_list(&p), "tools", "name"),
+            ["browser_navigate", "browser_get_page_text"]
+        );
+        // The current-page resource reads through get_url, which is denied.
+        assert!(listed(&resources_list(&p), "resources", "uri").is_empty());
+    }
+
+    #[test]
+    fn an_unknown_name_allows_nothing_and_says_which() {
+        // A typo in deny must not leave the tool it meant open.
+        let p = policy(None, &["browser_exec_js"]);
+        assert!(!p.permits("browser_execute_js"));
+        assert!(!p.permits("browser_navigate"));
+        assert!(listed(&tools_list(&p), "tools", "name").is_empty());
+        assert!(p.error.as_deref().unwrap().contains("browser_exec_js"));
     }
 }

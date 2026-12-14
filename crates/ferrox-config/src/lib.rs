@@ -123,6 +123,24 @@ pub struct AiConfig {
     pub model: Option<String>,
 }
 
+// ── MCP ───────────────────────────────────────────────────────────────────────
+
+/// Which MCP tools this profile offers a model. Unset offers all of them.
+///
+/// Names are the MCP tool names, like `"browser_execute_js"`. The shell checks
+/// them against its catalogue: a name it does not know is an error, and the
+/// profile then offers no tools at all until it is fixed — a misspelt `deny`
+/// must not quietly leave the tool open.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfig {
+    /// The only tools offered. Unset means every tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+    /// Tools never offered, even when `allow` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+}
+
 // ── Startup ───────────────────────────────────────────────────────────────────
 
 /// Behaviour when the profile is first opened.
@@ -180,6 +198,10 @@ pub struct ProfileConfig {
     /// AI sidebar settings.
     #[serde(default)]
     pub ai: AiConfig,
+
+    /// Which MCP tools a model may use in this profile.
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 impl ProfileConfig {
@@ -192,6 +214,7 @@ impl ProfileConfig {
             network: NetworkConfig::default(),
             startup: StartupConfig::default(),
             ai: AiConfig::default(),
+            mcp: McpConfig::default(),
         }
     }
 }
@@ -509,5 +532,26 @@ mod tests {
         // A config written before the field existed still loads.
         let old: ProfileConfig = toml::from_str("name = \"old\"\n").unwrap();
         assert_eq!(old.ai, AiConfig::default());
+    }
+
+    #[test]
+    fn mcp_tool_lists_load_and_default_to_everything() {
+        let old: ProfileConfig = toml::from_str("name = \"old\"\n").unwrap();
+        assert_eq!(old.mcp, McpConfig::default());
+        assert_eq!(old.mcp.allow, None);
+
+        let cfg: ProfileConfig = toml::from_str(
+            "name = \"research\"\n[mcp]\nallow = [\"browser_navigate\"]\ndeny = [\"browser_execute_js\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.mcp.allow.as_deref(),
+            Some(&["browser_navigate".to_string()][..])
+        );
+        assert_eq!(cfg.mcp.deny, ["browser_execute_js"]);
+
+        // Nothing set, nothing written.
+        let text = toml::to_string_pretty(&ProfileConfig::new("w")).unwrap();
+        assert!(!text.contains("allow") && !text.contains("deny"), "{text}");
     }
 }

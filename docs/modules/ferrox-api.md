@@ -158,7 +158,7 @@ no I/O, so everything about it is testable, and it is.
 
 ## Extending it
 
-Adding a capability touches four places, in order:
+Adding a capability touches five places, in order:
 
 1. A `BrowserCommand` variant here (and a `BrowserResponse` variant if the return
    shape is new)
@@ -166,6 +166,9 @@ Adding a capability touches four places, in order:
    schema
 3. A `parse_command` arm mapping tool name and arguments to the variant
 4. A `dispatch_command` arm in `ferrox-shell/src/lib.rs` that does the work
+5. A `tool_name` arm in `ferrox-shell/src/audit.rs`, naming the tool for the
+   audit log and the tool policy. The match is exhaustive, so the build fails
+   without it, and the catalogue test checks the name.
 
 Miss step 2 and the command becomes unreachable — which is exactly what happened
 to `TakeScreenshot`. `mcp.rs`'s

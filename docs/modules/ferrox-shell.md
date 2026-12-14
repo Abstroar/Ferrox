@@ -70,6 +70,15 @@ detail, duration — and only then passes the answer to the MCP thread.
 `dispatch_command` does not know it is being audited, so no command path can
 skip it.
 
+The same chokepoint enforces the profile's tool policy (`mcp::ToolPolicy`, from
+`[mcp]` in `config.toml`): a command whose tool is not allowed is logged and
+answered with an error, and never reaches `dispatch_command`. `BrowserState::new`
+builds the policy and publishes it in `mcp::TOOL_POLICY`, a `OnceLock` — one
+profile per process — which the MCP thread reads to filter `tools/list` and
+`resources/list`. Until it is set (the profile picker is up) those two wait,
+for up to a minute. A policy naming an unknown tool allows nothing and is shown
+in the status bar (`policy_notice`).
+
 - **Tool name** comes from `audit::tool_name`, an exhaustive match; `mcp.rs`'s
   catalogue test checks each name against the tool that produced the command.
 - **Arguments** are the command's `Debug` form minus the variant name, cut at
@@ -81,7 +90,9 @@ skip it.
   still `pending` when the profile next opens is marked `interrupted`, and the
   log is trimmed to its newest 10,000 rows (`AuditLog::load`).
 - Calls the MCP layer refuses — unknown tool, bad arguments — never become
-  commands and are not logged.
+  commands and are not logged. Calls the *profile* refuses are logged.
+- A resource read is logged under the tool it reads through
+  (`browser://tabs` as `browser_list_tabs`).
 
 The sidebar's **Activity** pane shows the newest 200, held in
 `AuditLog::recent`: tool, outcome in colour, arguments, detail, and age, which
@@ -462,7 +473,8 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-141 tests, covering everything here that runs without a window: the audit
+145 tests, covering everything here that runs without a window: the tool
+policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `normalise_url`,
 `page_origin`, `build_visuals` (including the readability guard on
 `theme.text_color`), `JsTransformer`, both `PendingMap` aliases, `choose_startup`,

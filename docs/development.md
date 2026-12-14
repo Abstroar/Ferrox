@@ -20,7 +20,7 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 237 tests, all offline
+cargo test --workspace             # 242 tests, all offline
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -82,27 +82,28 @@ These are the rules the code actually follows. Where it does not, it is noted.
 
 ## Adding an MCP tool
 
-Four edits, in order — see
+Five edits, in order — see
 [modules/ferrox-api.md](modules/ferrox-api.md#extending-it) for detail:
 
 1. `ferrox-api` — a `BrowserCommand` variant
 2. `ferrox-shell/src/mcp.rs` — a `catalogue()` entry with its JSON schema
 3. `ferrox-shell/src/mcp.rs` — a `parse_command` arm
 4. `ferrox-shell/src/lib.rs` — a `dispatch_command` arm
+5. `ferrox-shell/src/audit.rs` — a `tool_name` arm (the compiler insists)
 
 If the tool needs a value out of the page, it must go through the JS-injection
 path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-237 offline tests, unevenly distributed:
+242 offline tests, unevenly distributed:
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 141 | MCP framing, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-shell` | 145 | MCP framing, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
 | `ferrox-api` | 36 | Good |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
-| `ferrox-config` | 11 | Good for pure logic; no filesystem tests |
+| `ferrox-config` | 12 | Good for pure logic; no filesystem tests |
 | `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |
 | `ferrox-store` | 11 | Round trips, search, settings, schema migrations, audit log |
 | `ferrox` (binary) | 6 | Command-line parsing, installed server arguments |

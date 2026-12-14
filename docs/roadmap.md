@@ -69,8 +69,6 @@ to load has no signal but to keep asking.
 The capabilities above make ferrox genuinely powerful. Shipping them without
 this section would be irresponsible.
 
-- **Tool allowlists per profile.** Let a profile declare which MCP tools are
-  reachable. A research profile has no business calling `browser_execute_js`.
 - **Confirmation for consequential actions.** Nothing currently asks the user
   before a tool runs. Navigation and reading are fine; form submission, JS
   execution, and anything on an authenticated origin are not.
@@ -192,6 +190,8 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **Tool allowlist per profile.** `[mcp]` `allow` and `deny` in `config.toml`;
+  disallowed tools are left out of `tools/list` and refused if called.
 - **Audit log.** Every MCP command that reaches the browser is recorded in the
   profile's store before it runs and finished when answered, and shown in the
   sidebar's Activity pane.

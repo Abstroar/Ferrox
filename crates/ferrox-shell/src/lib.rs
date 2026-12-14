@@ -1378,6 +1378,10 @@ struct BrowserState {
     storage: StorageHealth,
     /// Every MCP command, recorded before it runs and finished when answered.
     audit: audit::AuditLog,
+    /// Which MCP tools this profile allows, from `[mcp]` in its config.
+    tool_policy: mcp::ToolPolicy,
+    /// A problem with `[mcp]`, shown in the status bar until dismissed.
+    policy_notice: Option<String>,
 
     next_tab_id: usize,
     /// `(request id, raw JS result)` — the id is carried by the callback
@@ -1428,6 +1432,15 @@ impl BrowserState {
         );
 
         let audit = audit::AuditLog::load(store.as_ref(), &mut storage);
+        let tool_policy = mcp::ToolPolicy::from_config(&profile.mcp);
+        if let Some(e) = &tool_policy.error {
+            tracing::warn!("{e}");
+        } else {
+            let (allowed, all) = tool_policy.counts();
+            if allowed < all {
+                tracing::info!("MCP: {allowed} of {all} tools allowed in this profile");
+            }
+        }
 
         let data_dir = ferrox_config::profile_dir(&profile.name).ok();
         let mut web_ctx = wry::WebContext::new(data_dir);
@@ -1440,7 +1453,7 @@ impl BrowserState {
         let (element_tx, element_rx) = mpsc::unbounded_channel::<(u64, ElementShotEvent)>();
         let initial_tab = TabState::new(webview, event_rx, "tab-0".to_string());
 
-        Ok(Self {
+        let state = Self {
             rt,
             store,
             profile,
@@ -1458,6 +1471,8 @@ impl BrowserState {
             bookmarks_dirty: true,
             storage,
             audit,
+            policy_notice: tool_policy.error.clone(),
+            tool_policy,
             next_tab_id: 1,
             mcp_js_result_tx: mcp_js_tx,
             mcp_js_result_rx: mcp_js_rx,
@@ -1477,7 +1492,10 @@ impl BrowserState {
             wait_rx,
             waits: Vec::new(),
             next_wait_id: 0,
-        })
+        };
+        // The MCP thread reads it from here. One profile per process, set once.
+        let _ = mcp::TOOL_POLICY.set(state.tool_policy.clone());
+        Ok(state)
     }
 
     fn tab(&self) -> &TabState {
@@ -1798,7 +1816,16 @@ impl BrowserState {
         let tx = self
             .audit
             .start(self.store.as_ref(), &mut self.storage, &cmd, tx);
-        self.dispatch_command(cmd, tx);
+        let tool = audit::tool_name(&cmd);
+        if self.tool_policy.permits(tool) {
+            self.dispatch_command(cmd, tx);
+        } else {
+            let why = match &self.tool_policy.error {
+                Some(e) => e.clone(),
+                None => format!("{tool} is not allowed in this profile ([mcp] in its config.toml)"),
+            };
+            let _ = tx.send(BrowserResponse::Error(why));
+        }
         self.audit.poll(self.store.as_ref(), &mut self.storage);
     }
 
@@ -3244,6 +3271,15 @@ fn draw_status_bar(ctx: &egui::Context, state: &mut BrowserState) {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {error}"));
                     if ui.small_button("Dismiss").clicked() {
                         state.storage.error = None;
+                    }
+                    return;
+                }
+                // Likewise a tool policy that could not be read: the model has
+                // no tools, and nothing else would say why.
+                if let Some(notice) = state.policy_notice.clone() {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {notice}"));
+                    if ui.small_button("Dismiss").clicked() {
+                        state.policy_notice = None;
                     }
                     return;
                 }

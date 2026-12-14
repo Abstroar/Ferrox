@@ -62,6 +62,31 @@ A browser started with `--mcp` exits when its MCP client disconnects (stdin
 closes), saving its session first. It exists for that client; a browser you
 opened yourself, without `--mcp`, is unaffected.
 
+### Limiting the tools
+
+A profile can narrow what a model may do, in the `[mcp]` section of its
+`config.toml`:
+
+```toml
+[mcp]
+# Only these tools. Leave allow out to start from all of them.
+allow = ["browser_navigate", "browser_get_page_text", "browser_snapshot",
+         "browser_screenshot", "browser_wait_for"]
+# Never these, even if allow names them.
+deny  = ["browser_execute_js"]
+```
+
+A tool that is not allowed is left out of `tools/list`, and so is a resource
+that reads through one. A model that calls it by name anyway gets an error,
+and the attempt is in the audit log. A name that is not a ferrox tool —
+`browser_exec_js` for `browser_execute_js` — is treated as a mistake: the
+profile then offers **no** tools, and the status bar says which name was
+wrong. A misspelt `deny` must not quietly leave the tool open. The settings are
+read when the browser starts.
+
+Every command that reaches the browser, allowed or refused, is recorded in the
+profile's audit log and listed in the sidebar's **Activity** pane.
+
 ### Protocol
 
 JSON-RPC 2.0 over stdio, implemented by hand in `mcp.rs`. Messages are
@@ -557,14 +582,15 @@ Stated plainly so it can be reasoned about:
 |---|---|
 | Model acts as the signed-in user | True, by design. Bounded only by which profile is connected. |
 | Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox, no allowlist. |
-| No confirmation prompts | Every tool executes on arrival. Nothing asks the user. |
+| Which tools | All 25 unless the profile's `[mcp]` `allow`/`deny` narrows them; enforced in the browser, not only hidden from the list. |
+| No confirmation prompts | Every allowed tool executes on arrival. Nothing asks the user. |
 | Seeing what it did | Every command that reaches the browser is in the profile's audit log — tool, arguments, outcome, time — shown in the sidebar's Activity pane. |
 | API key at rest | Plaintext in SQLite. |
 | Page text to Anthropic | Only on explicit sidebar use; the page's main content, up to ~8,000 tokens, with its title and URL. |
 | Cross-profile leakage | None found — isolation is per-directory and per-`WebContext`. |
 
 The practical guidance: **give a model its own profile.** Profile isolation is
-the only real containment boundary ferrox has, and it is a good one. The audit log
-means you can see afterwards what a model did; it does not stop anything.
-Hardening the rest — tool allowlists, confirmation for destructive actions, an
-OS keychain for the API key — is on [roadmap.md](roadmap.md) and is not done.
+the only real containment boundary ferrox has, and it is a good one. A tool
+allowlist narrows what a model can do there, and the audit log shows what it
+did. Confirmation for consequential actions, an OS keychain for the API key and
+per-site limits are on [roadmap.md](roadmap.md) and are not done.
