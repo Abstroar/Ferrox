@@ -96,11 +96,14 @@ main thread            channel              worker
     └─ apply result to state
 ```
 
-`BrowserState::poll()` (`lib.rs:642`) is called once per redraw and drains every
-channel with `try_recv()` — it never blocks. `about_to_wait` requests a
-redraw unconditionally, so ferrox renders continuously rather than on demand.
-That costs idle CPU (see [`_internal/known-issues.md`](_internal/known-issues.md))
-but means a result is never left sitting in a channel.
+`BrowserState::poll()` is called from `about_to_wait` on every pass of the event
+loop and drains every channel with `try_recv()` — it never blocks. The loop
+sleeps with `ControlFlow::WaitUntil` for at most `POLL_INTERVAL` (16 ms), so a
+result waits at most one tick in its channel. Waking is cheap; painting is not,
+so the window repaints only on input, when `poll()` reports a change, when an
+MCP command arrives, or when egui asks for a frame (a spinner, a tooltip).
+Idle, the process uses under 1% of a core, against a whole core when it
+repainted every pass.
 
 ## The four data flows
 

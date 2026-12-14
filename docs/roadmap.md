@@ -109,8 +109,6 @@ Not urgent, but it compounds.
   (`paint_egui_software`). The old wgpu backend was welded to the deleted render
   pipeline and has been removed — a new one via `egui-wgpu` would be a clean
   rewrite, not a restoration.
-- **Redraw only when something changed.** `AboutToWait` requests a redraw
-  unconditionally, so ferrox rasterises continuously at idle.
 - **Native back/forward.** Currently `evaluate_script("history.back()")`, which a
   strict CSP can defeat and which gives no way to know whether history is empty
   — so the buttons are always enabled whether or not they do anything.
@@ -195,6 +193,8 @@ For context on how the current shape came about.
 - **`draw_chrome` split** into one function per panel.
 - **winit `ApplicationHandler`.** The event loop is an `App` run by `run_app`,
   clearing the last two compiler warnings.
+- **Redraw only when something changed.** Idle CPU went from a whole core to
+  under 1%; channels are still drained every 16 ms.
 - **Cleanup and correctness pass.** The list that used to head this document:
   - JS results are routed by request id instead of FIFO order, so two
     concurrent JS commands can no longer swap answers, and a callback that never

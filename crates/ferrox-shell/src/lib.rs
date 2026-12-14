@@ -497,6 +497,12 @@ enum ElementShotEvent {
 
 // ── Pending WebView2 callbacks ────────────────────────────────────────────────
 
+/// How often the event loop wakes to drain its channels when nothing else wakes
+/// it. One frame at 60 Hz: the longest a WebView2 callback, an AI chunk or an
+/// MCP command waits to be picked up. Waking costs a few `try_recv`s; only a
+/// change repaints.
+const POLL_INTERVAL: Duration = Duration::from_millis(16);
+
 /// How long a command waits for its WebView2 callback before its reply channel
 /// is dropped. Applies to JS injection and to viewport capture alike.
 const JS_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1131,9 +1137,13 @@ impl TabState {
         proxy: Option<&str>,
         model: &str,
         storage: &mut StorageHealth,
-    ) {
+    ) -> bool {
+        // Whether anything arrived, and so whether the chrome needs repainting.
+        let mut changed = false;
+
         // Page lifecycle events from wry
         while let Ok(evt) = self.event_rx.try_recv() {
+            changed = true;
             match evt {
                 PageEvent::TitleChanged(title) => {
                     self.page_title = title.clone();
@@ -1206,12 +1216,14 @@ impl TabState {
 
         // Favicon: decoded pixels arrived — texture is (re)created lazily on redraw
         while let Ok((rgba, w, h)) = self.favicon_rx.try_recv() {
+            changed = true;
             self.favicon_pixels = Some((rgba, w, h));
             self.favicon_texture = None;
         }
 
         // Stage-1 AI: page text arrived → spawn a streaming Claude task
         while let Ok((page, question)) = self.page_text_rx.try_recv() {
+            changed = true;
             let reply_tx = self.ai_reply_tx.clone();
             let stored_key = store
                 .as_ref()
@@ -1259,6 +1271,7 @@ impl TabState {
 
         // Stage-2 AI: streamed chunks arrive progressively; Done/Error end the turn
         while let Ok(evt) = self.ai_reply_rx.try_recv() {
+            changed = true;
             let ends = !matches!(evt, AiStreamEvent::Chunk(_));
             // Only the streaming entry takes events; one cleared by "New chat"
             // mid-answer is gone, and its late events with it.
@@ -1273,6 +1286,7 @@ impl TabState {
                 self.ai_loading = false;
             }
         }
+        changed
     }
 }
 
@@ -1577,13 +1591,17 @@ impl BrowserState {
         self.tabs.iter().position(|t| t.tab_id == tab_id)
     }
 
-    fn poll(&mut self) {
+    /// Drain every channel and advance the MCP jobs. Called on every pass of
+    /// the event loop, whether or not it repaints, so a result never waits on
+    /// a redraw. Returns whether anything the chrome shows may have changed.
+    fn poll(&mut self) -> bool {
         let store = &self.store;
         let rt = &self.rt;
         let proxy = self.profile.network.proxy.as_deref();
         let model = ai_model(&self.profile);
+        let mut changed = false;
         for tab in &mut self.tabs {
-            tab.poll(rt, store, proxy, model, &mut self.storage);
+            changed |= tab.poll(rt, store, proxy, model, &mut self.storage);
         }
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
@@ -1602,6 +1620,7 @@ impl BrowserState {
         self.poll_full_page();
         self.poll_waits();
         self.poll_element_shots();
+        changed
     }
 
     // ── Navigation proxy methods ──────────────────────────────────────────────
@@ -3563,6 +3582,9 @@ struct Ui {
     browser_state: Option<BrowserState>,
     picker: Option<ProfilePickerState>,
     atlas: CpuTexture,
+    /// When egui last asked to be repainted (a spinner, an animation, a
+    /// tooltip delay); `None` when it has not.
+    repaint_at: Option<Instant>,
 }
 
 impl Ui {
@@ -3614,6 +3636,7 @@ impl Ui {
             browser_state,
             picker,
             atlas: CpuTexture::empty(),
+            repaint_at: None,
         })
     }
 }
@@ -3630,14 +3653,16 @@ struct App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::Poll);
         // Windows resumes once; this keeps a second resume from opening a
         // second window.
         let Some(startup) = self.startup.take() else {
             return;
         };
         match Ui::new(event_loop, startup) {
-            Ok(ui) => self.ui = Some(ui),
+            Ok(ui) => {
+                ui.window.request_redraw();
+                self.ui = Some(ui);
+            }
             Err(e) => {
                 self.failed = Some(e);
                 event_loop.exit();
@@ -3659,6 +3684,7 @@ impl ApplicationHandler for App {
             browser_state,
             picker,
             atlas,
+            repaint_at,
             ..
         }) = &mut self.ui
         else {
@@ -3666,7 +3692,9 @@ impl ApplicationHandler for App {
         };
         let wev = &event;
         let resp = egui_state.on_window_event(window, wev);
-        if resp.repaint {
+        // egui-winit asks for a repaint on RedrawRequested itself; honouring
+        // that would turn every frame into a request for the next one.
+        if resp.repaint && !matches!(wev, WindowEvent::RedrawRequested) {
             window.request_redraw();
         }
 
@@ -3753,16 +3781,18 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::RedrawRequested => {
+                // Only on a change: setting a window's title makes Windows
+                // repaint it, which arrives as another RedrawRequested, so
+                // setting it every frame kept the window painting forever.
                 if let Some(st) = browser_state {
-                    st.poll();
-                }
-
-                if let Some(st) = browser_state {
-                    let title = &st.tab().page_title;
-                    if title.is_empty() {
-                        window.set_title(&format!("ferrox — {}", st.profile.name));
+                    let page = &st.tab().page_title;
+                    let title = if page.is_empty() {
+                        format!("ferrox — {}", st.profile.name)
                     } else {
-                        window.set_title(&format!("{title} — ferrox"));
+                        format!("{page} — ferrox")
+                    };
+                    if window.title() != title {
+                        window.set_title(&title);
                     }
                 }
 
@@ -3779,6 +3809,14 @@ impl ApplicationHandler for App {
                     }
                 });
                 egui_state.handle_platform_output(window, full_output.platform_output);
+                // egui says when it next wants a frame; "never" is a huge
+                // duration, which must not be added to an Instant.
+                *repaint_at = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .filter(|d| *d < Duration::from_secs(3600))
+                    .map(|d| Instant::now() + d);
                 apply_texture_delta(atlas, &full_output.textures_delta);
 
                 // Profile picker → browser transition
@@ -3830,26 +3868,45 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    /// Runs after each batch of events: drains every channel, answers MCP
+    /// commands, and repaints only when something changed. The loop then sleeps
+    /// until the next tick, so an idle window costs almost nothing, while a
+    /// result from a WebView callback, the AI stream or the MCP bus waits at
+    /// most one tick.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + POLL_INTERVAL));
         let Some(Ui {
             window,
             browser_state,
+            repaint_at,
             ..
         }) = &mut self.ui
         else {
             return;
         };
-        // Poll the MCP command bus (non-blocking — never stalls the event loop)
+        let mut redraw = false;
+        if let Some(st) = browser_state.as_mut() {
+            redraw |= st.poll();
+        }
+        // Poll the MCP command bus (non-blocking — never stalls the event loop).
+        // A command may change anything on screen, so each one repaints.
         if let Some(rx) = &mut self.cmd_rx {
             while let Some((cmd, tx)) = rx.try_recv() {
-                if let Some(st) = browser_state {
+                redraw = true;
+                if let Some(st) = browser_state.as_mut() {
                     st.dispatch_command(cmd, tx);
                 } else {
                     let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
                 }
             }
         }
-        window.request_redraw();
+        if repaint_at.is_some_and(|at| at <= Instant::now()) {
+            *repaint_at = None;
+            redraw = true;
+        }
+        if redraw {
+            window.request_redraw();
+        }
     }
 }
 

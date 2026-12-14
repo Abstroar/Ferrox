@@ -397,8 +397,7 @@ welded to the deleted render pipeline and has been removed; re-adding one via
 `egui-wgpu` is a roadmap item, and would be a clean rewrite rather than a
 restoration.
 
-`AboutToWait` requests a redraw unconditionally, so this runs continuously
-whether or not anything changed.
+It runs only when something changed — see "Event loop" below.
 
 ## Keyboard shortcuts
 
@@ -478,7 +477,14 @@ an `App` to winit's `run_app`. `App` implements `ApplicationHandler`:
   `ActiveEventLoop::create_window`. A failure there is kept in `App::failed`,
   the loop exits, and `run` returns it.
 - `window_event` handles input, resizing, closing and drawing.
-- `about_to_wait` drains the MCP command bus with `try_recv` and requests a
-  redraw.
+- `about_to_wait` calls `BrowserState::poll` (every channel and MCP job) and
+  drains the MCP command bus with `try_recv`, then sleeps until the next
+  `POLL_INTERVAL` tick (16 ms). It requests a redraw only when `poll` reports a
+  change, a command arrived, or egui's requested repaint time has passed.
+
+Two things kept the window painting forever even with nothing requested, and
+must stay fixed: egui-winit reports `repaint` for `RedrawRequested` itself, so
+`window_event` ignores that flag for that event; and setting the window title
+makes Windows repaint, so the title is set only when it changes.
 
 The build has no compiler warnings.
