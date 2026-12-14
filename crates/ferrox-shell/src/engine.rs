@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 use wry::{
     dpi::{LogicalPosition, LogicalSize},
-    PageLoadEvent, Rect, WebViewBuilder,
+    Rect, WebViewBuilder,
 };
 
 use crate::PageEvent;
@@ -110,9 +110,8 @@ impl Engine for WebView2 {
     ) -> anyhow::Result<Box<dyn PageView>> {
         let tx_title = events.clone();
         let tx_nav = events.clone();
-        let tx_load = events.clone();
 
-        let webview = WebViewBuilder::new_as_child(window)
+        let builder = WebViewBuilder::new_as_child(window)
             .with_bounds(rect(bounds))
             .with_url("about:blank")
             .with_web_context(&mut self.context)
@@ -122,14 +121,27 @@ impl Engine for WebView2 {
             .with_navigation_handler(move |url: String| {
                 let _ = tx_nav.send(PageEvent::NavStarted(url));
                 true
-            })
-            .with_on_page_load_handler(move |event, url: String| {
-                if let PageLoadEvent::Finished = event {
-                    let _ = tx_load.send(PageEvent::NavFinished(url));
+            });
+        // On Windows, `watch_completion` reports the end of a load with how
+        // it ended; wry's page-load handler says only that it ended.
+        #[cfg(not(windows))]
+        let builder = {
+            let tx_load = events.clone();
+            builder.with_on_page_load_handler(move |event, url: String| {
+                if let wry::PageLoadEvent::Finished = event {
+                    let _ = tx_load.send(PageEvent::NavFinished {
+                        url,
+                        outcome: crate::LoadOutcome::Loaded,
+                    });
                 }
             })
+        };
+        let webview = builder
             .build()
             .map_err(|e| anyhow::anyhow!("WebView build failed: {e}"))?;
+        #[cfg(windows)]
+        watch_completion(&webview, events.clone())
+            .map_err(|e| anyhow::anyhow!("WebView2 load events unavailable: {e}"))?;
         // Not fatal: without them the address bar misses same-document
         // changes and back/forward stay enabled, as before.
         #[cfg(windows)]
@@ -138,6 +150,54 @@ impl Engine for WebView2 {
         }
         Ok(Box::new(WebView2View { webview }))
     }
+}
+
+/// Subscribe to `NavigationCompleted` and send `NavFinished` with how the load
+/// ended. Without this a tab would never leave its loading state, so a failure
+/// to subscribe fails the view.
+#[cfg(windows)]
+fn watch_completion(
+    webview: &wry::WebView,
+    tx: UnboundedSender<PageEvent>,
+) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
+    use webview2_com::{take_pwstr, NavigationCompletedEventHandler};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::WinRT::EventRegistrationToken;
+    use wry::WebViewExtWindows;
+
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let mut token = EventRegistrationToken::default();
+    unsafe {
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                let Some(sender) = sender else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                sender.Source(&mut uri)?;
+                let url = take_pwstr(uri);
+                let mut ok = BOOL::from(true);
+                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                if let Some(args) = args {
+                    args.IsSuccess(&mut ok)?;
+                    if !ok.as_bool() {
+                        args.WebErrorStatus(&mut status)?;
+                    }
+                }
+                let outcome = if ok.as_bool() {
+                    crate::LoadOutcome::Loaded
+                } else {
+                    crate::LoadOutcome::from_web_error(status.0)
+                };
+                let _ = tx.send(PageEvent::NavFinished { url, outcome });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
 }
 
 /// Subscribe to WebView2's `SourceChanged` and `HistoryChanged`, which `wry`

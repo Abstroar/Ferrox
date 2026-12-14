@@ -87,7 +87,6 @@ one, and it should not be the only one.
   a setting.
 - **Move tabs between groups and profiles.** Groups exist; membership is
   assign-once at creation.
-- **Friendly error pages** for DNS failure, offline, and TLS errors.
 - **Downloads UI.** WebView2 handles downloads; ferrox shows nothing.
 - **History and bookmark management UI** beyond the sidebar list.
 
@@ -187,6 +186,10 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Load failures are reported.** `browser_navigate` waits for the page and
+  returns an error naming why a load failed; failed loads stay out of history.
+  The page shown is WebView2's own error page, which already explains the
+  failure, so ferrox does not draw its own.
 - **Session restore.** Tabs, groups and the active tab come back at launch,
   on by default; saved every 2 s when changed and on close, crash-safe.
   Background tabs load when first shown.

@@ -879,12 +879,64 @@ const GROUP_COLORS: &[[u8; 3]] = &[
 
 // ── Events relayed from engine callbacks → main thread ────────────────────────
 
+/// How a load ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoadOutcome {
+    Loaded,
+    /// The page could not be loaded; why, in words.
+    Failed(String),
+    /// Another navigation started before this one finished. Not an error:
+    /// that one's ending is the one that counts.
+    Superseded,
+}
+
+impl LoadOutcome {
+    /// From WebView2's `COREWEBVIEW2_WEB_ERROR_STATUS`.
+    fn from_web_error(status: i32) -> Self {
+        let why = match status {
+            14 => return Self::Superseded,
+            13 => "the site's address could not be found (DNS lookup failed)",
+            12 | 6 => "the server could not be reached",
+            11 => "the network connection was lost — the computer may be offline",
+            9 | 10 => "the connection was closed by the server or the network",
+            7 => "the server took too long to respond",
+            1..=5 => "the site's security certificate is not valid",
+            8 => "the server sent a response that is not valid HTTP",
+            15 => "the page redirected in a way that could not be followed",
+            17 => "the site requires a login",
+            18 => "the proxy requires a login",
+            _ => {
+                return Self::Failed(format!(
+                    "the page could not be loaded (WebView2 error {status})"
+                ))
+            }
+        };
+        Self::Failed(why.to_string())
+    }
+}
+
+/// An MCP `browser_navigate` waiting for the load it started to end.
+struct NavWaiter {
+    reply: oneshot::Sender<BrowserResponse>,
+    /// Whether the tab has started a navigation since the request — so a load
+    /// already ending when it arrived is not taken for its own.
+    started: bool,
+    /// After this the request is answered anyway: the page is slow, not broken.
+    deadline: Instant,
+}
+
+/// How long `browser_navigate` waits for the page before answering.
+const NAVIGATE_WAIT: Duration = Duration::from_secs(30);
+
 enum PageEvent {
     TitleChanged(String),
     /// A navigation began (fires for link clicks and address-bar navigations).
     NavStarted(String),
-    /// A page finished loading; String is the final URL.
-    NavFinished(String),
+    /// A load ended — loaded, failed, or replaced by another navigation.
+    NavFinished {
+        url: String,
+        outcome: LoadOutcome,
+    },
     /// The page's URL changed. `same_document` is a `#hash` link or a
     /// `pushState` router — no `NavStarted`/`NavFinished` comes with it.
     UrlChanged {
@@ -1023,6 +1075,10 @@ struct TabState {
     /// Whether the current navigation's visit is in history yet. A title that
     /// arrives after that updates the visit; one before goes in with it.
     visit_recorded: bool,
+    /// Why the last load failed, until the next navigation starts.
+    load_error: Option<String>,
+    /// `browser_navigate` requests waiting for this tab's load to end.
+    nav_waiters: Vec<NavWaiter>,
     focus_address_bar: bool,
     group_id: Option<usize>,
     tab_id: String,
@@ -1072,6 +1128,8 @@ impl TabState {
             can_go: None,
             nav_title: None,
             visit_recorded: false,
+            load_error: None,
+            nav_waiters: Vec::new(),
             focus_address_bar: false,
             group_id: None,
             tab_id,
@@ -1203,6 +1261,10 @@ impl TabState {
                 }
                 PageEvent::NavStarted(url) => {
                     self.nav_loading = true;
+                    self.load_error = None;
+                    for w in &mut self.nav_waiters {
+                        w.started = true;
+                    }
                     self.url_input = url;
                     self.nav_title = None;
                     self.visit_recorded = false;
@@ -1211,6 +1273,11 @@ impl TabState {
                     self.can_go = Some((back, forward));
                 }
                 PageEvent::UrlChanged { url, same_document } => {
+                    // WebView2 reports no source for some pages (`data:`);
+                    // the URL the navigation started with stands.
+                    if url.is_empty() {
+                        continue;
+                    }
                     let moved = url != self.current_url;
                     self.current_url = url.clone();
                     self.url_input = url.clone();
@@ -1231,10 +1298,38 @@ impl TabState {
                         }
                     }
                 }
-                PageEvent::NavFinished(url) => {
+                PageEvent::NavFinished { url, outcome } => {
+                    if outcome == LoadOutcome::Superseded {
+                        // The navigation that replaced it reports its own end.
+                        continue;
+                    }
                     self.nav_loading = false;
+                    let url = if url.is_empty() {
+                        self.url_input.clone()
+                    } else {
+                        url
+                    };
                     self.current_url = url.clone();
                     self.url_input = url.clone();
+                    if let LoadOutcome::Failed(why) = &outcome {
+                        tracing::info!("load failed: {url}: {why}");
+                        self.load_error = Some(why.clone());
+                    }
+                    let reply = || match &self.load_error {
+                        Some(why) => BrowserResponse::Error(format!("could not load {url}: {why}")),
+                        None => BrowserResponse::Ok,
+                    };
+                    let (done, waiting) = std::mem::take(&mut self.nav_waiters)
+                        .into_iter()
+                        .partition::<Vec<_>, _>(|w| w.started);
+                    self.nav_waiters = waiting;
+                    for w in done {
+                        let _ = w.reply.send(reply());
+                    }
+                    if self.load_error.is_some() {
+                        // An error page is not a visit.
+                        continue;
+                    }
                     if let Some(s) = store {
                         if records_history(&url) {
                             let title = self.nav_title.as_deref().filter(|t| !t.is_empty());
@@ -1283,6 +1378,21 @@ impl TabState {
                         }
                     }
                 }
+            }
+        }
+
+        // A navigate request whose page is still loading is answered anyway.
+        if self
+            .nav_waiters
+            .iter()
+            .any(|w| Instant::now() >= w.deadline)
+        {
+            let (late, waiting) = std::mem::take(&mut self.nav_waiters)
+                .into_iter()
+                .partition::<Vec<_>, _>(|w| Instant::now() >= w.deadline);
+            self.nav_waiters = waiting;
+            for w in late {
+                let _ = w.reply.send(BrowserResponse::Ok);
             }
         }
 
@@ -2003,8 +2113,14 @@ impl BrowserState {
     fn dispatch_command(&mut self, cmd: BrowserCommand, tx: oneshot::Sender<BrowserResponse>) {
         match cmd {
             BrowserCommand::Navigate { url } => {
+                // Answered when the load ends: an error if it failed, so the
+                // model is told rather than having to read an error page.
                 self.navigate_push(url);
-                let _ = tx.send(BrowserResponse::Ok);
+                self.tab_mut().nav_waiters.push(NavWaiter {
+                    reply: tx,
+                    started: false,
+                    deadline: Instant::now() + NAVIGATE_WAIT,
+                });
             }
             BrowserCommand::GetUrl => {
                 let _ = tx.send(BrowserResponse::Url(self.tab().live_url()));
@@ -3523,7 +3639,7 @@ fn page_origin(url: &str) -> Option<String> {
 /// Whether a visit to `url` belongs in history. Blank and inline pages are not
 /// places anyone went: every new tab starts at `about:blank`.
 fn records_history(url: &str) -> bool {
-    !(url.starts_with("about:") || url.starts_with("data:"))
+    !(url.is_empty() || url.starts_with("about:") || url.starts_with("data:"))
 }
 
 /// What the address bar does with what was typed: a URL as it is, something
@@ -4342,12 +4458,28 @@ impl ApplicationHandler for App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn web_errors_read_as_reasons() {
+        assert_eq!(LoadOutcome::from_web_error(14), LoadOutcome::Superseded);
+        let LoadOutcome::Failed(why) = LoadOutcome::from_web_error(13) else {
+            panic!("a DNS failure is a failure");
+        };
+        assert!(why.contains("DNS"), "{why}");
+        for status in [0, 1, 7, 11, 12, 99] {
+            assert!(matches!(
+                LoadOutcome::from_web_error(status),
+                LoadOutcome::Failed(_)
+            ));
+        }
+    }
+
     // ── address_to_url ────────────────────────────────────────────────────────
 
     #[test]
     fn blank_and_inline_pages_are_not_history() {
         assert!(!records_history("about:blank"));
         assert!(!records_history("data:text/html,<p>hi</p>"));
+        assert!(!records_history(""));
         assert!(records_history("https://example.com/"));
         assert!(records_history("file:///C:/notes.html"));
     }

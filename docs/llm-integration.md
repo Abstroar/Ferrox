@@ -129,7 +129,7 @@ requires (`handle_message`).
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `browser_navigate` | `url` | OK |
+| `browser_navigate` | `url` | OK once the page has loaded (or after 30 s if it is still loading); an error naming the reason — DNS, unreachable, offline, certificate — if it failed |
 | `browser_get_url` | — | Current URL |
 | `browser_get_page_text` | `scope?` (`page` / `main`) | Readable text: `#` headings, `- ` list items, blank lines between blocks. `main` keeps only the main content — see [Page text](#page-text) |
 | `browser_get_page_html` | — | `documentElement.outerHTML` |

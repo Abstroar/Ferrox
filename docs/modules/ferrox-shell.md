@@ -160,7 +160,18 @@ WebView2 calls (`GoBack`, `GoForward`, `Reload` on `ICoreWebView2`, which
 cannot defeat them; the page's own `history.back()` is only the fallback when
 there is no WebView2 core.
 
-Two WebView2 events `wry` does not wrap are subscribed in
+**How a load ends.** `engine::watch_completion` subscribes to WebView2's
+`NavigationCompleted` (wry's page-load handler drops the success flag) and
+sends `PageEvent::NavFinished { url, outcome }`. `LoadOutcome::from_web_error`
+turns `COREWEBVIEW2_WEB_ERROR_STATUS` into a reason in words; a navigation
+cancelled by the next one is `Superseded` and ignored. A failure sets
+`TabState::load_error`, is not recorded in history, and leaves WebView2's own
+error page showing. An MCP `browser_navigate` is answered from here: its reply
+sender waits in `TabState::nav_waiters` until a load that started after the
+request ends — an error if it failed — or until `NAVIGATE_WAIT` (30 s) passes.
+A page WebView2 reports no URL for (`data:`) keeps the URL it was opened with.
+
+Two more WebView2 events `wry` does not wrap are subscribed in
 `engine::watch_url_and_history`:
 
 - **`HistoryChanged`** → `PageEvent::HistoryChanged { back, forward }`, kept in
@@ -517,7 +528,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-147 tests, covering everything here that runs without a window: the tool
+148 tests, covering everything here that runs without a window: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `address_to_url`,
 `page_origin`, `build_visuals` (including the readability guard on
