@@ -211,6 +211,6 @@ Worth knowing before changing anything:
   GPU path was tied to the deleted render pipeline. See
   [roadmap.md](roadmap.md).
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 151 tests it does have cover only
+  and needs a window and an event loop, so the 152 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (36), `ferrox-ai` (28),
   `ferrox-config` (16), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (12).

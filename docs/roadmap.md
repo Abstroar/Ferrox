@@ -85,8 +85,8 @@ one, and it should not be the only one.
 
 - **Settings UI.** `config.toml` is edited by hand; nothing in the app can change
   a setting.
-- **Move tabs between groups and profiles.** Groups exist; membership is
-  assign-once at creation.
+- **Move a tab to another profile.** Each profile is its own process, so this
+  means handing the URL to another ferrox instance.
 - **History and bookmark management UI** beyond the sidebar list.
 
 ---
@@ -185,6 +185,8 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Moving tabs between groups.** Right-click a tab to move it, a group to
+  ungroup or close it; empty groups disappear.
 - **Downloads shelf.** Progress, cancel and show-in-folder for each download,
   WebView2's flyout replaced; `downloads.dir` chooses the folder. A link that
   downloads is no longer reported to a model as a failed load.

@@ -41,7 +41,7 @@ the symbol.
 | Element capture | `ElementShotJob`, its measurement and stages |
 | `PendingMap<M>` | In-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap`. Also `POLL_INTERVAL`, the event loop's tick |
 | Full-page capture | `FullPageJob`, its stages and settle rules |
-| `TabGroup`, `GROUP_COLORS` | Tab grouping |
+| `TabGroup`, `GROUP_COLORS`, `StripMenu` | Tab grouping and the tab strip's right-click menu |
 | `PageEvent`, `AiStreamEvent`, `ChatEntry` | Callback → main-thread relays; the sidebar conversation; `ai_model`, `chat_history` |
 | `TabState` | Per-tab state, navigation, history recording, the AI request, `poll()` |
 | `build_webview` | WebView construction, lifecycle callbacks |
@@ -198,6 +198,18 @@ Two stages and four channels per tab, because neither half can be synchronous.
 Stage 1 asks the page for its text via a JS callback; stage 2 spawns the Claude
 request once that text arrives. Both stages deliver through `poll()`. The full
 sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-the-model).
+
+## Tab groups
+
+A group is a name and a colour; a tab belongs to at most one
+(`TabState::group_id`). ⊞ or Ctrl+Shift+G names a new group for the active
+tab. Right-clicking a tab opens `StripMenu::Tab`: move it to another group, to
+a new one (the name field then targets that tab, `group_input_tab`), or out of
+any. Right-clicking a group's label opens `StripMenu::Group`: Ungroup keeps the
+tabs, Close tabs closes them. The menu is drawn inline at the end of the strip
+rather than as a popup, because anything egui draws over the page area is
+hidden behind the page's native window. A group left with no tabs — after a
+move or a close — is removed (`prune_empty_groups`).
 
 ## Downloads
 
@@ -544,7 +556,7 @@ Handled as raw winit events before egui sees them (`run`, event loop):
 | Ctrl+F | Open find bar |
 | Ctrl+Shift+G | Name a group for the current tab |
 | Alt+← / Alt+→ | Back / forward |
-| Esc | Close the find bar, else cancel the group-name field |
+| Esc | Close the find bar, else cancel the group-name field, else close the tab strip's menu |
 
 Escape resolves against what is open, innermost first, and **never exits**
 (`handle_escape`, `:1556`). It used to call `elwt.exit()` when the find bar was
@@ -554,7 +566,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-151 tests, covering everything here that runs without a window: the tool
+152 tests, covering everything here that runs without a window: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `address_to_url`,
 `page_origin`, `build_visuals` (including the readability guard on

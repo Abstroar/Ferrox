@@ -882,6 +882,16 @@ const GROUP_COLORS: &[[u8; 3]] = &[
 
 // ── Events relayed from engine callbacks → main thread ────────────────────────
 
+/// What a right-click in the tab strip opened. Drawn inline in the strip,
+/// not as a popup: anything egui draws over the page is hidden by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StripMenu {
+    /// Moving a tab, by id, between groups.
+    Tab(String),
+    /// A group, by id: ungroup it or close its tabs.
+    Group(usize),
+}
+
 /// How a load ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LoadOutcome {
@@ -1658,6 +1668,11 @@ struct BrowserState {
     groups: Vec<TabGroup>,
     next_group_id: usize,
     group_input: Option<String>,
+    /// The tab the group-name field will put in the new group: the one a
+    /// tab menu chose, or the active tab when `None`.
+    group_input_tab: Option<String>,
+    /// The tab-strip menu open after a right-click, if any.
+    strip_menu: Option<StripMenu>,
 
     bookmarks_cache: Vec<ferrox_store::Bookmark>,
     bookmarks_dirty: bool,
@@ -1788,6 +1803,8 @@ impl BrowserState {
             groups: Vec::new(),
             next_group_id: 0,
             group_input: None,
+            group_input_tab: None,
+            strip_menu: None,
             bookmarks_cache: Vec::new(),
             bookmarks_dirty: true,
             storage,
@@ -1906,10 +1923,15 @@ impl BrowserState {
         }
         if was_active {
             let active = self.active_tab;
+            // A restored tab never shown yet loads now, as in `switch_tab`.
+            if let Some(url) = self.tabs[active].pending_url.take() {
+                self.tabs[active].navigate(url);
+            }
             self.apply_webview_bounds(active, self.sidebar_width_for(active));
             self.tabs[active].view.set_visible(true);
             self.tabs[active].view.focus();
         }
+        self.prune_empty_groups();
     }
 
     fn switch_tab(&mut self, new_idx: usize) {
@@ -2288,6 +2310,42 @@ impl BrowserState {
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             tab.group_id = group_id;
         }
+        self.prune_empty_groups();
+    }
+
+    /// Take every tab out of a group, and the group away.
+    fn ungroup(&mut self, group_id: usize) {
+        for tab in &mut self.tabs {
+            if tab.group_id == Some(group_id) {
+                tab.group_id = None;
+            }
+        }
+        self.prune_empty_groups();
+    }
+
+    /// Close every tab in a group. If they are all the tabs there are, one
+    /// fresh tab is left, as closing the last tab always does.
+    fn close_group(&mut self, group_id: usize) {
+        let ids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group_id == Some(group_id))
+            .map(|t| t.tab_id.clone())
+            .collect();
+        for id in ids {
+            if let Some(i) = self.tab_index(&id) {
+                self.close_tab_at(i);
+            }
+        }
+        self.prune_empty_groups();
+    }
+
+    /// A group with no tabs left is gone: its label would otherwise stay in
+    /// the strip with nothing under it.
+    fn prune_empty_groups(&mut self) {
+        let tabs = &self.tabs;
+        self.groups
+            .retain(|g| tabs.iter().any(|t| t.group_id == Some(g.id)));
     }
 
     fn refresh_bookmarks(&mut self) {
@@ -3468,6 +3526,7 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                 let mut activate_idx: Option<usize> = None;
                 let mut close_idx: Option<usize> = None;
                 let mut toggle_group: Option<usize> = None;
+                let mut open_menu: Option<StripMenu> = None;
 
                 let group_snap: Vec<(usize, String, [u8; 3], bool)> = state
                     .groups
@@ -3480,16 +3539,18 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                 for (gid, gname, gcolor, gcollapsed) in &group_snap {
                     let [r, gc, b] = *gcolor;
                     let col = egui::Color32::from_rgb(r, gc, b);
-                    let arrow = if *gcollapsed { "▶" } else { "▼" };
+                    let arrow = if *gcollapsed { "⏵" } else { "⏷" };
                     let lbl = egui::RichText::new(format!("{arrow} {gname}"))
                         .color(col)
                         .small();
-                    if ui
+                    let resp = ui
                         .small_button(lbl)
-                        .on_hover_text("Collapse/expand group")
-                        .clicked()
-                    {
+                        .on_hover_text("Click to collapse or expand; right-click for more");
+                    if resp.clicked() {
                         toggle_group = Some(*gid);
+                    }
+                    if resp.secondary_clicked() {
+                        open_menu = Some(StripMenu::Group(*gid));
                     }
                     if !gcollapsed {
                         let indices: Vec<usize> = state
@@ -3514,8 +3575,12 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                             } else {
                                 title
                             };
-                            if ui.selectable_label(i == state.active_tab, &label).clicked() {
+                            let resp = ui.selectable_label(i == state.active_tab, &label);
+                            if resp.clicked() {
                                 activate_idx = Some(i);
+                            }
+                            if resp.secondary_clicked() {
+                                open_menu = Some(StripMenu::Tab(state.tabs[i].tab_id.clone()));
                             }
                             if n > 1 && ui.small_button("⊗").clicked() {
                                 close_idx = Some(i);
@@ -3549,8 +3614,14 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                     } else {
                         title
                     };
-                    if ui.selectable_label(i == state.active_tab, &label).clicked() {
+                    let resp = ui
+                        .selectable_label(i == state.active_tab, &label)
+                        .on_hover_text("Right-click to move to a group");
+                    if resp.clicked() {
                         activate_idx = Some(i);
+                    }
+                    if resp.secondary_clicked() {
+                        open_menu = Some(StripMenu::Tab(state.tabs[i].tab_id.clone()));
                     }
                     if n > 1 && ui.small_button("⊗").clicked() {
                         close_idx = Some(i);
@@ -3560,6 +3631,11 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
 
                 if ui.small_button("+").clicked() {
                     state.new_tab(None);
+                }
+
+                if let Some(menu) = state.strip_menu.clone() {
+                    ui.separator();
+                    draw_strip_menu(ui, state, menu);
                 }
 
                 // Inline group-name input. Escape cancels it, but that is handled
@@ -3576,10 +3652,15 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                         let n = name.trim().to_string();
                         if !n.is_empty() {
                             let gid = state.create_group(&n);
-                            let ai = state.active_tab;
-                            state.assign_tab_to_group(ai, Some(gid));
+                            let target = state
+                                .group_input_tab
+                                .take()
+                                .and_then(|id| state.tab_index(&id))
+                                .unwrap_or(state.active_tab);
+                            state.assign_tab_to_group(target, Some(gid));
                         }
                         state.group_input = None;
+                        state.group_input_tab = None;
                     }
                 } else if ui
                     .small_button("⊞")
@@ -3601,8 +3682,79 @@ fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
                 if let Some(i) = close_idx {
                     state.close_tab_at(i);
                 }
+                if let Some(menu) = open_menu {
+                    state.group_input = None;
+                    state.strip_menu = Some(menu);
+                }
             });
         });
+}
+
+/// The inline menu a right-click opened, at the end of the strip.
+fn draw_strip_menu(ui: &mut egui::Ui, state: &mut BrowserState, menu: StripMenu) {
+    let mut done = false;
+    match menu {
+        StripMenu::Tab(tab_id) => {
+            let Some(idx) = state.tab_index(&tab_id) else {
+                state.strip_menu = None;
+                return;
+            };
+            let current = state.tabs[idx].group_id;
+            let title: String = state.tabs[idx].title_short().chars().take(16).collect();
+            ui.label(egui::RichText::new(format!("Move “{title}” to:")).small());
+            let groups: Vec<(usize, String, [u8; 3])> = state
+                .groups
+                .iter()
+                .filter(|g| Some(g.id) != current)
+                .map(|g| (g.id, g.name.clone(), g.color))
+                .collect();
+            for (gid, name, [r, g, b]) in groups {
+                let label = egui::RichText::new(name)
+                    .color(egui::Color32::from_rgb(r, g, b))
+                    .small();
+                if ui.small_button(label).clicked() {
+                    state.assign_tab_to_group(idx, Some(gid));
+                    done = true;
+                }
+            }
+            if ui.small_button("New group…").clicked() {
+                state.group_input = Some(String::new());
+                state.group_input_tab = Some(tab_id.clone());
+                done = true;
+            }
+            if current.is_some() && ui.small_button("No group").clicked() {
+                state.assign_tab_to_group(idx, None);
+                done = true;
+            }
+        }
+        StripMenu::Group(gid) => {
+            let Some(name) = state
+                .groups
+                .iter()
+                .find(|g| g.id == gid)
+                .map(|g| g.name.clone())
+            else {
+                state.strip_menu = None;
+                return;
+            };
+            ui.label(egui::RichText::new(format!("“{name}”:")).small());
+            if ui
+                .small_button("Ungroup")
+                .on_hover_text("Keep the tabs, remove the group")
+                .clicked()
+            {
+                state.ungroup(gid);
+                done = true;
+            }
+            if ui.small_button("Close tabs").clicked() {
+                state.close_group(gid);
+                done = true;
+            }
+        }
+    }
+    if ui.small_button("Cancel").clicked() || done {
+        state.strip_menu = None;
+    }
 }
 
 /// The Ctrl+F find-in-page bar.
@@ -4333,6 +4485,10 @@ fn handle_escape(state: Option<&mut BrowserState>) -> bool {
         true
     } else if state.group_input.is_some() {
         state.group_input = None;
+        state.group_input_tab = None;
+        true
+    } else if state.strip_menu.is_some() {
+        state.strip_menu = None;
         true
     } else {
         false
@@ -4811,6 +4967,20 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every symbol the chrome draws must be in egui's bundled fonts, or it
+    /// shows as an empty box — as `▼` on group labels and `✕` once did.
+    #[test]
+    fn the_chrome_draws_no_missing_glyphs() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let font = egui::FontId::proportional(12.0);
+        let missing: Vec<char> = "◀▶⏵⏷⟳☆★⬇×⊗⊞⏳…“”⚠·—"
+            .chars()
+            .filter(|c| !ctx.fonts(|f| f.has_glyph(&font, *c)))
+            .collect();
+        assert!(missing.is_empty(), "not in the font: {missing:?}");
+    }
 
     #[test]
     fn byte_counts_read_naturally() {
