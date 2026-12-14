@@ -29,23 +29,29 @@ belong to WebView2.
 
 ## Source map
 
-| Region | Lines | What |
-|---|---|---|
-| Layout constants | 42–53 | Panel heights, sidebar width, initial viewport |
-| `JsTransformer`, `decode_js_string` | 61–90 | Raw JS string → the right `BrowserResponse` |
-| `PendingMap<M>` | 92–201 | In-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap` |
-| `TabGroup`, `GROUP_COLORS` | 203–221 | Tab grouping |
-| `PageEvent`, `AiStreamEvent` | 222–241 | Callback → main-thread relays |
-| `TabState` | 244–480 | Per-tab state, navigation, AI stage 1, `poll()` |
-| `build_webview` | 485–521 | WebView construction, lifecycle callbacks |
-| `BrowserState` | 525–966 | Session state, tabs, groups, bookmarks, MCP dispatch |
-| `capture_viewport`, `inject_js` | 939, 951 | The two paths that answer from a WebView2 callback |
-| `build_visuals` | 992 | `ThemeConfig` → `egui::Visuals` |
-| `draw_chrome` and `draw_*` | — | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI and Bookmarks panes, status bar) |
-| `page_origin`, `normalise_url` | 1401, 1411 | URL helpers |
-| Software rasteriser | 1421–1580 | egui triangles → pixel buffer |
-| Profile picker, `choose_startup`, `handle_escape` | 1582–1657 | Startup resolution, splash, Escape |
-| `run` | 1698–1947 | Event loop |
+In file order. No line numbers: they drift with every change, so search for
+the symbol.
+
+| Region | What |
+|---|---|
+| Layout constants, `SidebarTab` | Panel heights, sidebar width, initial viewport |
+| `JsTransformer`, page scripts | Raw JS result → the right `BrowserResponse`; `page_script` and the `content`/`snapshot`/`action` script builders; `PageText` |
+| Waiting | `WaitJob`, its probe script and timing, `browser_wait_for`'s replies |
+| Element capture | `ElementShotJob`, its measurement and stages |
+| `PendingMap<M>` | In-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap`. Also `POLL_INTERVAL`, the event loop's tick |
+| Full-page capture | `FullPageJob`, its stages and settle rules |
+| `TabGroup`, `GROUP_COLORS` | Tab grouping |
+| `PageEvent`, `AiStreamEvent`, `ChatEntry` | Callback → main-thread relays; the sidebar conversation; `ai_model`, `chat_history` |
+| `TabState` | Per-tab state, navigation, history recording, the AI request, `poll()` |
+| `build_webview` | WebView construction, lifecycle callbacks |
+| `BrowserState` | Session state, tabs, groups, bookmarks, MCP dispatch, `capture_viewport` and `inject_js` (the two paths answered by a WebView2 callback) |
+| `StorageHealth`, `open_store_for_profile` | Storage failures, logged and shown in the status bar |
+| `build_visuals` | `ThemeConfig` → `egui::Visuals` |
+| `draw_chrome` and `draw_*` | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI and Bookmarks panes, status bar) |
+| `page_origin`, `records_history`, `normalise_url` | URL helpers |
+| Software rasteriser | egui triangles → pixel buffer |
+| Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
+| `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
 
 `capture.rs` is separate rather than another region of `lib.rs` because it is the
 only Windows-COM code in the workspace, and it should stay easy to find and easy
@@ -56,13 +62,13 @@ to `#[cfg]` out.
 
 Two structs, nested.
 
-**`TabState`** (`:202`) — one per tab. Holds the `wry::WebView` itself, the
+**`TabState`** — one per tab. Holds the `wry::WebView` itself, the
 receiver for its lifecycle callbacks, both AI pipeline channels, the favicon
 channel, and all per-tab UI state (URL input, sidebar open, find bar, group
 membership). Notably per-tab rather than global: sidebar visibility, AI
 conversation, and the find bar — switching tabs switches all three.
 
-**`BrowserState`** (`:483`) — the session. Owns the tokio runtime, the optional
+**`BrowserState`** — the session. Owns the tokio runtime, the optional
 store, the profile config, the profile's single `wry::WebContext`, the window
 `Arc`, the tab vector, tab groups, the bookmark cache, and the MCP pending-JS
 map.
@@ -86,7 +92,7 @@ Tab ids come from a monotonically increasing counter (`next_tab_id`) and are
 formatted `tab-N`. They are stable within a session, never reused, and mean
 nothing after a restart.
 
-`new_tab(url)` (`:556`) takes where to go: an explicit URL, or `None` to fall
+`new_tab(url)` takes where to go: an explicit URL, or `None` to fall
 back to the profile's `startup.homepage`, or a blank tab when no homepage is
 set. The same fallback runs once at launch (`open_startup_page`) unless session
 restore already put a page in the first tab.
@@ -106,7 +112,7 @@ way to know whether history is empty (so the back/forward buttons are always
 enabled, whether or not they can do anything). Replacing this with wry's native
 back/forward is on the roadmap.
 
-`normalise_url` (`:1334`) turns bare input into a URL: something with no dot
+`normalise_url` turns bare input into a URL: something with no dot
 becomes `https://<input>.com`, anything else gets an `https://` prefix. There is
 no search-engine fallback — typing a phrase produces a nonsense domain.
 
@@ -120,17 +126,17 @@ sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-t
 ## MCP hosting
 
 With `--mcp`, `run()` creates the `ferrox-api` command bus and spawns the
-`ferrox-mcp` OS thread with a current-thread tokio runtime. `Event::AboutToWait`
+`ferrox-mcp` OS thread with a current-thread tokio runtime. `about_to_wait`
 drains the receiver with `try_recv()` and hands each command to
-`dispatch_command` (`:817`).
+`dispatch_command`.
 
 Most commands answer immediately. Two kinds cannot, because WebView2 answers them
 through a callback rather than a return value:
 
 | Command | Path | Registers in |
 |---|---|---|
-| `GetPageText`, `GetPageHtml`, `ExecuteJs` | `inject_js` (`:952`) | `PendingJsMap` |
-| `Screenshot { options }` | `capture_viewport` (`:939`) | `PendingCaptureMap` |
+| `GetPageText`, `GetPageHtml`, `ExecuteJs` | `inject_js` | `PendingJsMap` |
+| `Screenshot { options }` | `capture_viewport` | `PendingCaptureMap` |
 
 Both register the request first to get an id, then start the work carrying that
 id, and both are completed from `poll()`. Results are routed by id, never by
@@ -164,15 +170,15 @@ Two things about it are worth knowing before changing it:
 
 It captures the **viewport**, which is the WebView's bounds, which is the content
 area below ferrox's chrome. A capture therefore contains the page and nothing of
-ferrox. Full-page capture works by changing what the viewport is (below); element
-capture is a roadmap item.
+ferrox. Full-page capture works by changing what the viewport is, and element
+capture by cropping one (both below).
 
 ### Full-page capture
 
 `CapturePreview` cannot see past the viewport, so `full_page` makes the viewport
 as tall as the document for the length of one capture. That is not one request
 and one callback, so it does not go through a `PendingMap`. It is a `FullPageJob`
-(`lib.rs:263`) with a stage, advanced from `poll()` by `poll_full_page`:
+with a stage, advanced from `poll()` by `poll_full_page`:
 
 ```
 Measuring   MEASURE_JS → [scrollHeight, scrollY]
@@ -191,7 +197,7 @@ Things that are easy to get wrong here, and why the code looks the way it does:
 - **The measurement is wrong after the resize whenever the page uses `vh`.**
   example.com measured 2748 px at a 704 px viewport and 3259 px at a 2748 px one,
   because its margins are `vh`. So the probe re-reads `scrollHeight` once the page
-  has settled, and `after_settle` (`lib.rs:374`) resizes again while the document
+  has settled, and `after_settle` resizes again while the document
   is still taller than the WebView. A `vh` margin converges geometrically
   (2748 → 3259 → 3387 → 3419 → 3427); a `100vh`-plus-content layout never does,
   so after four regrows the capture is taken and its scope is downgraded to
@@ -215,11 +221,11 @@ settle probes and the paint grace. Why resize rather than scroll-and-stitch is i
 ### Sizing
 
 `CapturePreview` hands back a PNG of whatever the viewport happens to be.
-`fit` (`capture.rs:197`) turns that into the image a particular request asked for, and it
+`fit` (in `capture.rs`) turns that into the image a particular request asked for, and it
 is the half of `capture.rs` that is not COM — bytes in, bytes out, testable
 anywhere the crate builds.
 
-Three limits apply at once, and the smallest wins (`fit_within`, `capture.rs:279`):
+Three limits apply at once, and the smallest wins (`fit_within`):
 
 | Limit | Value | Why |
 |---|---|---|
@@ -245,7 +251,7 @@ image tokens at 400 px, and exactly the same as PNG at full width. So
 image-heavy pages. The tool descriptions say this rather than selling JPEG as
 the cheap option.
 
-Sizing runs in `PendingCaptureMap::complete` (`lib.rs:195`) and in
+Sizing runs in `PendingCaptureMap::complete` and in
 `finish_full_page`, on the main thread during `poll()` — deliberately not in the
 completion handler, which runs inside a COM callback and is no place to be
 decoding and re-encoding an image.

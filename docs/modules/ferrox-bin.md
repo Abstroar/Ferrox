@@ -85,7 +85,7 @@ RUST_LOG=debug cargo run                 # everything, including dependencies
 ```
 
 `ferrox=debug` is what to use when debugging MCP: every JSON-RPC message is
-logged in both directions (`mcp.rs:73`, `:82`).
+logged in both directions (in `mcp.rs`).
 
 **Logs go to stderr, deliberately.** Under `--mcp`, stdout *is* the JSON-RPC
 transport — `tracing_subscriber::fmt()` defaults to stdout, and a single log line

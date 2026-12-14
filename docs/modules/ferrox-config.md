@@ -112,7 +112,7 @@ only on a clean window close — a crash or a kill loses the session.
 
 ## Theme application
 
-`ferrox-shell::build_visuals` (`lib.rs:915`) converts `ThemeConfig` into
+`ferrox-shell::build_visuals` converts `ThemeConfig` into
 `egui::Visuals`: it computes the background's perceptual luminance
 (`0.299r + 0.587g + 0.114b`), picks `Visuals::light()` or `Visuals::dark()` above
 or below 128, then overrides panel fill, window fill, selection, and the active

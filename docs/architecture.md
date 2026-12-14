@@ -61,12 +61,12 @@ the one architectural invariant worth being strict about.
 The chrome and the page are **not composited together**. egui paints only the
 strips above, below, and beside the content area; the WebView is a native child
 window that Windows draws over that region. `apply_webview_bounds()` and
-`resize_webviews()` (`crates/ferrox-shell/src/lib.rs:618`, `:629`) keep the
+`resize_webviews()` (`crates/ferrox-shell/src/lib.rs`) keep the
 child window's rectangle in sync with the egui layout. This is why opening the
 sidebar physically narrows the WebView rather than drawing on top of it — there
 is no "on top of" available.
 
-Layout constants live at `crates/ferrox-shell/src/lib.rs:42-53`.
+Layout constants live at the top of `crates/ferrox-shell/src/lib.rs`.
 
 ## Threads
 
@@ -111,7 +111,7 @@ repainted every pass.
 
 ```
 address bar / link click
-  └─► TabState::navigate()            lib.rs:295
+  └─► TabState::navigate()            lib.rs
         └─► wry webview.load_url()
               └─► WebView2 fetches and renders — ferrox is not involved
                     └─► with_navigation_handler   ─► PageEvent::NavStarted
@@ -121,7 +121,7 @@ address bar / link click
 ```
 
 ferrox never sees page bytes. The callbacks registered in `build_webview()`
-(`lib.rs:443`) are its only window into what the page is doing, which is why
+(`lib.rs`) are its only window into what the page is doing, which is why
 `PageEvent` has exactly three variants.
 
 ### 2. AI sidebar — browser asks the model
@@ -130,14 +130,14 @@ Two stages, because extracting page text is itself asynchronous:
 
 ```
 user types a question
-  └─► TabState::ask_ai()                        lib.rs:321
+  └─► TabState::ask_ai()                        lib.rs
         └─► evaluate_script_with_callback(content_script(TextScope::Main))
               └─► callback ─► page_text_tx ─► (PageContext, question)
 
-poll() drains page_text_rx                      lib.rs:403
+poll() drains page_text_rx                      lib.rs
   └─► rt.spawn(AiClient::ask_stream(...))
         └─► SSE deltas ─► AiStreamEvent::Chunk ─► ai_reply_tx
-poll() drains ai_reply_rx ─► append to ai_response, redraw
+poll() drains ai_reply_rx ─► append to the tab's ChatEntry, redraw
 ```
 
 The response appears token by token because each `Chunk` lands in the channel and
@@ -156,7 +156,7 @@ ferrox-api command bus     tokio mpsc, capacity 64
   │
   ▼
 main thread, about_to_wait lib.rs — rx.try_recv() in a loop
-  └─► BrowserState::dispatch_command()          lib.rs:817
+  └─► BrowserState::dispatch_command()          lib.rs
         ├─ synchronous commands  ─► oneshot reply immediately
         ├─ JS-injection commands ─► inject_js() registers an id in
         │                            mcp_pending_js; poll() routes the
@@ -186,7 +186,7 @@ This is the path that makes ferrox interesting, and it is documented in full in
 ```
 
 Isolation is a filesystem guarantee, not a runtime flag. Each profile gets its
-own `wry::WebContext` (`lib.rs:515`), so two profiles can hold two different
+own `wry::WebContext`, so two profiles can hold two different
 logins to the same site simultaneously.
 
 ## Where the seams are
@@ -201,7 +201,7 @@ Worth knowing before changing anything:
   (`activate_idx`, `close_idx`, `toggle_group`) remain where egui's borrow of
   `state` conflicts with mutating it mid-render. `draw_tab_strip` is the
   largest, at about 145 lines.
-- **The software rasteriser** (`lib.rs:1400-1503`) draws egui by walking
+- **The software rasteriser** draws egui by walking
   triangles in scalar Rust. It is correct and slow, and it exists because the
   GPU path was tied to the deleted render pipeline. See
   [roadmap.md](roadmap.md).

@@ -77,7 +77,7 @@ These are the rules the code actually follows. Where it does not, it is noted.
   requires it. Work goes out to tokio and comes back over a channel that `poll()`
   drains each frame.
 - **Never block the winit event loop.** `try_recv()`, never `recv()`, in
-  `AboutToWait`.
+  `about_to_wait`.
 - **`ferrox-api` stays a leaf.** It must never import `ferrox-shell`.
 
 ## Adding an MCP tool

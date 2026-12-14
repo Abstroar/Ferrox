@@ -34,7 +34,7 @@ cargo build --release
 ./target/release/ferrox --mcp-install   # writes the Claude Desktop config, exits
 ```
 
-`--mcp-install` (`src/main.rs:33`) merges a `ferrox` entry into
+`--mcp-install` (`install_mcp_config` in `src/main.rs`) merges a `ferrox` entry into
 `%APPDATA%\Claude\claude_desktop_config.json`, preserving any servers already
 there:
 
@@ -47,6 +47,19 @@ Restart Claude Desktop, then ask it to open a page. Claude Desktop launches
 `ferrox --mcp`, which starts **a full browser window plus the MCP server** — the
 window is not optional and not headless. You watch the model browse.
 
+To give the model a profile of its own, separate from the one you browse with,
+install with `--mcp-install --profile <name>`; the entry's `args` then carry
+`--profile <name>` too.
+
+Claude Code takes the same command line, in a project's `.mcp.json` or with
+`claude mcp add`:
+
+```bash
+claude mcp add ferrox -- C:/path/to/ferrox.exe --mcp --profile agent
+```
+
+The browser does not exit when the MCP client disconnects; close its window.
+
 ### Protocol
 
 JSON-RPC 2.0 over stdio, implemented by hand in `mcp.rs`. Messages are
@@ -58,22 +71,24 @@ message starts with `{`, a header never does.
 
 Until December 2026 ferrox read *only* `Content-Length` frames. A
 line-delimited client's first message never ended in the blank line the reader
-was waiting for, so `initialize` hung and no real MCP client could connect. There is no `rmcp` dependency: the protocol surface ferrox needs is
+was waiting for, so `initialize` hung and no real MCP client could connect.
+
+There is no `rmcp` dependency: the protocol surface ferrox needs is
 small, `serde_json` was already a dependency, and hand-rolling kept the
 dependency tree honest. The trade is that capability negotiation and schema
 validation are ours to maintain.
 
 | Method | Handler | Notes |
 |---|---|---|
-| `initialize` | `mcp.rs:124` | Advertises protocol `2024-11-05`, tools + resources |
-| `tools/list` | `mcp.rs:137` | The 25-tool catalogue |
-| `tools/call` | `mcp.rs:267` | Maps tool name → `BrowserCommand` |
-| `resources/list` | `mcp.rs:408` | Three `browser://` resources |
-| `resources/read` | `mcp.rs:422` | |
+| `initialize` | `initialize` | Advertises protocol `2024-11-05`, tools + resources |
+| `tools/list` | `tools_list` → `catalogue` | The 25-tool catalogue |
+| `tools/call` | `tools_call` → `parse_command` | Maps tool name → `BrowserCommand` |
+| `resources/list` | `resources_list` | Three `browser://` resources |
+| `resources/read` | `resources_read` | |
 | `ping` | — | Returns `{}` |
 
 Notifications (messages with no `id`) are consumed and not answered, as the spec
-requires (`mcp.rs:95`).
+requires (`handle_message`).
 
 ### The 25 tools
 
@@ -116,7 +131,7 @@ the one the last page load finished on, so a `#hash` link or a `pushState`
 router that a click set off shows up straight away.
 
 Tabs are addressed by **session-scoped** ids (`tab-0`, `tab-1`, …) assigned from
-a counter that only increases (`lib.rs:615`). Ids are not reused within a run and
+a counter that only increases. Ids are not reused within a run and
 do not survive a restart, so a model should call `browser_list_tabs` rather than
 assume an id it saw earlier is still valid.
 
@@ -141,10 +156,10 @@ mcp.rs  tools_call()
    │  sender.send(BrowserCommand::…).await     ferrox-api, mpsc capacity 64
    │  ...awaits a oneshot reply...
    ▼
-main thread, Event::AboutToWait                lib.rs
+main thread, App::about_to_wait                lib.rs
    │  while let Some((cmd, tx)) = rx.try_recv()
    ▼
-BrowserState::dispatch_command(cmd, tx)        lib.rs:816
+BrowserState::dispatch_command(cmd, tx)        lib.rs
 ```
 
 `try_recv()` is deliberate: a blocking receive here would stall the event loop
@@ -522,7 +537,7 @@ silently.
 
 ### API keys
 
-Resolution order, decided in `poll()` (`lib.rs:447`):
+Resolution order, decided in `poll()`:
 
 1. The profile's stored key — `settings.anthropic_api_key` in that profile's
    `data.db`
