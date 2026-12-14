@@ -993,6 +993,13 @@ struct TabState {
     is_bookmarked: bool,
 
     nav_loading: bool,
+    /// The title the page has reported since its navigation started, if any.
+    /// `page_title` keeps the previous page's title until then, so it cannot
+    /// say which page a title belongs to.
+    nav_title: Option<String>,
+    /// Whether the current navigation's visit is in history yet. A title that
+    /// arrives after that updates the visit; one before goes in with it.
+    visit_recorded: bool,
     focus_address_bar: bool,
     group_id: Option<usize>,
     tab_id: String,
@@ -1038,6 +1045,8 @@ impl TabState {
             sidebar_tab: SidebarTab::Ai,
             is_bookmarked: false,
             nav_loading: false,
+            nav_title: None,
+            visit_recorded: false,
             focus_address_bar: false,
             group_id: None,
             tab_id,
@@ -1147,28 +1156,34 @@ impl TabState {
             match evt {
                 PageEvent::TitleChanged(title) => {
                     self.page_title = title.clone();
-                    if let Some(s) = store {
-                        storage.check(
-                            "save history",
-                            s.add_history(&self.current_url, Some(&title)),
-                        );
+                    if self.visit_recorded {
+                        // The visit is already in history: give it its title.
+                        // Also covers a single-page app retitling itself.
+                        if let Some(s) = store {
+                            storage.check(
+                                "save history",
+                                s.set_latest_history_title(&self.current_url, &title),
+                            );
+                        }
                     }
+                    self.nav_title = Some(title);
                 }
                 PageEvent::NavStarted(url) => {
                     self.nav_loading = true;
                     self.url_input = url;
+                    self.nav_title = None;
+                    self.visit_recorded = false;
                 }
                 PageEvent::NavFinished(url) => {
                     self.nav_loading = false;
                     self.current_url = url.clone();
                     self.url_input = url.clone();
                     if let Some(s) = store {
-                        let title = if self.page_title.is_empty() {
-                            None
-                        } else {
-                            Some(self.page_title.as_str())
-                        };
-                        storage.check("save history", s.add_history(&url, title));
+                        if records_history(&url) {
+                            let title = self.nav_title.as_deref().filter(|t| !t.is_empty());
+                            storage.check("save history", s.add_history(&url, title));
+                            self.visit_recorded = true;
+                        }
                         self.is_bookmarked = storage
                             .check("read bookmarks", s.is_bookmarked(&url))
                             .unwrap_or(false);
@@ -3177,6 +3192,12 @@ fn page_origin(url: &str) -> Option<String> {
     ))
 }
 
+/// Whether a visit to `url` belongs in history. Blank and inline pages are not
+/// places anyone went: every new tab starts at `about:blank`.
+fn records_history(url: &str) -> bool {
+    !(url.starts_with("about:") || url.starts_with("data:"))
+}
+
 /// Turn a bare user input string into a full URL.
 fn normalise_url(raw: &str) -> String {
     if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("file://") {
@@ -3921,6 +3942,14 @@ mod tests {
     use super::*;
 
     // ── normalise_url ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn blank_and_inline_pages_are_not_history() {
+        assert!(!records_history("about:blank"));
+        assert!(!records_history("data:text/html,<p>hi</p>"));
+        assert!(records_history("https://example.com/"));
+        assert!(records_history("file:///C:/notes.html"));
+    }
 
     #[test]
     fn normalise_url_passes_full_urls_through() {

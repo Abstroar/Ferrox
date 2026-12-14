@@ -16,6 +16,7 @@ Store::open_in_memory() -> Result<Store>          // tests
 
 // History
 store.add_history(url, title)?;
+store.set_latest_history_title(url, title)?;      // a title that came later
 store.recent_history(limit)?     -> Vec<HistoryEntry>
 store.search_history(query, limit)? -> Vec<HistoryEntry>
 
@@ -52,6 +53,12 @@ carries data anyone would miss.
 `add_history` inserts a row **per visit**, never deduplicating. A long-lived
 profile accumulates one row per page load forever; nothing prunes it. This is
 also what makes `search_history` need `GROUP BY url` with `MAX(visited_at)`.
+
+The shell records a visit when its navigation finishes, with the title the page
+reported since that navigation started, if any. A title that arrives later —
+most of them, and every retitle by a single-page app — goes to
+`set_latest_history_title`, which updates the newest row for that URL rather
+than adding one. `about:` and `data:` URLs are not recorded.
 
 ## Settings and the API key
 

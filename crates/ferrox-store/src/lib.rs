@@ -116,6 +116,17 @@ impl Store {
         Ok(())
     }
 
+    /// Set the title of the most recent visit to `url`, for a title that arrives
+    /// after the visit was recorded. Does nothing when `url` was never visited.
+    pub fn set_latest_history_title(&self, url: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE history SET title = ?2
+             WHERE id = (SELECT id FROM history WHERE url = ?1 ORDER BY id DESC LIMIT 1)",
+            params![url, title],
+        )?;
+        Ok(())
+    }
+
     /// Return the most recent N history entries.
     pub fn recent_history(&self, limit: u32) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(
@@ -244,6 +255,35 @@ mod tests {
         let entries = store.recent_history(10).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, "https://example.com");
+    }
+
+    #[test]
+    fn a_late_title_updates_only_the_latest_visit() {
+        let store = Store::open_in_memory().unwrap();
+        store.add_history("https://a.test/", Some("Old")).unwrap();
+        store.add_history("https://b.test/", None).unwrap();
+        store.add_history("https://a.test/", None).unwrap();
+
+        store
+            .set_latest_history_title("https://a.test/", "New")
+            .unwrap();
+        // Never visited: nothing to update, and not an error.
+        store
+            .set_latest_history_title("https://c.test/", "Nope")
+            .unwrap();
+
+        let mut titles: Vec<(String, Option<String>)> = store
+            .conn
+            .prepare("SELECT url, title FROM history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(titles.len(), 3);
+        assert_eq!(titles.remove(0).1.as_deref(), Some("Old"));
+        assert_eq!(titles.remove(0).1, None);
+        assert_eq!(titles.remove(0).1.as_deref(), Some("New"));
     }
 
     #[test]
