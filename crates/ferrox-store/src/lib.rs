@@ -22,56 +22,91 @@ pub struct Store {
     conn: Connection,
 }
 
+/// The schema, as numbered steps. Step *n* takes a database from version
+/// *n − 1* to *n*; the version lives in SQLite's `user_version`. Append steps,
+/// never edit one that has shipped: a profile that already ran it will not run
+/// it again.
+///
+/// Step 1 is the schema as it stood before versioning, written to be safe on a
+/// database that already has it (every profile before versioning is at 0).
+const MIGRATIONS: &[&str] = &["
+    CREATE TABLE IF NOT EXISTS history (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        url        TEXT    NOT NULL,
+        title      TEXT,
+        visited_at INTEGER NOT NULL  -- Unix timestamp
+    );
+
+    CREATE TABLE IF NOT EXISTS bookmarks (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        url        TEXT    NOT NULL UNIQUE,
+        title      TEXT,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS history_url     ON history(url);
+    CREATE INDEX IF NOT EXISTS history_visited ON history(visited_at DESC);
+
+    -- An HTTP cache from before WebView2 fetched pages. It was created on
+    -- every open and never read or written, so it is always empty.
+    DROP TABLE IF EXISTS http_cache;
+
+    CREATE TABLE IF NOT EXISTS settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+"];
+
+/// The schema version this build writes: the number of [`MIGRATIONS`].
+pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
 impl Store {
-    /// Open (or create) the store at the given path.
+    /// Open (or create) the store at the given path, bringing its schema up to
+    /// [`SCHEMA_VERSION`]. Refuses a database written by a newer ferrox rather
+    /// than guess at a schema it does not know.
     pub fn open(path: &std::path::Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        let store = Self { conn };
-        store.migrate()?;
-        Ok(store)
+        Self::with_connection(Connection::open(path)?)
     }
 
     /// Open an in-memory database. Useful for testing.
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        Self::with_connection(Connection::open_in_memory()?)
+    }
+
+    fn with_connection(conn: Connection) -> Result<Self> {
+        let mut store = Self { conn };
         store.migrate()?;
         Ok(store)
     }
 
-    /// Run schema migrations. Safe to call every startup (idempotent).
-    fn migrate(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "
-            PRAGMA journal_mode=WAL;
+    /// The database's schema version.
+    pub fn schema_version(&self) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
 
-            CREATE TABLE IF NOT EXISTS history (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                url        TEXT    NOT NULL,
-                title      TEXT,
-                visited_at INTEGER NOT NULL  -- Unix timestamp
+    /// Run every step the database has not had, each in its own transaction
+    /// together with the version bump, so a failed step leaves the database at
+    /// the last version that completed. Safe to call on every open.
+    fn migrate(&mut self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let current = self.schema_version()?;
+        if current > SCHEMA_VERSION {
+            anyhow::bail!(
+                "this profile's database is at schema version {current}, written by a \
+                 newer ferrox; this build knows up to version {SCHEMA_VERSION}"
             );
-
-            CREATE TABLE IF NOT EXISTS bookmarks (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                url        TEXT    NOT NULL UNIQUE,
-                title      TEXT,
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS history_url     ON history(url);
-            CREATE INDEX IF NOT EXISTS history_visited ON history(visited_at DESC);
-
-            -- An HTTP cache from before WebView2 fetched pages. It was created
-            -- on every open and never read or written, so it is always empty.
-            DROP TABLE IF EXISTS http_cache;
-
-            CREATE TABLE IF NOT EXISTS settings (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-        ",
-        )?;
+        }
+        for (step, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+            let version = step + 1;
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql)
+                .map_err(|e| anyhow::anyhow!("schema step {version} failed: {e}"))?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
+            tracing::info!("profile database upgraded to schema version {version}");
+        }
         Ok(())
     }
 
@@ -300,19 +335,38 @@ mod tests {
         assert_eq!(bookmarks.len(), 0);
     }
 
-    /// A profile database from before the cache was deleted still has the
-    /// table; opening it drops the table and leaves everything else.
-    #[test]
-    fn opening_drops_the_old_http_cache_table() {
-        let store = Store::open_in_memory().unwrap();
-        store
-            .conn
-            .execute_batch("CREATE TABLE http_cache (url TEXT PRIMARY KEY)")
-            .unwrap();
-        store.add_bookmark("https://example.com", None).unwrap();
-        store.migrate().unwrap();
+    /// A database as every profile had it before versioning: the tables, at
+    /// `user_version` 0, with the old cache table and some data.
+    fn unversioned() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL,
+                                   title TEXT, visited_at INTEGER NOT NULL);
+             CREATE TABLE bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                     url TEXT NOT NULL UNIQUE, title TEXT,
+                                     created_at INTEGER NOT NULL);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE http_cache (url TEXT PRIMARY KEY);
+             INSERT INTO bookmarks (url, title, created_at) VALUES ('https://kept.test/', 'Kept', 1);
+             INSERT INTO settings VALUES ('anthropic_api_key', 'sk-test');",
+        )
+        .unwrap();
+        conn
+    }
 
-        let tables: i64 = store
+    #[test]
+    fn a_new_database_is_at_the_current_version() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn an_unversioned_database_is_upgraded_and_keeps_its_data() {
+        let store = Store::with_connection(unversioned()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(store.bookmarks().unwrap()[0].url, "https://kept.test/");
+        assert_eq!(store.get_api_key().unwrap().as_deref(), Some("sk-test"));
+        let caches: i64 = store
             .conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'http_cache'",
@@ -320,7 +374,62 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 0);
+        assert_eq!(caches, 0, "the old cache table is dropped");
+    }
+
+    #[test]
+    fn migrating_twice_changes_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.add_bookmark("https://a.test/", None).unwrap();
+        store.migrate().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.bookmarks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_is_refused() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let err = Store::with_connection(conn).err().expect("refused");
+        assert!(err.to_string().contains("newer ferrox"), "{err}");
+    }
+
+    #[test]
+    fn search_history_matches_url_or_title_once_per_url() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .add_history("https://rust-lang.org/", Some("Rust"))
+            .unwrap();
+        store
+            .add_history("https://rust-lang.org/", Some("Rust"))
+            .unwrap();
+        store
+            .add_history("https://example.com/", Some("About rust"))
+            .unwrap();
+        store
+            .add_history("https://other.test/", Some("Other"))
+            .unwrap();
+        let mut urls: Vec<String> = store
+            .search_history("rust", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        urls.sort();
+        assert_eq!(urls, ["https://example.com/", "https://rust-lang.org/"]);
+        // `%` and `_` are stripped, not treated as wildcards.
+        assert!(store.search_history("%", 10).unwrap().len() == 3);
+        // As a wildcard `r_st` would match "rust"; stripped, it is "rst".
+        assert!(store.search_history("r_st", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_api_key_is_set_and_replaced() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.get_api_key().unwrap(), None);
+        store.set_api_key("one").unwrap();
+        store.set_api_key("two").unwrap();
+        assert_eq!(store.get_api_key().unwrap().as_deref(), Some("two"));
     }
 }

@@ -113,8 +113,6 @@ Not urgent, but it compounds.
 - **Native back/forward.** Currently `evaluate_script("history.back()")`, which a
   strict CSP can defeat and which gives no way to know whether history is empty
   — so the buttons are always enabled whether or not they do anything.
-- **Schema versioning in `ferrox-store`.** No `user_version`, so nothing can be
-  renamed or dropped without hand-written upgrade logic.
 
 ---
 
@@ -196,6 +194,9 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **Schema versioning in `ferrox-store`.** Numbered steps tracked in
+  `user_version`, each in a transaction; a database from a newer build is
+  refused rather than misread.
 - **A `--mcp` browser exits with its client.** When stdin closes, the session
   is saved and the process ends, instead of leaving an orphaned window.
 - **`ferrox-pdf` deleted.** It was never depended on. A page with no readable

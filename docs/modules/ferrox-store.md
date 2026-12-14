@@ -2,7 +2,7 @@
 
 **Per-profile SQLite: history, bookmarks, and settings.**
 
-314 lines, `rusqlite` with the `bundled` feature — SQLite is compiled in, so
+435 lines, `rusqlite` with the `bundled` feature — SQLite is compiled in, so
 there is no system library to install. A leaf crate.
 
 It does not decide where the database lives. `Store::open` takes a path;
@@ -11,8 +11,10 @@ It does not decide where the database lives. `Store::open` takes a path;
 ## API
 
 ```rust
-Store::open(path: &Path) -> Result<Store>
+Store::open(path: &Path) -> Result<Store>        // migrates; refuses a newer schema
 Store::open_in_memory() -> Result<Store>          // tests
+store.schema_version()?          -> u32           // SQLite's user_version
+SCHEMA_VERSION                                    // what this build writes
 
 // History
 store.add_history(url, title)?;
@@ -33,22 +35,31 @@ store.set_api_key(key)?;
 
 ## Schema
 
-Migrations run on every `open()` and are idempotent (`CREATE TABLE IF NOT
-EXISTS`). WAL journalling is on.
+The schema is `MIGRATIONS`, a list of numbered SQL steps; the database's
+version is SQLite's `user_version`. `open()` runs every step past the stored
+version, each in a transaction together with its version bump, so a failed
+step leaves the database at the last version that completed. WAL journalling is
+on.
+
+A database whose version is *higher* than `SCHEMA_VERSION` — written by a newer
+ferrox — is refused with an error rather than read with a schema this build
+does not know. The shell treats that like any other failure to open: the
+profile runs without storage and the status bar says so.
+
+**Append steps; never edit one that has shipped.** A profile that ran it will
+not run it again. Step 1 is the schema as it stood before versioning, written
+with `IF NOT EXISTS` so the profiles that predate versioning (all at version 0)
+take it without losing anything.
+
+| Version | Step |
+|---:|---|
+| 1 | `history`, `bookmarks`, `settings`, the two history indexes; drops `http_cache` |
 
 ```sql
 history    (id, url, title, visited_at)      -- + indexes on url, visited_at DESC
 bookmarks  (id, url UNIQUE, title, created_at)
 settings   (key PRIMARY KEY, value)
 ```
-
-`open()` also runs `DROP TABLE IF EXISTS http_cache`, removing the always-empty
-table older profiles were created with.
-
-There is **no migration versioning** — no `user_version`, no numbered steps. New
-columns can be added by extending the batch, but nothing can ever be renamed or
-dropped without hand-written upgrade logic. Worth fixing before the schema
-carries data anyone would miss.
 
 `add_history` inserts a row **per visit**, never deduplicating. A long-lived
 profile accumulates one row per page load forever; nothing prunes it. This is
@@ -89,9 +100,8 @@ typing, so a failure there means no suggestions and is not recorded.
 
 ## Testing
 
-Three tests: a history round trip, a bookmark round trip, and dropping the
-old `http_cache` table, all against `open_in_memory()`.
-
-Thin for a persistence layer. `search_history` — the one method with non-trivial
-SQL (`LIKE` escaping, `GROUP BY`, dedup) — is untested, as is the settings table
-and the idempotency of `migrate()` across repeated opens.
+Nine tests, all in memory: history and bookmark round trips, late titles,
+`search_history` (URL or title, one row per URL, `%` and `_` stripped), the
+API-key setting, and the migrations — a new database lands at the current
+version, an unversioned one with data is upgraded without losing it, migrating
+twice changes nothing, and a newer database is refused.
