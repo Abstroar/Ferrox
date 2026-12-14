@@ -1,0 +1,5 @@
+# Formatting-only commits, skipped by git blame (GitHub reads this file too).
+# Locally: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Format the workspace with rustfmt
+bf27470a10a08ab58a5e8c38bd48b12640740e1a
