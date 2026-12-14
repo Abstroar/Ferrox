@@ -62,6 +62,13 @@ A browser started with `--mcp` exits when its MCP client disconnects (stdin
 closes), saving its session first. It exists for that client; a browser you
 opened yourself, without `--mcp`, is unaffected.
 
+Requests run concurrently: each is its own task and its reply is written when
+it is ready, so a `browser_wait_for` does not hold up a screenshot asked for
+meanwhile. Replies can therefore arrive out of order, which JSON-RPC allows —
+they carry their request's `id`. `notifications/cancelled` stops waiting on
+the request it names, and no reply is sent for it. The browser still runs
+commands one at a time, in the order they arrive.
+
 ### Limiting the tools
 
 A profile can narrow what a model may do, in the `[mcp]` section of its
@@ -334,8 +341,6 @@ is not 1:1 with the page — which it needs before measuring anything in it.
 
 Honest gaps, not planned features dressed up as limitations:
 
-- **A wait blocks the server.** Requests are handled one at a time, so other
-  tools wait behind a `browser_wait_for` — up to its 30 s cap.
 - **No page-change notification.** MCP is strictly request/response here; the
   model cannot subscribe to navigations or DOM mutations.
 - **No file uploads, and no custom dropdowns in one call.** A file input

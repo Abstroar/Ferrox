@@ -186,6 +186,12 @@ sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-t
 
 ## MCP hosting
 
+`mcp::serve` reads requests and spawns one task each (`serve_on`, generic over
+its streams so tests drive it through an in-memory pipe); a single writer task
+puts replies on stdout as they finish, so they never interleave. Tasks are
+kept by request id for `notifications/cancelled`, and all are aborted when
+stdin ends, so their bus senders drop.
+
 With `--mcp`, `run()` creates the `ferrox-api` command bus and spawns the
 `ferrox-mcp` OS thread with a current-thread tokio runtime. `about_to_wait`
 drains the receiver with `try_recv()` and hands each command to
@@ -493,7 +499,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-145 tests, covering everything here that runs without a window: the tool
+147 tests, covering everything here that runs without a window: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `normalise_url`,
 `page_origin`, `build_visuals` (including the readability guard on

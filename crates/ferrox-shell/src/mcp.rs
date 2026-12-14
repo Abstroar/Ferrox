@@ -124,19 +124,43 @@ fn tool_names() -> Vec<String> {
 /// Call from a dedicated OS thread: `rt.block_on(serve(sender))`.
 pub async fn serve(sender: CommandSender) {
     tracing::info!("MCP server started (stdio)");
-    let mut reader = BufReader::new(tokio::io::stdin());
-    let mut stdout = tokio::io::stdout();
+    serve_on(tokio::io::stdin(), tokio::io::stdout(), sender).await;
+}
 
-    loop {
-        match read_message(&mut reader).await {
-            Ok(Some((msg, framing))) => {
-                if let Some(reply) = handle_message(msg, &sender).await {
-                    if let Err(e) = write_message(&mut stdout, &reply, framing).await {
-                        tracing::warn!("MCP write error: {e}");
-                        break;
-                    }
-                }
+/// The server over any pair of streams — stdio in production, an in-memory
+/// pipe in tests.
+///
+/// Every request runs as its own task and its reply is written when it is
+/// ready, so a `browser_wait_for` holding for 30 seconds does not hold up a
+/// screenshot asked for meanwhile. Replies go through one writer task, so two
+/// never interleave on the wire. `notifications/cancelled` aborts the request
+/// it names, and no reply is sent for it, as the protocol asks. When the input
+/// ends every request still running is aborted: the client is gone, and its
+/// tasks' senders must drop for the browser to see the bus close.
+async fn serve_on<R, W>(input: R, output: W, sender: CommandSender)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut reader = BufReader::new(input);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<(Value, Framing)>();
+    let writer = tokio::spawn(async move {
+        let mut output = output;
+        while let Some((reply, framing)) = reply_rx.recv().await {
+            if let Err(e) = write_message(&mut output, &reply, framing).await {
+                tracing::warn!("MCP write error: {e}");
+                break;
             }
+        }
+    });
+
+    // Requests in flight, by their JSON-RPC id as text, for cancellation.
+    let mut running: std::collections::HashMap<String, tokio::task::AbortHandle> =
+        std::collections::HashMap::new();
+    loop {
+        running.retain(|_, task| !task.is_finished());
+        let (msg, framing) = match read_message(&mut reader).await {
+            Ok(Some(message)) => message,
             Ok(None) => {
                 tracing::info!("MCP: stdin closed — server stopping");
                 break;
@@ -145,7 +169,31 @@ pub async fn serve(sender: CommandSender) {
                 tracing::warn!("MCP read error: {e}");
                 break;
             }
+        };
+        if writer.is_finished() {
+            break;
         }
+        if msg["method"] == "notifications/cancelled" {
+            let id = msg["params"]["requestId"].to_string();
+            if let Some(task) = running.remove(&id) {
+                task.abort();
+                tracing::info!("MCP: request {id} cancelled by the client");
+            }
+            continue;
+        }
+        let id = msg.get("id").filter(|v| !v.is_null()).map(Value::to_string);
+        let (sender, replies) = (sender.clone(), reply_tx.clone());
+        let task = tokio::spawn(async move {
+            if let Some(reply) = handle_message(msg, &sender).await {
+                let _ = replies.send((reply, framing));
+            }
+        });
+        if let Some(id) = id {
+            running.insert(id, task.abort_handle());
+        }
+    }
+    for (_, task) in running.drain() {
+        task.abort();
     }
 }
 
@@ -1815,5 +1863,108 @@ mod tests {
         assert!(!p.permits("browser_navigate"));
         assert!(listed(&tools_list(&p), "tools", "name").is_empty());
         assert!(p.error.as_deref().unwrap().contains("browser_exec_js"));
+    }
+
+    // ── Concurrency ───────────────────────────────────────────────────────────
+
+    /// A browser stand-in: answers `GetUrl` at once, and `Reload` — standing in
+    /// for a slow command like a wait — only after `slow`.
+    fn fake_browser(
+        mut rx: ferrox_api::CommandReceiver,
+        slow: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some((cmd, reply)) = rx.recv().await {
+                match cmd {
+                    BrowserCommand::Reload => {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(slow).await;
+                            let _ = reply.send(BrowserResponse::Ok);
+                        });
+                    }
+                    _ => {
+                        let _ = reply.send(BrowserResponse::Url("https://fast.test/".into()));
+                    }
+                }
+            }
+        })
+    }
+
+    fn call(id: u64, tool: &str) -> String {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": tool, "arguments": {} } })
+        .to_string()
+            + "\n"
+    }
+
+    async fn next_reply(lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>) -> Value {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("a reply in time")
+            .unwrap()
+            .expect("a line");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn policy_for_tests() {
+        let _ = TOOL_POLICY.set(ToolPolicy::from_config(&Default::default()));
+    }
+
+    #[tokio::test]
+    async fn a_slow_request_does_not_hold_up_a_fast_one() {
+        policy_for_tests();
+        let (sender, rx) = ferrox_api::command_bus();
+        let _browser = fake_browser(rx, std::time::Duration::from_millis(500));
+        let (mut client, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        tokio::spawn(serve_on(server_in, server_out, sender));
+        let mut lines = BufReader::new(client_out).lines();
+
+        client
+            .write_all(call(1, "browser_reload").as_bytes())
+            .await
+            .unwrap();
+        client
+            .write_all(call(2, "browser_get_url").as_bytes())
+            .await
+            .unwrap();
+
+        assert_eq!(next_reply(&mut lines).await["id"], 2, "the fast one first");
+        assert_eq!(next_reply(&mut lines).await["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_gets_no_reply() {
+        policy_for_tests();
+        let (sender, rx) = ferrox_api::command_bus();
+        let _browser = fake_browser(rx, std::time::Duration::from_millis(300));
+        let (mut client, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        tokio::spawn(serve_on(server_in, server_out, sender));
+        let mut lines = BufReader::new(client_out).lines();
+
+        client
+            .write_all(call(7, "browser_reload").as_bytes())
+            .await
+            .unwrap();
+        let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                             "params": { "requestId": 7, "reason": "user" } });
+        client
+            .write_all(format!("{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        client
+            .write_all(call(8, "browser_get_url").as_bytes())
+            .await
+            .unwrap();
+
+        assert_eq!(next_reply(&mut lines).await["id"], 8);
+        // Long enough for the slow one to have answered, had it not been cancelled.
+        let more =
+            tokio::time::timeout(std::time::Duration::from_millis(600), lines.next_line()).await;
+        assert!(
+            more.is_err(),
+            "no reply for the cancelled request: {more:?}"
+        );
     }
 }
