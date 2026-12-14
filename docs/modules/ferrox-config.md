@@ -72,6 +72,9 @@ keep_days = 90      # 0 keeps history forever
 [search]
 engine = "duckduckgo"   # "google", "bing", or a URL with %s for the query
 
+[downloads]
+dir = ""                # empty: the user's Downloads folder
+
 [mcp]
 # allow = ["browser_navigate", "browser_get_page_text"]
 # deny  = ["browser_execute_js"]
@@ -96,6 +99,7 @@ worst kind of configuration bug because there is no error to notice.
 | `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input. Empty leaves tabs blank. |
 | `startup.restore_session` | Reopen the last session's tabs and groups at launch (default `true`). A `--mcp` browser neither restores nor saves. The older `restore_tabs` key is ignored. |
 | `ai.model` | The Claude model the AI sidebar asks. Unset means the default (`claude-opus-5-5`). Written by the sidebar's model picker; any model id may be set by hand. |
+| `downloads.dir` | Folder downloads are saved in. Empty (default) leaves the choice to WebView2, which uses the user's Downloads folder. A name already taken gets ` (1)`, ` (2)`… |
 | `search.engine` | What the address bar searches with when the input is not a URL: `duckduckgo` (default), `google`, `bing`, or a template like `https://kagi.com/search?q=%s`. An unknown name without `%s` falls back to DuckDuckGo. |
 | `history.keep_days` | Visits older than this are deleted when the profile opens. Default 90; `0` keeps everything. |
 | `mcp.allow` | The only MCP tools this profile offers. Unset means all. |

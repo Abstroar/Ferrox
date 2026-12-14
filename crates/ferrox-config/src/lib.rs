@@ -123,6 +123,17 @@ pub struct AiConfig {
     pub model: Option<String>,
 }
 
+// ── Downloads ─────────────────────────────────────────────────────────────────
+
+/// Where downloads go.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadsConfig {
+    /// A folder to save downloads in. Empty — the default — uses the folder
+    /// WebView2 picks, which is the user's Downloads folder.
+    #[serde(default)]
+    pub dir: String,
+}
+
 // ── Search ────────────────────────────────────────────────────────────────────
 
 /// What the address bar does with input that is not a URL.
@@ -281,6 +292,10 @@ pub struct ProfileConfig {
     /// The address bar's search engine.
     #[serde(default)]
     pub search: SearchConfig,
+
+    /// Where downloads are saved.
+    #[serde(default)]
+    pub downloads: DownloadsConfig,
 }
 
 impl ProfileConfig {
@@ -296,6 +311,7 @@ impl ProfileConfig {
             mcp: McpConfig::default(),
             history: HistoryConfig::default(),
             search: SearchConfig::default(),
+            downloads: DownloadsConfig::default(),
         }
     }
 }

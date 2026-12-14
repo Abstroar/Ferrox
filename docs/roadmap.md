@@ -87,7 +87,6 @@ one, and it should not be the only one.
   a setting.
 - **Move tabs between groups and profiles.** Groups exist; membership is
   assign-once at creation.
-- **Downloads UI.** WebView2 handles downloads; ferrox shows nothing.
 - **History and bookmark management UI** beyond the sidebar list.
 
 ---
@@ -186,6 +185,9 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Downloads shelf.** Progress, cancel and show-in-folder for each download,
+  WebView2's flyout replaced; `downloads.dir` chooses the folder. A link that
+  downloads is no longer reported to a model as a failed load.
 - **Load failures are reported.** `browser_navigate` waits for the page and
   returns an error naming why a load failed; failed loads stay out of history.
   The page shown is WebView2's own error page, which already explains the

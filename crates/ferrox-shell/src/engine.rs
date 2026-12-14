@@ -20,7 +20,10 @@
 //! wrap — native back/forward/reload, the URL and history-state events here,
 //! and capture in `capture.rs`.
 
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use tokio::sync::mpsc::UnboundedSender;
 use wry::{
@@ -54,6 +57,56 @@ pub(crate) trait Engine {
         bounds: Bounds,
         events: UnboundedSender<PageEvent>,
     ) -> anyhow::Result<Box<dyn PageView>>;
+    /// Stop a download that is still running. `false` if there is no such
+    /// download running.
+    fn cancel_download(&self, id: u64) -> bool;
+}
+
+/// What happens to a download. Downloads belong to the profile, not to the
+/// tab that started one, so these go to one channel given to the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DownloadEvent {
+    Started {
+        id: u64,
+        url: String,
+        path: PathBuf,
+        total: Option<u64>,
+    },
+    Progress {
+        id: u64,
+        received: u64,
+        total: Option<u64>,
+    },
+    Finished {
+        id: u64,
+        path: PathBuf,
+        outcome: DownloadOutcome,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DownloadOutcome {
+    Completed,
+    Cancelled,
+    /// Why, in words.
+    Failed(String),
+}
+
+/// `dir/name`, or `dir/name (1).ext`, `(2)`… — the first that `exists` says
+/// is free, so a download never overwrites a file.
+pub(crate) fn unique_path(dir: &Path, name: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let first = dir.join(name);
+    if !exists(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    (1..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|p| !exists(p))
+        .unwrap_or(first)
 }
 
 /// One page: what a tab shows.
@@ -82,14 +135,50 @@ pub(crate) trait PageView {
 /// WebView2 through `wry`, one user-data directory per profile.
 pub(crate) struct WebView2 {
     context: wry::WebContext,
+    downloads: Downloads,
+}
+
+/// What every view's download handler shares.
+#[derive(Clone)]
+struct Downloads {
+    events: UnboundedSender<DownloadEvent>,
+    /// Where to save, when the profile names a folder.
+    dir: Option<PathBuf>,
+    next_id: Rc<Cell<u64>>,
+    /// Downloads still running, kept to cancel them.
+    #[cfg(windows)]
+    running: Rc<
+        RefCell<
+            HashMap<
+                u64,
+                webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+            >,
+        >,
+    >,
+    #[cfg(not(windows))]
+    running: Rc<RefCell<HashMap<u64, ()>>>,
 }
 
 impl WebView2 {
     /// `data_dir` is the profile's directory; WebView2 keeps cookies, storage
     /// and cache under it, which is what isolates profiles from each other.
-    pub(crate) fn new(data_dir: Option<PathBuf>) -> Self {
+    /// Downloads are saved in `download_dir` when given, and reported to
+    /// `downloads`.
+    pub(crate) fn new(
+        data_dir: Option<PathBuf>,
+        download_dir: Option<PathBuf>,
+        downloads: UnboundedSender<DownloadEvent>,
+    ) -> Self {
         Self {
             context: wry::WebContext::new(data_dir),
+            downloads: Downloads {
+                events: downloads,
+                // Rebuilt from its parts, so `C:/x/y` becomes `C:\x\y`:
+                // WebView2 will not save to a path with mixed separators.
+                dir: download_dir.map(|d| d.components().collect()),
+                next_id: Rc::new(Cell::new(1)),
+                running: Rc::new(RefCell::new(HashMap::new())),
+            },
         }
     }
 }
@@ -110,6 +199,12 @@ impl Engine for WebView2 {
     ) -> anyhow::Result<Box<dyn PageView>> {
         let tx_title = events.clone();
         let tx_nav = events.clone();
+        // Set when this view hands a navigation to the download manager, so
+        // the aborted navigation that ends it is not reported as a failure.
+        // Cleared when the next navigation starts: a download that began after
+        // its navigation ended must not be pinned on the next one.
+        let became_download = Rc::new(Cell::new(false));
+        let cleared = became_download.clone();
 
         let builder = WebViewBuilder::new_as_child(window)
             .with_bounds(rect(bounds))
@@ -119,6 +214,7 @@ impl Engine for WebView2 {
                 let _ = tx_title.send(PageEvent::TitleChanged(title));
             })
             .with_navigation_handler(move |url: String| {
+                cleared.set(false);
                 let _ = tx_nav.send(PageEvent::NavStarted(url));
                 true
             });
@@ -140,8 +236,13 @@ impl Engine for WebView2 {
             .build()
             .map_err(|e| anyhow::anyhow!("WebView build failed: {e}"))?;
         #[cfg(windows)]
-        watch_completion(&webview, events.clone())
+        watch_completion(&webview, events.clone(), became_download.clone())
             .map_err(|e| anyhow::anyhow!("WebView2 load events unavailable: {e}"))?;
+        #[cfg(windows)]
+        if let Err(e) = watch_downloads(&webview, self.downloads.clone(), became_download) {
+            // WebView2's own download flyout still works without it.
+            tracing::warn!("WebView2 download events unavailable: {e}");
+        }
         // Not fatal: without them the address bar misses same-document
         // changes and back/forward stay enabled, as before.
         #[cfg(windows)]
@@ -150,6 +251,162 @@ impl Engine for WebView2 {
         }
         Ok(Box::new(WebView2View { webview }))
     }
+
+    fn cancel_download(&self, id: u64) -> bool {
+        let Some(op) = self.downloads.running.borrow().get(&id).cloned() else {
+            return false;
+        };
+        #[cfg(windows)]
+        // SAFETY: a COM call on the thread the operation was created on.
+        return unsafe { op.Cancel() }.is_ok();
+        #[cfg(not(windows))]
+        {
+            let () = op;
+            false
+        }
+    }
+}
+
+/// Take over WebView2's downloads: save them where the profile says, hide
+/// WebView2's own flyout (the shelf replaces it), and report each one's
+/// progress and end to `downloads.events`.
+#[cfg(windows)]
+fn watch_downloads(
+    webview: &wry::WebView,
+    downloads: Downloads,
+    became_download: Rc<Cell<bool>>,
+) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::{
+        take_pwstr, BytesReceivedChangedEventHandler, DownloadStartingEventHandler,
+        StateChangedEventHandler,
+    };
+    use windows::core::{Interface, HSTRING, PWSTR};
+    use windows::Win32::System::WinRT::EventRegistrationToken;
+    use wry::WebViewExtWindows;
+
+    fn total(op: &ICoreWebView2DownloadOperation) -> windows::core::Result<Option<u64>> {
+        let mut total = 0i64;
+        unsafe { op.TotalBytesToReceive(&mut total)? };
+        Ok((total > 0).then_some(total as u64))
+    }
+
+    fn reason(r: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> String {
+        let why = match r {
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE => "the disk is full",
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG => {
+                "the file could not be written"
+            }
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => {
+                "blocked as unsafe"
+            }
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN => "network error",
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN => "the server refused it",
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN => "the browser closed",
+            _ => return format!("interrupted (WebView2 reason {})", r.0),
+        };
+        why.to_string()
+    }
+
+    let core: ICoreWebView2_4 = unsafe { webview.controller().CoreWebView2()? }.cast()?;
+    let mut token = EventRegistrationToken::default();
+    unsafe {
+        core.add_DownloadStarting(
+            &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let op = args.DownloadOperation()?;
+                let mut uri = PWSTR::null();
+                op.Uri(&mut uri)?;
+                let url = take_pwstr(uri);
+                let mut suggested = PWSTR::null();
+                args.ResultFilePath(&mut suggested)?;
+                let mut path = PathBuf::from(take_pwstr(suggested));
+                if let (Some(dir), Some(name)) = (&downloads.dir, path.file_name()) {
+                    path = unique_path(dir, &name.to_string_lossy(), Path::exists);
+                    args.SetResultFilePath(&HSTRING::from(path.as_path()))?;
+                }
+                args.SetHandled(true)?;
+                became_download.set(true);
+
+                let id = downloads.next_id.get();
+                downloads.next_id.set(id + 1);
+                let _ = downloads.events.send(DownloadEvent::Started {
+                    id,
+                    url,
+                    path,
+                    total: total(&op)?,
+                });
+
+                let mut op_token = EventRegistrationToken::default();
+                let events = downloads.events.clone();
+                op.add_BytesReceivedChanged(
+                    &BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
+                        let Some(op) = op else {
+                            return Ok(());
+                        };
+                        let mut received = 0i64;
+                        op.BytesReceived(&mut received)?;
+                        let _ = events.send(DownloadEvent::Progress {
+                            id,
+                            received: received.max(0) as u64,
+                            total: total(&op)?,
+                        });
+                        Ok(())
+                    })),
+                    &mut op_token,
+                )?;
+                let events = downloads.events.clone();
+                let running = downloads.running.clone();
+                op.add_StateChanged(
+                    &StateChangedEventHandler::create(Box::new(move |op, _| {
+                        let Some(op) = op else {
+                            return Ok(());
+                        };
+                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                        op.State(&mut state)?;
+                        if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                            return Ok(());
+                        }
+                        let outcome = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                            DownloadOutcome::Completed
+                        } else {
+                            let mut why = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                            op.InterruptReason(&mut why)?;
+                            if why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                                DownloadOutcome::Cancelled
+                            } else {
+                                DownloadOutcome::Failed(reason(why))
+                            }
+                        };
+                        let mut path = PWSTR::null();
+                        op.ResultFilePath(&mut path)?;
+                        running.borrow_mut().remove(&id);
+                        let _ = events.send(DownloadEvent::Finished {
+                            id,
+                            path: PathBuf::from(take_pwstr(path)),
+                            outcome,
+                        });
+                        Ok(())
+                    })),
+                    &mut op_token,
+                )?;
+                downloads.running.borrow_mut().insert(id, op);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
 }
 
 /// Subscribe to `NavigationCompleted` and send `NavFinished` with how the load
@@ -159,6 +416,7 @@ impl Engine for WebView2 {
 fn watch_completion(
     webview: &wry::WebView,
     tx: UnboundedSender<PageEvent>,
+    became_download: Rc<Cell<bool>>,
 ) -> windows::core::Result<()> {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
     use webview2_com::{take_pwstr, NavigationCompletedEventHandler};
@@ -186,7 +444,9 @@ fn watch_completion(
                         args.WebErrorStatus(&mut status)?;
                     }
                 }
-                let outcome = if ok.as_bool() {
+                let outcome = if became_download.take() {
+                    crate::LoadOutcome::Download
+                } else if ok.as_bool() {
                     crate::LoadOutcome::Loaded
                 } else {
                     crate::LoadOutcome::from_web_error(status.0)
@@ -346,5 +606,34 @@ impl PageView for WebView2View {
 
     fn capture_png(&self, done: CaptureDone) {
         crate::capture::capture_png(&self.webview, done);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_never_takes_an_existing_name() {
+        let dir = Path::new("D:/dl");
+        let taken =
+            |names: &'static [&'static str]| move |p: &Path| names.iter().any(|n| p == dir.join(n));
+        assert_eq!(unique_path(dir, "a.zip", taken(&[])), dir.join("a.zip"));
+        assert_eq!(
+            unique_path(dir, "a.zip", taken(&["a.zip", "a (1).zip"])),
+            dir.join("a (2).zip")
+        );
+        assert_eq!(
+            unique_path(dir, "README", taken(&["README"])),
+            dir.join("README (1)")
+        );
+        assert_eq!(
+            unique_path(dir, ".env", taken(&[".env"])),
+            dir.join(".env (1)")
+        );
+        assert_eq!(
+            unique_path(dir, "x.tar.gz", taken(&["x.tar.gz"])),
+            dir.join("x.tar (1).gz")
+        );
     }
 }

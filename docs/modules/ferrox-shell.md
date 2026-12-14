@@ -199,6 +199,32 @@ Stage 1 asks the page for its text via a JS callback; stage 2 spawns the Claude
 request once that text arrives. Both stages deliver through `poll()`. The full
 sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-the-model).
 
+## Downloads
+
+`engine::watch_downloads` subscribes to WebView2's `DownloadStarting`
+(`ICoreWebView2_4`) in every view: it sets the save path when the profile
+names a folder (`unique_path` avoids overwriting), marks the download handled
+so WebView2's own flyout stays hidden, and reports `DownloadEvent::Started`,
+`Progress` (`BytesReceivedChanged`) and `Finished` (`StateChanged`, with an
+interrupt reason in words) to one channel given to the engine — downloads
+belong to the profile, not to a tab. Running operations are kept by id so
+`Engine::cancel_download` can stop one.
+
+`BrowserState::poll_downloads` keeps `downloads` (this session only, newest
+first) and opens the shelf on a new one. The shelf is a bottom panel of
+`SHELF_H` above the status bar, and `bottom_chrome` takes it out of every
+page's height, since nothing egui draws can overlap a page. Each item shows
+progress and × while running, Show (Explorer with the file selected) when
+done; Clear removes finished items, × hides the shelf, and the toolbar's ⬇
+(with the running count) brings it back.
+
+A navigation that turns into a download ends in WebView2 as an aborted
+navigation, sometimes reported *before* `DownloadStarting`. The view's
+`became_download` flag catches the usual order; otherwise the abort is held
+for `ABORT_GRACE` (1.5 s) in `TabState::aborted` and settled by whichever comes
+first, a download starting (the tab stays on its page, `browser_navigate`
+answers OK) or the grace running out (a failure).
+
 ## Session restore
 
 `keeps_session` is the profile's `startup.restore_session`, false under
@@ -528,7 +554,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-148 tests, covering everything here that runs without a window: the tool
+151 tests, covering everything here that runs without a window: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `address_to_url`,
 `page_origin`, `build_visuals` (including the readability guard on

@@ -27,12 +27,13 @@ mod engine;
 mod mcp;
 
 use anyhow::Result;
-use engine::{Bounds, Engine, PageView};
+use engine::{Bounds, DownloadEvent, DownloadOutcome, Engine, PageView};
 use ferrox_api::{
     BrowserCommand, BrowserResponse, CaptureOptions, CaptureScope, CommandReceiver, ElementTarget,
     TextScope, WaitCondition,
 };
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -53,6 +54,8 @@ const TOOLBAR_H: u32 = 48;
 const TABSTRIP_H: u32 = 28;
 /// Height of the status-bar egui panel at the bottom.
 const STATUSBAR_H: u32 = 20;
+/// The download shelf, above the status bar while it is showing.
+const SHELF_H: u32 = 34;
 /// Y-coordinate where the wry content area begins (below top chrome panels).
 const TOP_CHROME: u32 = TOOLBAR_H + TABSTRIP_H;
 /// How often the open tabs are compared with the saved session, and written
@@ -888,7 +891,18 @@ enum LoadOutcome {
     /// Another navigation started before this one finished. Not an error:
     /// that one's ending is the one that counts.
     Superseded,
+    /// The navigation turned out to be a file, which went to the downloads;
+    /// the tab stays on the page it was on.
+    Download,
+    /// The connection was aborted. Either a real failure or a download taking
+    /// the navigation over — WebView2 can report the abort before the download
+    /// starts — so it is decided within `ABORT_GRACE`.
+    Aborted,
 }
+
+/// How long an aborted navigation waits for a download to claim it.
+const ABORT_GRACE: Duration = Duration::from_millis(1500);
+const ABORTED_REASON: &str = "the connection was closed by the server or the network";
 
 impl LoadOutcome {
     /// From WebView2's `COREWEBVIEW2_WEB_ERROR_STATUS`.
@@ -898,7 +912,8 @@ impl LoadOutcome {
             13 => "the site's address could not be found (DNS lookup failed)",
             12 | 6 => "the server could not be reached",
             11 => "the network connection was lost — the computer may be offline",
-            9 | 10 => "the connection was closed by the server or the network",
+            9 => return Self::Aborted,
+            10 => ABORTED_REASON,
             7 => "the server took too long to respond",
             1..=5 => "the site's security certificate is not valid",
             8 => "the server sent a response that is not valid HTTP",
@@ -913,6 +928,88 @@ impl LoadOutcome {
         };
         Self::Failed(why.to_string())
     }
+}
+
+/// One download on the shelf.
+struct Download {
+    id: u64,
+    /// Where it is being saved.
+    path: PathBuf,
+    received: u64,
+    total: Option<u64>,
+    state: DownloadState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DownloadState {
+    Running,
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+impl Download {
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".into())
+    }
+
+    /// What the shelf says under the name.
+    fn status(&self) -> String {
+        match &self.state {
+            DownloadState::Running => match self.total {
+                Some(total) => format!(
+                    "{}% · {} of {}",
+                    (self.received * 100).checked_div(total).unwrap_or(0),
+                    human_bytes(self.received),
+                    human_bytes(total)
+                ),
+                None => human_bytes(self.received),
+            },
+            DownloadState::Done => human_bytes(self.total.unwrap_or(self.received)),
+            DownloadState::Cancelled => "Cancelled".into(),
+            DownloadState::Failed(why) => format!("Failed — {why}"),
+        }
+    }
+}
+
+/// A byte count the way a person reads one.
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut value = n as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
+/// Open Explorer with `path` selected.
+fn show_in_folder(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer parses its own command line: the path must be quoted
+        // after the comma, which `arg` would not do.
+        let result = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+        if let Err(e) = result {
+            tracing::warn!("could not open Explorer: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    tracing::info!("show in folder is not implemented here: {}", path.display());
 }
 
 /// An MCP `browser_navigate` waiting for the load it started to end.
@@ -1079,6 +1176,9 @@ struct TabState {
     load_error: Option<String>,
     /// `browser_navigate` requests waiting for this tab's load to end.
     nav_waiters: Vec<NavWaiter>,
+    /// When the last navigation was aborted and at what URL, until a download
+    /// claims it or `ABORT_GRACE` makes it a failure.
+    aborted: Option<(Instant, String)>,
     focus_address_bar: bool,
     group_id: Option<usize>,
     tab_id: String,
@@ -1130,6 +1230,7 @@ impl TabState {
             visit_recorded: false,
             load_error: None,
             nav_waiters: Vec::new(),
+            aborted: None,
             focus_address_bar: false,
             group_id: None,
             tab_id,
@@ -1226,6 +1327,29 @@ impl TabState {
         );
     }
 
+    /// Decide an aborted navigation: it became a download, so the tab simply
+    /// stays where it was, or it failed. Either way its waiters are answered.
+    fn settle_abort(&mut self, became_download: bool) {
+        let Some((_, url)) = self.aborted.take() else {
+            return;
+        };
+        let error = (!became_download).then(|| {
+            tracing::info!("load failed: {url}: {ABORTED_REASON}");
+            self.load_error = Some(ABORTED_REASON.to_string());
+            format!("could not load {url}: {ABORTED_REASON}")
+        });
+        let (done, waiting) = std::mem::take(&mut self.nav_waiters)
+            .into_iter()
+            .partition::<Vec<_>, _>(|w| w.started);
+        self.nav_waiters = waiting;
+        for w in done {
+            let _ = w.reply.send(match &error {
+                None => BrowserResponse::Ok,
+                Some(e) => BrowserResponse::Error(e.clone()),
+            });
+        }
+    }
+
     /// Drain all pending channels. Called each frame from BrowserState::poll().
     ///
     /// `proxy` is the profile's `network.proxy` setting, applied to both
@@ -1262,6 +1386,7 @@ impl TabState {
                 PageEvent::NavStarted(url) => {
                     self.nav_loading = true;
                     self.load_error = None;
+                    self.aborted = None;
                     for w in &mut self.nav_waiters {
                         w.started = true;
                     }
@@ -1311,10 +1436,19 @@ impl TabState {
                     };
                     self.current_url = url.clone();
                     self.url_input = url.clone();
+                    if outcome == LoadOutcome::Aborted {
+                        // Undecided: see `settle_abort`. Waiters keep waiting.
+                        self.nav_loading = false;
+                        self.aborted = Some((Instant::now(), url));
+                        continue;
+                    }
                     if let LoadOutcome::Failed(why) = &outcome {
                         tracing::info!("load failed: {url}: {why}");
                         self.load_error = Some(why.clone());
                     }
+                    // The page it was on is still showing, and was already
+                    // recorded when it loaded.
+                    let downloaded = outcome == LoadOutcome::Download;
                     let reply = || match &self.load_error {
                         Some(why) => BrowserResponse::Error(format!("could not load {url}: {why}")),
                         None => BrowserResponse::Ok,
@@ -1326,7 +1460,7 @@ impl TabState {
                     for w in done {
                         let _ = w.reply.send(reply());
                     }
-                    if self.load_error.is_some() {
+                    if self.load_error.is_some() || downloaded {
                         // An error page is not a visit.
                         continue;
                     }
@@ -1379,6 +1513,16 @@ impl TabState {
                     }
                 }
             }
+        }
+
+        // An abort no download claimed in time was a real failure.
+        if self
+            .aborted
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= ABORT_GRACE)
+        {
+            changed = true;
+            self.settle_abort(false);
         }
 
         // A navigate request whose page is still loading is answered anyway.
@@ -1479,6 +1623,7 @@ impl TabState {
 fn new_view(
     engine: &mut dyn Engine,
     window: &winit::window::Window,
+    bottom: u32,
 ) -> Result<(Box<dyn PageView>, mpsc::UnboundedReceiver<PageEvent>)> {
     let (event_tx, event_rx) = mpsc::unbounded_channel::<PageEvent>();
     let size = window.inner_size().to_logical::<u32>(window.scale_factor());
@@ -1486,7 +1631,7 @@ fn new_view(
         x: 0,
         y: TOP_CHROME,
         width: size.width,
-        height: size.height.saturating_sub(TOP_CHROME + STATUSBAR_H),
+        height: size.height.saturating_sub(TOP_CHROME + bottom),
     };
     let view = engine.new_view(window, bounds, event_tx)?;
     Ok((view, event_rx))
@@ -1524,6 +1669,11 @@ struct BrowserState {
     tool_policy: mcp::ToolPolicy,
     /// A problem with `[mcp]`, shown in the status bar until dismissed.
     policy_notice: Option<String>,
+    /// This session's downloads, newest first.
+    downloads: Vec<Download>,
+    download_rx: mpsc::UnboundedReceiver<DownloadEvent>,
+    /// Whether the download shelf is showing (when there is anything on it).
+    shelf_open: bool,
     /// Whether the session is restored and saved: the profile's
     /// `startup.restore_session`, and never under `--mcp`.
     keeps_session: bool,
@@ -1609,9 +1759,14 @@ impl BrowserState {
         }
 
         let data_dir = ferrox_config::profile_dir(&profile.name).ok();
-        let mut engine: Box<dyn Engine> = Box::new(engine::WebView2::new(data_dir));
+        let download_dir = Some(profile.downloads.dir.trim())
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from);
+        let (download_tx, download_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+        let mut engine: Box<dyn Engine> =
+            Box::new(engine::WebView2::new(data_dir, download_dir, download_tx));
 
-        let (view, event_rx) = new_view(engine.as_mut(), &window)?;
+        let (view, event_rx) = new_view(engine.as_mut(), &window, STATUSBAR_H)?;
         let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
         let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
@@ -1639,6 +1794,9 @@ impl BrowserState {
             audit,
             policy_notice: tool_policy.error.clone(),
             keeps_session,
+            downloads: Vec::new(),
+            download_rx,
+            shelf_open: false,
             saved_session: None,
             next_session_check: Instant::now() + SESSION_SAVE_INTERVAL,
             tool_policy,
@@ -1679,7 +1837,8 @@ impl BrowserState {
     /// `url` navigates the new tab there. `None` falls back to the profile's
     /// `startup.homepage`, and leaves the tab blank when none is configured.
     fn new_tab(&mut self, url: Option<String>) {
-        let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window) {
+        let bottom = self.bottom_chrome();
+        let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bottom) {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::error!("new tab: WebView creation failed: {e:#}");
@@ -1776,8 +1935,86 @@ impl BrowserState {
             .to_logical::<u32>(self.window.scale_factor());
         (
             size.width.saturating_sub(sidebar_w),
-            size.height.saturating_sub(TOP_CHROME + STATUSBAR_H),
+            size.height
+                .saturating_sub(TOP_CHROME + self.bottom_chrome()),
         )
+    }
+
+    /// The chrome below the page: the status bar, and the shelf when showing.
+    fn bottom_chrome(&self) -> u32 {
+        STATUSBAR_H + if self.shelf_showing() { SHELF_H } else { 0 }
+    }
+
+    fn shelf_showing(&self) -> bool {
+        self.shelf_open && !self.downloads.is_empty()
+    }
+
+    /// Show or hide the shelf, resizing the pages to make room.
+    fn set_shelf_open(&mut self, open: bool) {
+        if self.shelf_open != open {
+            self.shelf_open = open;
+            self.resize_webviews();
+        }
+    }
+
+    /// Apply what the engine said about downloads. A new one opens the shelf.
+    fn poll_downloads(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.download_rx.try_recv() {
+            changed = true;
+            match event {
+                DownloadEvent::Started {
+                    id,
+                    url,
+                    path,
+                    total,
+                } => {
+                    tracing::info!("download {id} started: {url} -> {}", path.display());
+                    // An aborted navigation waiting on this was this download.
+                    for tab in &mut self.tabs {
+                        tab.settle_abort(true);
+                    }
+                    self.downloads.insert(
+                        0,
+                        Download {
+                            id,
+                            path,
+                            received: 0,
+                            total,
+                            state: DownloadState::Running,
+                        },
+                    );
+                    self.set_shelf_open(true);
+                }
+                DownloadEvent::Progress {
+                    id,
+                    received,
+                    total,
+                } => {
+                    if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        d.received = received;
+                        d.total = total.or(d.total);
+                    }
+                }
+                DownloadEvent::Finished { id, path, outcome } => {
+                    tracing::info!("download {id} finished: {outcome:?}");
+                    if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        if !path.as_os_str().is_empty() {
+                            d.path = path;
+                        }
+                        d.state = match outcome {
+                            DownloadOutcome::Completed => {
+                                d.total = Some(d.total.unwrap_or(d.received).max(d.received));
+                                DownloadState::Done
+                            }
+                            DownloadOutcome::Cancelled => DownloadState::Cancelled,
+                            DownloadOutcome::Failed(why) => DownloadState::Failed(why),
+                        };
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// How wide the sidebar makes a given tab's WebView - which is only ever
@@ -1833,6 +2070,7 @@ impl BrowserState {
         for tab in &mut self.tabs {
             changed |= tab.poll(rt, store, proxy, model, &mut self.storage);
         }
+        changed |= self.poll_downloads();
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
         while let Ok((id, raw)) = self.mcp_js_result_rx.try_recv() {
@@ -1938,7 +2176,8 @@ impl BrowserState {
         let active = session.active.min(session.tabs.len() - 1);
         for (i, saved) in session.tabs.iter().enumerate() {
             if i > 0 {
-                let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window) {
+                let bottom = self.bottom_chrome();
+                let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bottom) {
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::error!("session: a tab could not be reopened: {e:#}");
@@ -2972,6 +3211,105 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
         draw_sidebar(ctx, state);
     }
     draw_status_bar(ctx, state);
+    if state.shelf_showing() {
+        draw_download_shelf(ctx, state);
+    }
+}
+
+/// The downloads, newest first, in a strip above the status bar: progress
+/// and Cancel while running, Show in folder once done.
+fn draw_download_shelf(ctx: &egui::Context, state: &mut BrowserState) {
+    let mut cancel = None;
+    let mut close = false;
+    let mut clear = false;
+    egui::TopBottomPanel::bottom("downloads")
+        .exact_height(SHELF_H as f32)
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                egui::ScrollArea::horizontal()
+                    .max_width(ui.available_width() - 150.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for d in &state.downloads {
+                                ui.group(|ui| {
+                                    let mut name = d.name();
+                                    if name.chars().count() > 28 {
+                                        name = name.chars().take(26).collect::<String>() + "…";
+                                    }
+                                    ui.label(egui::RichText::new(name).strong())
+                                        .on_hover_text(d.path.display().to_string());
+                                    let status = egui::RichText::new(d.status()).small();
+                                    match &d.state {
+                                        DownloadState::Failed(_) => {
+                                            ui.colored_label(ui.visuals().warn_fg_color, status);
+                                        }
+                                        _ => {
+                                            ui.label(status);
+                                        }
+                                    }
+                                    match d.state {
+                                        DownloadState::Running => {
+                                            if ui
+                                                .small_button("×")
+                                                .on_hover_text("Cancel")
+                                                .clicked()
+                                            {
+                                                cancel = Some(d.id);
+                                            }
+                                        }
+                                        DownloadState::Done => {
+                                            if ui
+                                                .small_button("Show")
+                                                .on_hover_text("Show in folder")
+                                                .clicked()
+                                            {
+                                                show_in_folder(&d.path);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                });
+                            }
+                        });
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Hide downloads")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    if state
+                        .downloads
+                        .iter()
+                        .any(|d| d.state != DownloadState::Running)
+                        && ui
+                            .small_button("Clear")
+                            .on_hover_text("Remove finished downloads")
+                            .clicked()
+                    {
+                        clear = true;
+                    }
+                });
+            });
+        });
+    if let Some(id) = cancel {
+        if !state.engine.cancel_download(id) {
+            tracing::warn!("download {id} could not be cancelled");
+        }
+    }
+    if clear {
+        state
+            .downloads
+            .retain(|d| d.state == DownloadState::Running);
+        if state.downloads.is_empty() {
+            state.resize_webviews();
+        }
+    }
+    if close {
+        state.set_shelf_open(false);
+    }
 }
 
 /// Back, forward, the sidebar and bookmark toggles, and the address bar.
@@ -3016,6 +3354,22 @@ fn draw_toolbar(ctx: &egui::Context, state: &mut BrowserState) -> bool {
                 } else {
                     "☆"
                 };
+                if !state.downloads.is_empty() {
+                    let running = state
+                        .downloads
+                        .iter()
+                        .filter(|d| d.state == DownloadState::Running)
+                        .count();
+                    let label = if running > 0 {
+                        format!("⬇ {running}")
+                    } else {
+                        "⬇".to_string()
+                    };
+                    if ui.button(label).on_hover_text("Downloads").clicked() {
+                        let open = !state.shelf_open;
+                        state.set_shelf_open(open);
+                    }
+                }
                 if ui
                     .button(star)
                     .on_hover_text(if state.tab().is_bookmarked {
@@ -4459,8 +4813,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn byte_counts_read_naturally() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1023), "1023 B");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_bytes(250 * 1024 * 1024), "250 MB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn a_download_says_how_far_along_it_is() {
+        let mut d = Download {
+            id: 1,
+            path: PathBuf::from("C:/dl/report.pdf"),
+            received: 512 * 1024,
+            total: Some(1024 * 1024),
+            state: DownloadState::Running,
+        };
+        assert_eq!(d.name(), "report.pdf");
+        assert_eq!(d.status(), "50% · 512 KB of 1.0 MB");
+        d.total = None;
+        assert_eq!(d.status(), "512 KB");
+        d.state = DownloadState::Failed("network error".into());
+        assert_eq!(d.status(), "Failed — network error");
+    }
+
+    #[test]
     fn web_errors_read_as_reasons() {
         assert_eq!(LoadOutcome::from_web_error(14), LoadOutcome::Superseded);
+        assert_eq!(LoadOutcome::from_web_error(9), LoadOutcome::Aborted);
         let LoadOutcome::Failed(why) = LoadOutcome::from_web_error(13) else {
             panic!("a DNS failure is a failure");
         };
