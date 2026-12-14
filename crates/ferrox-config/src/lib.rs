@@ -214,9 +214,18 @@ pub struct StartupConfig {
     #[serde(default = "default_homepage")]
     pub homepage: String,
 
-    /// Restore the previous session's tabs on launch.
-    #[serde(default)]
-    pub restore_tabs: bool,
+    /// Reopen the previous session's tabs and groups at launch. On by default.
+    /// A browser started with `--mcp` neither restores nor saves a session.
+    ///
+    /// This replaced `restore_tabs`, which every profile had written as
+    /// `false` whether or not anyone chose it; that key is now ignored, so the
+    /// new default reaches existing profiles too.
+    #[serde(default = "default_restore_session")]
+    pub restore_session: bool,
+}
+
+fn default_restore_session() -> bool {
+    true
 }
 
 fn default_homepage() -> String {
@@ -227,7 +236,7 @@ impl Default for StartupConfig {
     fn default() -> Self {
         Self {
             homepage: default_homepage(),
-            restore_tabs: false,
+            restore_session: default_restore_session(),
         }
     }
 }
@@ -322,42 +331,109 @@ pub fn db_path(name: &str) -> Result<PathBuf> {
 
 // ── Session persistence ───────────────────────────────────────────────────────
 
-/// A saved set of tab URLs from the previous session, restored on next launch
-/// when [`StartupConfig::restore_tabs`] is enabled.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct SessionFile {
+/// The tabs and groups open when the profile was last used, as saved in
+/// `session.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
     #[serde(default)]
-    urls: Vec<String>,
+    pub tabs: Vec<SessionTab>,
+    /// Index into `tabs` of the tab that was showing.
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub groups: Vec<SessionGroup>,
 }
 
-/// Return the path to a profile's saved session file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTab {
+    pub url: String,
+    /// Shown on the tab before the page has loaded again.
+    #[serde(default)]
+    pub title: String,
+    /// The `id` of its group in `groups`, if it is in one.
+    #[serde(default)]
+    pub group: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGroup {
+    pub id: usize,
+    pub name: String,
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+/// Return the path to a profile's saved session.
 pub fn session_path(name: &str) -> Result<PathBuf> {
-    Ok(profile_dir(name)?.join("session.toml"))
+    Ok(profile_dir(name)?.join("session.json"))
 }
 
-/// Persist the given tab URLs as the profile's session, overwriting any previous save.
-pub fn save_session(name: &str, urls: &[String]) -> Result<()> {
-    let path = session_path(name)?;
-    let text = toml::to_string_pretty(&SessionFile {
-        urls: urls.to_vec(),
-    })
-    .context("serializing session")?;
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+/// Save the session, safely: written to `session.json.tmp`, the current file
+/// kept as `session.prev.json`, then the new one moved into place. Whatever
+/// moment a crash comes, one of the two files is whole.
+pub fn save_session(name: &str, session: &Session) -> Result<()> {
+    save_session_in(&profile_dir(name)?, session)
+}
+
+/// The profile's saved session: `session.json`, or its backup if that is
+/// missing or damaged, or the URL list of the `session.toml` that came before
+/// both. `None` when there is none.
+pub fn load_session(name: &str) -> Result<Option<Session>> {
+    load_session_from(&profile_dir(name)?)
+}
+
+fn save_session_in(dir: &std::path::Path, session: &Session) -> Result<()> {
+    let path = dir.join("session.json");
+    let tmp = dir.join("session.json.tmp");
+    let prev = dir.join("session.prev.json");
+    let text = serde_json::to_string_pretty(session).context("serializing session")?;
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    if path.exists() {
+        std::fs::rename(&path, &prev)
+            .with_context(|| format!("keeping {} as a backup", path.display()))?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
-/// Load the profile's saved session URLs, if any. Returns an empty vec if no
-/// session was ever saved.
-pub fn load_session(name: &str) -> Result<Vec<String>> {
-    let path = session_path(name)?;
-    if !path.exists() {
-        return Ok(Vec::new());
+fn load_session_from(dir: &std::path::Path) -> Result<Option<Session>> {
+    for file in ["session.json", "session.prev.json"] {
+        let path = dir.join(file);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        match serde_json::from_str::<Session>(&text) {
+            Ok(session) => return Ok(Some(session)),
+            Err(e) => tracing::warn!(
+                "session: {} is unreadable ({e}); trying the next",
+                path.display()
+            ),
+        }
     }
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let session: SessionFile =
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(session.urls)
+    // The format before session.json: a list of URLs, nothing else.
+    #[derive(Deserialize)]
+    struct Legacy {
+        #[serde(default)]
+        urls: Vec<String>,
+    }
+    let legacy = dir.join("session.toml");
+    if let Ok(text) = std::fs::read_to_string(&legacy) {
+        let old: Legacy =
+            toml::from_str(&text).with_context(|| format!("parsing {}", legacy.display()))?;
+        return Ok(Some(Session {
+            tabs: old
+                .urls
+                .into_iter()
+                .map(|url| SessionTab {
+                    url,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }));
+    }
+    Ok(None)
 }
 
 // ── Profile CRUD ──────────────────────────────────────────────────────────────
@@ -569,7 +645,83 @@ mod tests {
         "#;
         let cfg: ProfileConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.startup.homepage, "example.com");
-        assert!(!cfg.startup.restore_tabs);
+        assert!(cfg.startup.restore_session, "restoring is the default");
+        // The old key, written as false into every profile, no longer counts.
+        let old: ProfileConfig =
+            toml::from_str("name = \"p\"\n[startup]\nrestore_tabs = false\n").unwrap();
+        assert!(old.startup.restore_session);
+    }
+
+    /// A fresh directory under the system temp dir, for file tests.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ferrox-test-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_session(url: &str) -> Session {
+        Session {
+            tabs: vec![
+                SessionTab {
+                    url: url.into(),
+                    title: "A".into(),
+                    group: Some(3),
+                },
+                SessionTab {
+                    url: "https://b.test/".into(),
+                    ..Default::default()
+                },
+            ],
+            active: 1,
+            groups: vec![SessionGroup {
+                id: 3,
+                name: "Work".into(),
+                color: [1, 2, 3],
+                collapsed: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_session_round_trips_and_keeps_the_previous_one() {
+        let dir = scratch_dir("session");
+        assert_eq!(load_session_from(&dir).unwrap(), None);
+        save_session_in(&dir, &sample_session("https://first.test/")).unwrap();
+        save_session_in(&dir, &sample_session("https://second.test/")).unwrap();
+        assert_eq!(
+            load_session_from(&dir).unwrap(),
+            Some(sample_session("https://second.test/"))
+        );
+        assert!(dir.join("session.prev.json").exists());
+        assert!(!dir.join("session.json.tmp").exists());
+
+        // A damaged session falls back to the one before it.
+        std::fs::write(dir.join("session.json"), "{ not json").unwrap();
+        assert_eq!(
+            load_session_from(&dir).unwrap(),
+            Some(sample_session("https://first.test/"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_session_toml_is_read_as_its_urls() {
+        let dir = scratch_dir("legacy");
+        std::fs::write(
+            dir.join("session.toml"),
+            "urls = [\"https://a.test/\", \"https://b.test/\"]\n",
+        )
+        .unwrap();
+        let session = load_session_from(&dir).unwrap().unwrap();
+        let urls: Vec<_> = session.tabs.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.test/", "https://b.test/"]);
+        assert!(session.groups.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

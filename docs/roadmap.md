@@ -87,8 +87,6 @@ one, and it should not be the only one.
   a setting.
 - **Move tabs between groups and profiles.** Groups exist; membership is
   assign-once at creation.
-- **Richer session restore** — group definitions, active tab, ordering, and a
-  save that survives a crash rather than only a clean close.
 - **Friendly error pages** for DNS failure, offline, and TLS errors.
 - **Downloads UI.** WebView2 handles downloads; ferrox shows nothing.
 - **History and bookmark management UI** beyond the sidebar list.
@@ -189,6 +187,9 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Session restore.** Tabs, groups and the active tab come back at launch,
+  on by default; saved every 2 s when changed and on close, crash-safe.
+  Background tabs load when first shown.
 - **Search from the address bar.** Input that is not a URL is searched for,
   with DuckDuckGo by default (`search.engine`).
 - **History pruning.** Visits older than `history.keep_days` (90) are deleted

@@ -55,6 +55,9 @@ const TABSTRIP_H: u32 = 28;
 const STATUSBAR_H: u32 = 20;
 /// Y-coordinate where the wry content area begins (below top chrome panels).
 const TOP_CHROME: u32 = TOOLBAR_H + TABSTRIP_H;
+/// How often the open tabs are compared with the saved session, and written
+/// if they changed. A crash loses at most this much.
+const SESSION_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 /// Minimum AI sidebar width — WebView is narrowed by this when the sidebar is open.
 const SIDEBAR_W: u32 = 300;
 
@@ -1007,6 +1010,9 @@ struct TabState {
     is_bookmarked: bool,
 
     nav_loading: bool,
+    /// A restored tab's URL, loaded the first time the tab is shown — so a
+    /// session of thirty tabs does not load thirty pages at launch.
+    pending_url: Option<String>,
     /// Whether back and forward can do anything, as the engine last said.
     /// `None` until it says — then both buttons stay enabled.
     can_go: Option<(bool, bool)>,
@@ -1062,6 +1068,7 @@ impl TabState {
             sidebar_tab: SidebarTab::Ai,
             is_bookmarked: false,
             nav_loading: false,
+            pending_url: None,
             can_go: None,
             nav_title: None,
             visit_recorded: false,
@@ -1099,10 +1106,14 @@ impl TabState {
     /// what the model is told comes from here. Falls back to `current_url`
     /// before the first navigation, when there is no source yet.
     fn live_url(&self) -> String {
+        if let Some(url) = &self.pending_url {
+            return url.clone();
+        }
         self.view.url().unwrap_or_else(|| self.current_url.clone())
     }
 
     fn navigate(&mut self, url: String) {
+        self.pending_url = None;
         self.url_input = url.clone();
         self.nav_loading = true;
         self.view.load_url(&url);
@@ -1403,6 +1414,13 @@ struct BrowserState {
     tool_policy: mcp::ToolPolicy,
     /// A problem with `[mcp]`, shown in the status bar until dismissed.
     policy_notice: Option<String>,
+    /// Whether the session is restored and saved: the profile's
+    /// `startup.restore_session`, and never under `--mcp`.
+    keeps_session: bool,
+    /// The session as last written, to write only when it changes.
+    saved_session: Option<ferrox_config::Session>,
+    /// When to next compare the session with what was written.
+    next_session_check: Instant,
 
     next_tab_id: usize,
     /// `(request id, raw JS result)` — the id is carried by the callback
@@ -1441,9 +1459,12 @@ struct BrowserState {
 }
 
 impl BrowserState {
+    /// `mcp`: started with `--mcp`, so the session is neither restored nor
+    /// saved — a model's tabs do not become the profile's next session.
     fn new(
         profile: ferrox_config::ProfileConfig,
         window: Arc<winit::window::Window>,
+        mcp: bool,
     ) -> Result<Self> {
         let rt = tokio::runtime::Runtime::new()?;
         let mut storage = StorageHealth::default();
@@ -1453,6 +1474,7 @@ impl BrowserState {
         );
 
         let audit = audit::AuditLog::load(store.as_ref(), &mut storage);
+        let keeps_session = profile.startup.restore_session && !mcp;
         if let Some(s) = &store {
             if let Some(n) = storage.check(
                 "trim old history",
@@ -1506,6 +1528,9 @@ impl BrowserState {
             storage,
             audit,
             policy_notice: tool_policy.error.clone(),
+            keeps_session,
+            saved_session: None,
+            next_session_check: Instant::now() + SESSION_SAVE_INTERVAL,
             tool_policy,
             next_tab_id: 1,
             mcp_js_result_tx: mcp_js_tx,
@@ -1624,6 +1649,9 @@ impl BrowserState {
         }
         self.tabs[self.active_tab].view.set_visible(false);
         self.active_tab = new_idx;
+        if let Some(url) = self.tabs[new_idx].pending_url.take() {
+            self.tabs[new_idx].navigate(url);
+        }
         self.apply_webview_bounds(new_idx, self.sidebar_width_for(new_idx));
         self.tabs[self.active_tab].view.set_visible(true);
         self.tabs[self.active_tab].view.focus();
@@ -1714,6 +1742,10 @@ impl BrowserState {
         self.poll_element_shots();
         // Last, so an answer produced above is logged and passed on this tick.
         changed |= self.audit.poll(self.store.as_ref(), &mut self.storage);
+        if Instant::now() >= self.next_session_check {
+            self.next_session_check = Instant::now() + SESSION_SAVE_INTERVAL;
+            self.save_session();
+        }
         changed
     }
 
@@ -1769,35 +1801,120 @@ impl BrowserState {
 
     // ── Session persistence ────────────────────────────────────────────────────
 
-    /// If `startup.restore_tabs` is enabled, load the profile's saved session
-    /// and open its URLs (the first tab reuses the initial blank tab).
+    /// Reopen the profile's last session: its tabs in order, its groups, and
+    /// the tab that was showing. Only that tab loads now; the others load when
+    /// first shown (`pending_url`). The first tab reuses the initial blank one.
     fn restore_session(&mut self) {
-        if !self.profile.startup.restore_tabs {
+        if !self.keeps_session {
             return;
         }
-        let urls = ferrox_config::load_session(&self.profile.name).unwrap_or_default();
-        for (i, url) in urls.into_iter().enumerate() {
-            if i == 0 {
-                self.navigate_push(url);
-            } else {
-                self.new_tab(Some(url));
+        let session = match ferrox_config::load_session(&self.profile.name) {
+            Ok(Some(s)) if !s.tabs.is_empty() => s,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!("session: could not be read: {e:#}");
+                return;
             }
+        };
+        for g in &session.groups {
+            self.groups.push(TabGroup {
+                id: g.id,
+                name: g.name.clone(),
+                color: g.color,
+                collapsed: g.collapsed,
+            });
+            self.next_group_id = self.next_group_id.max(g.id + 1);
         }
+        let active = session.active.min(session.tabs.len() - 1);
+        for (i, saved) in session.tabs.iter().enumerate() {
+            if i > 0 {
+                let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::error!("session: a tab could not be reopened: {e:#}");
+                        continue;
+                    }
+                };
+                view.set_visible(false);
+                let tab_id = format!("tab-{}", self.next_tab_id);
+                self.next_tab_id += 1;
+                self.tabs.push(TabState::new(view, event_rx, tab_id));
+            }
+            let Some(tab) = self.tabs.last_mut() else {
+                continue;
+            };
+            tab.page_title = saved.title.clone();
+            tab.url_input = saved.url.clone();
+            tab.group_id = saved
+                .group
+                .filter(|id| session.groups.iter().any(|g| g.id == *id));
+            tab.pending_url = Some(saved.url.clone());
+        }
+        // Show the tab that was showing, which loads it. Tab 0 is the visible
+        // one now, so switching to it would be a no-op: load it directly.
+        let active = active.min(self.tabs.len() - 1);
+        if active == 0 {
+            if let Some(url) = self.tabs[0].pending_url.take() {
+                self.tabs[0].navigate(url);
+            }
+        } else {
+            self.switch_tab(active);
+        }
+        self.saved_session = Some(self.session_snapshot());
+        tracing::info!("session: {} tab(s) restored", self.tabs.len());
     }
 
-    /// If `startup.restore_tabs` is enabled, persist the currently open tab
-    /// URLs so they can be restored on the next launch.
-    fn save_session(&self) {
-        if !self.profile.startup.restore_tabs {
+    /// The session as it stands: every tab with somewhere to go back to (a
+    /// blank tab is left out), the groups they are in, and which is showing.
+    fn session_snapshot(&self) -> ferrox_config::Session {
+        let mut session = ferrox_config::Session::default();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let url = tab.pending_url.clone().unwrap_or_else(|| tab.current_url.clone());
+            if url.is_empty() || url == "about:blank" {
+                continue;
+            }
+            if i == self.active_tab {
+                session.active = session.tabs.len();
+            }
+            session.tabs.push(ferrox_config::SessionTab {
+                url,
+                title: tab.page_title.clone(),
+                group: tab.group_id,
+            });
+        }
+        session.groups = self
+            .groups
+            .iter()
+            .filter(|g| session.tabs.iter().any(|t| t.group == Some(g.id)))
+            .map(|g| ferrox_config::SessionGroup {
+                id: g.id,
+                name: g.name.clone(),
+                color: g.color,
+                collapsed: g.collapsed,
+            })
+            .collect();
+        session
+    }
+
+    /// Write the session if it changed since it was last written. Called every
+    /// `SESSION_SAVE_INTERVAL` from `poll` — so a crash loses at most that
+    /// much — and once more when the window closes. Comparing snapshots means
+    /// nothing that changes a tab has to remember to say so.
+    fn save_session(&mut self) {
+        if !self.keeps_session {
             return;
         }
-        let urls: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|t| t.current_url.clone())
-            .filter(|u| !u.is_empty())
-            .collect();
-        let _ = ferrox_config::save_session(&self.profile.name, &urls);
+        let now = self.session_snapshot();
+        if self.saved_session.as_ref() == Some(&now) {
+            return;
+        }
+        let written = self.storage.check(
+            "save the open tabs",
+            ferrox_config::save_session(&self.profile.name, &now),
+        );
+        if written.is_some() {
+            self.saved_session = Some(now);
+        }
     }
 
     // ── Tab group management ──────────────────────────────────────────────────
@@ -3832,6 +3949,7 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
     let mut app = App {
         startup: Some(Startup {
             profile: initial_profile,
+            mcp,
             picker_profiles,
             window_title,
         }),
@@ -3849,6 +3967,8 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
 /// What `run` resolved before the event loop started, for the first `resumed`.
 struct Startup {
     profile: Option<ferrox_config::ProfileConfig>,
+    /// Started with `--mcp`.
+    mcp: bool,
     /// The picker's profiles, when there is no single profile to open.
     picker_profiles: Option<Vec<String>>,
     window_title: String,
@@ -3865,6 +3985,8 @@ struct Ui {
     egui_state: egui_winit::State,
     browser_state: Option<BrowserState>,
     picker: Option<ProfilePickerState>,
+    /// Started with `--mcp`, for a profile chosen later in the picker.
+    mcp: bool,
     atlas: CpuTexture,
     /// When egui last asked to be repainted (a spinner, an animation, a
     /// tooltip delay); `None` when it has not.
@@ -3898,7 +4020,7 @@ impl Ui {
 
         let mut browser_state: Option<BrowserState> = startup
             .profile
-            .map(|p| BrowserState::new(p, window.clone()))
+            .map(|p| BrowserState::new(p, window.clone(), startup.mcp))
             .transpose()?;
         if let Some(st) = &mut browser_state {
             st.restore_session();
@@ -3919,6 +4041,7 @@ impl Ui {
             egui_state,
             browser_state,
             picker,
+            mcp: startup.mcp,
             atlas: CpuTexture::empty(),
             repaint_at: None,
         })
@@ -3967,6 +4090,7 @@ impl ApplicationHandler for App {
             egui_state,
             browser_state,
             picker,
+            mcp,
             atlas,
             repaint_at,
             ..
@@ -4106,7 +4230,7 @@ impl ApplicationHandler for App {
                 // Profile picker → browser transition
                 if let Some(chosen) = picker.as_mut().and_then(|p| p.pending_selection.take()) {
                     match ferrox_config::load_or_create_profile(&chosen)
-                        .and_then(|p| BrowserState::new(p, window.clone()))
+                        .and_then(|p| BrowserState::new(p, window.clone(), *mcp))
                     {
                         Ok(mut bs) => {
                             window.set_title(&format!("ferrox — {}", bs.profile.name));

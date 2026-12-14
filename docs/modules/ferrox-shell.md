@@ -188,6 +188,20 @@ Stage 1 asks the page for its text via a JS callback; stage 2 spawns the Claude
 request once that text arrives. Both stages deliver through `poll()`. The full
 sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-the-model).
 
+## Session restore
+
+`keeps_session` is the profile's `startup.restore_session`, false under
+`--mcp`. `restore_session` runs once after `BrowserState::new`: it recreates the
+groups, opens one hidden view per saved tab with the saved title and URL in
+`pending_url`, and loads only the tab that was showing. A tab's `pending_url`
+is navigated the first time `switch_tab` shows it, so thirty restored tabs are
+thirty views but one page load.
+
+Saving has no per-action hooks. Every `SESSION_SAVE_INTERVAL` (2 s) `poll`
+builds `session_snapshot()` — tabs with a real URL, their groups, the active
+index — and writes it only if it differs from the last one written; the same
+runs on `CloseRequested`. A crash loses at most two seconds of tab changes.
+
 ## MCP hosting
 
 `mcp::serve` reads requests and spawns one task each (`serve_on`, generic over
@@ -201,8 +215,8 @@ With `--mcp`, `run()` creates the `ferrox-api` command bus and spawns the
 drains the receiver with `try_recv()` and hands each command to
 `dispatch_audited`, which records it (see "Audit log") and calls
 `dispatch_command`. When `serve` returns — stdin closed, or a read or write
-failed — its sender drops, `is_closed()` turns true, and `about_to_wait` saves
-the session and exits the loop: a `--mcp` browser lives as long as its client.
+failed — its sender drops, `is_closed()` turns true, and `about_to_wait` exits
+the loop: a `--mcp` browser lives as long as its client.
 
 Most commands answer immediately. Two kinds cannot, because WebView2 answers them
 through a callback rather than a return value:

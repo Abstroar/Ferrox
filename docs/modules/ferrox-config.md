@@ -60,8 +60,8 @@ text_color    = "#202124"
 # proxy = "http://proxy.corp:8080"
 
 [startup]
-homepage     = ""
-restore_tabs = false
+homepage        = ""
+restore_session = true    # reopen last session's tabs; never under --mcp
 
 [ai]
 # model = "claude-sonnet-5-5"
@@ -94,7 +94,7 @@ worst kind of configuration bug because there is no error to notice.
 | `theme.text_color` | Chrome text, via `Visuals::override_text_color` — **when it is legible on `background`**, see below. |
 | `network.proxy` | Proxy for the HTTP requests ferrox makes itself: favicons (`ferrox-net`) and Claude API calls (`ferrox-ai`). Not page loads — WebView2 fetches those and takes its proxy from Windows. |
 | `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input. Empty leaves tabs blank. |
-| `startup.restore_tabs` | Gates session save and restore. |
+| `startup.restore_session` | Reopen the last session's tabs and groups at launch (default `true`). A `--mcp` browser neither restores nor saves. The older `restore_tabs` key is ignored. |
 | `ai.model` | The Claude model the AI sidebar asks. Unset means the default (`claude-opus-5-5`). Written by the sidebar's model picker; any model id may be set by hand. |
 | `search.engine` | What the address bar searches with when the input is not a URL: `duckduckgo` (default), `google`, `bing`, or a template like `https://kagi.com/search?q=%s`. An unknown name without `%s` falls back to DuckDuckGo. |
 | `history.keep_days` | Visits older than this are deleted when the profile opens. Default 90; `0` keeps everything. |
@@ -109,20 +109,25 @@ offering it.
 
 ## Sessions
 
-`session.toml` holds a flat list of tab URLs:
+`session.json` holds the tabs and groups open when the profile was last used:
 
-```toml
-urls = ["https://example.com", "https://docs.rs"]
+```json
+{ "tabs": [ { "url": "https://docs.rs/", "title": "Docs.rs", "group": 4 } ],
+  "active": 0,
+  "groups": [ { "id": 4, "name": "Work", "color": [26, 140, 232], "collapsed": false } ] }
 ```
 
-`ferrox-shell` writes it on `CloseRequested` and reads it after `BrowserState`
-construction, both gated on `startup.restore_tabs`. Empty URLs are filtered out,
-so blank tabs do not accumulate.
+`save_session` writes `session.json.tmp`, moves the current file to
+`session.prev.json`, then moves the new one into place, so a crash at any
+moment leaves one whole file. `load_session` reads `session.json`, falls back
+to `session.prev.json` when that is missing or damaged, and last reads the
+`session.toml` URL list older versions wrote. Neither knows when to run:
+`ferrox-shell` decides that (see its module doc).
 
-What is *not* saved: tab order relative to groups, group definitions themselves,
-which tab was active, scroll position, or form state. Restoring a session gives
-you the same pages in the same order and nothing else. `save_session` also runs
-only on a clean window close — a crash or a kill loses the session.
+Not saved: back/forward history within a tab (WebView2 cannot be given one),
+scroll position, form contents, AI conversations. Cookies and logins are not
+in the session at all — they live in the profile's `EBWebView` folder and
+persist on their own.
 
 ## Theme application
 

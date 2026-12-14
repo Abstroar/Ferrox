@@ -185,7 +185,7 @@ This is the path that makes ferrox interesting, and it is documented in full in
   └─► ferrox_config::load_or_create_profile()
         └─► %APPDATA%\ferrox\profiles\work\
               ├── config.toml    theme, startup, network   (ferrox-config)
-              ├── session.toml   restored tab URLs         (ferrox-config)
+              ├── session.json   open tabs and groups      (ferrox-config)
               ├── data.db        history, bookmarks, key   (ferrox-store)
               └── WebView2 data  cookies, cache, storage   (wry WebContext)
 ```
@@ -213,4 +213,4 @@ Worth knowing before changing anything:
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
   and needs a window and an event loop, so the 147 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (36), `ferrox-ai` (28),
-  `ferrox-config` (14), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (12).
+  `ferrox-config` (16), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (12).

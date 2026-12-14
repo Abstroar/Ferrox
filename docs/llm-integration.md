@@ -59,7 +59,8 @@ claude mcp add ferrox -- C:/path/to/ferrox.exe --mcp --profile agent
 ```
 
 A browser started with `--mcp` exits when its MCP client disconnects (stdin
-closes), saving its session first. It exists for that client; a browser you
+closes). It neither restores nor saves the profile's session, so a model's
+tabs never become what you see at your next launch. It exists for that client; a browser you
 opened yourself, without `--mcp`, is unaffected.
 
 Requests run concurrently: each is its own task and its reply is written when
