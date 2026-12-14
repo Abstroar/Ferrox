@@ -123,6 +123,45 @@ pub struct AiConfig {
     pub model: Option<String>,
 }
 
+// ── Search ────────────────────────────────────────────────────────────────────
+
+/// What the address bar does with input that is not a URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchConfig {
+    /// `"duckduckgo"` (the default), `"google"`, `"bing"`, or a URL template
+    /// with `%s` where the query goes, e.g. `"https://kagi.com/search?q=%s"`.
+    #[serde(default = "default_engine")]
+    pub engine: String,
+}
+
+fn default_engine() -> String {
+    "duckduckgo".into()
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            engine: default_engine(),
+        }
+    }
+}
+
+impl SearchConfig {
+    /// The search URL template, with `%s` for the encoded query. A name it
+    /// does not know, without a `%s`, falls back to DuckDuckGo.
+    pub fn template(&self) -> &str {
+        match self.engine.trim().to_ascii_lowercase().as_str() {
+            "google" => "https://www.google.com/search?q=%s",
+            "bing" => "https://www.bing.com/search?q=%s",
+            "duckduckgo" | "ddg" => DUCKDUCKGO,
+            _ if self.engine.contains("%s") => self.engine.trim(),
+            _ => DUCKDUCKGO,
+        }
+    }
+}
+
+const DUCKDUCKGO: &str = "https://duckduckgo.com/?q=%s";
+
 // ── History ───────────────────────────────────────────────────────────────────
 
 /// How long browsing history is kept.
@@ -229,6 +268,10 @@ pub struct ProfileConfig {
     /// How long history is kept.
     #[serde(default)]
     pub history: HistoryConfig,
+
+    /// The address bar's search engine.
+    #[serde(default)]
+    pub search: SearchConfig,
 }
 
 impl ProfileConfig {
@@ -243,6 +286,7 @@ impl ProfileConfig {
             ai: AiConfig::default(),
             mcp: McpConfig::default(),
             history: HistoryConfig::default(),
+            search: SearchConfig::default(),
         }
     }
 }
@@ -560,6 +604,21 @@ mod tests {
         // A config written before the field existed still loads.
         let old: ProfileConfig = toml::from_str("name = \"old\"\n").unwrap();
         assert_eq!(old.ai, AiConfig::default());
+    }
+
+    #[test]
+    fn search_engines_by_name_or_template() {
+        let engine = |e: &str| SearchConfig { engine: e.into() };
+        assert_eq!(SearchConfig::default().template(), DUCKDUCKGO);
+        assert_eq!(
+            engine("Google").template(),
+            "https://www.google.com/search?q=%s"
+        );
+        assert_eq!(
+            engine("https://kagi.com/search?q=%s").template(),
+            "https://kagi.com/search?q=%s"
+        );
+        assert_eq!(engine("altavista").template(), DUCKDUCKGO);
     }
 
     #[test]

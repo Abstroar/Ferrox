@@ -213,4 +213,4 @@ Worth knowing before changing anything:
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
   and needs a window and an event loop, so the 147 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (36), `ferrox-ai` (28),
-  `ferrox-config` (13), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (12).
+  `ferrox-config` (14), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (12).

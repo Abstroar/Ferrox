@@ -89,8 +89,6 @@ one, and it should not be the only one.
   assign-once at creation.
 - **Richer session restore** — group definitions, active tab, ordering, and a
   save that survives a crash rather than only a clean close.
-- **Search-engine fallback** in the address bar. Typing a phrase currently
-  produces a nonsense domain.
 - **Friendly error pages** for DNS failure, offline, and TLS errors.
 - **Downloads UI.** WebView2 handles downloads; ferrox shows nothing.
 - **History and bookmark management UI** beyond the sidebar list.
@@ -191,6 +189,8 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Search from the address bar.** Input that is not a URL is searched for,
+  with DuckDuckGo by default (`search.engine`).
 - **History pruning.** Visits older than `history.keep_days` (90) are deleted
   when a profile opens.
 - **Tab closing fixed.** Closing a background tab no longer leaves two pages

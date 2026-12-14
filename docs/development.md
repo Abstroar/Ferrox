@@ -20,7 +20,7 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 246 tests, all offline
+cargo test --workspace             # 247 tests, all offline
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -96,21 +96,21 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-246 offline tests, unevenly distributed:
+247 offline tests, unevenly distributed:
 
 | Crate | Tests | |
 |---|---:|---|
 | `ferrox-shell` | 147 | MCP framing, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
 | `ferrox-api` | 36 | Good |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
-| `ferrox-config` | 13 | Good for pure logic; no filesystem tests |
+| `ferrox-config` | 14 | Good for pure logic; no filesystem tests |
 | `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |
 | `ferrox-store` | 12 | Round trips, search, settings, schema migrations, audit log |
 | `ferrox` (binary) | 6 | Command-line parsing, installed server arguments |
 
 Most of `ferrox-shell` still cannot be tested — it holds a `wry::WebView` and
 needs a window and an event loop. What is testable is anything reachable without
-one, and that is what the 56 cover: `normalise_url`, `page_origin`,
+one, and that is what they cover: `address_to_url`, `page_origin`,
 `build_visuals`, `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
 the MCP catalogue and content blocks, and `capture::fit`. When you add logic
 here, the way to make it testable is to split the decision out of the event

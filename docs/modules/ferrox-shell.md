@@ -49,7 +49,7 @@ the symbol.
 | `StorageHealth`, `open_store_for_profile` | Storage failures, logged and shown in the status bar |
 | `build_visuals` | `ThemeConfig` → `egui::Visuals` |
 | `draw_chrome` and `draw_*` | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI, Bookmarks and Activity panes, status bar) |
-| `page_origin`, `records_history`, `normalise_url` | URL helpers |
+| `page_origin`, `records_history`, `address_to_url` | URL helpers |
 | Software rasteriser | egui triangles → pixel buffer |
 | Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
 | `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
@@ -173,9 +173,13 @@ Two WebView2 events `wry` does not wrap are subscribed in
   new URL is recorded in history, as Chrome does; a new document is still
   recorded by `NavFinished`.
 
-`normalise_url` turns bare input into a URL: something with no dot
-becomes `https://<input>.com`, anything else gets an `https://` prefix. There is
-no search-engine fallback — typing a phrase produces a nonsense domain.
+`address_to_url` decides what typed input means. A URL with a scheme
+(`http`, `https`, `file`, `about`, `data`) is used as it is; `localhost` and
+IPv4 addresses get `http://`; a dotted name ending in an alphabetic label
+(`docs.rs/serde`, `example.co.uk:8443`) gets `https://`; anything else — a
+phrase, a single word, `1.5` — is searched for with the profile's
+`search.engine` (DuckDuckGo by default), the query form-encoded. The homepage
+setting goes through the same function.
 
 ## The AI pipeline
 
@@ -501,7 +505,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 147 tests, covering everything here that runs without a window: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit
-log (arguments, outcomes, a command finished or never answered), `normalise_url`,
+log (arguments, outcomes, a command finished or never answered), `address_to_url`,
 `page_origin`, `build_visuals` (including the readability guard on
 `theme.text_color`), `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
 the full-page job's timing (`next_full_page_action`), settle and regrow rules
