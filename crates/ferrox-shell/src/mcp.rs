@@ -1008,10 +1008,11 @@ mod tests {
 
         for tool in tools {
             let name = tool["name"].as_str().expect("tool has a name");
-            assert!(
-                parse_command(name, &args_for(name)).is_ok(),
-                "{name} is advertised by tools/list but parse_command rejects it",
-            );
+            let cmd = parse_command(name, &args_for(name)).unwrap_or_else(|e| {
+                panic!("{name} is advertised by tools/list but parse_command rejects it: {e:?}")
+            });
+            // The audit log names a command by the tool that made it.
+            assert_eq!(crate::audit::tool_name(&cmd), name);
         }
     }
 

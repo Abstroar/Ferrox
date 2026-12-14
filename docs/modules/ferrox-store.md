@@ -28,6 +28,12 @@ store.remove_bookmark(url)?;
 store.is_bookmarked(url)?        -> bool
 store.bookmarks()?               -> Vec<Bookmark>
 
+// Audit log (MCP commands)
+store.begin_audit(tool, args)?   -> i64           // a 'pending' row
+store.finish_audit(id, outcome, detail, duration_ms)?;
+store.recent_audit(limit)?       -> Vec<AuditEntry>   // newest first
+store.tidy_audit(keep)?          -> usize         // pending → interrupted; trim
+
 // Settings
 store.get_api_key()?             -> Option<String>
 store.set_api_key(key)?;
@@ -54,12 +60,19 @@ take it without losing anything.
 | Version | Step |
 |---:|---|
 | 1 | `history`, `bookmarks`, `settings`, the two history indexes; drops `http_cache` |
+| 2 | `audit`, indexed on `started_at` |
 
 ```sql
 history    (id, url, title, visited_at)      -- + indexes on url, visited_at DESC
 bookmarks  (id, url UNIQUE, title, created_at)
 settings   (key PRIMARY KEY, value)
+audit      (id, started_at ms, tool, args, outcome, detail, duration_ms)
 ```
+
+`audit.outcome` is `pending`, `ok`, `error` or `interrupted`
+(`AuditOutcome`). The shell decides what goes in it — see the audit log in
+[ferrox-shell.md](ferrox-shell.md). Like the API key, it is plaintext:
+arguments include anything a model typed into a page.
 
 `add_history` inserts a row **per visit**, never deduplicating. A long-lived
 profile accumulates one row per page load forever; nothing prunes it. This is
@@ -100,7 +113,8 @@ typing, so a failure there means no suggestions and is not recorded.
 
 ## Testing
 
-Nine tests, all in memory: history and bookmark round trips, late titles,
+Eleven tests, all in memory: history and bookmark round trips, late titles,
+the audit log's begin/finish and its tidying,
 `search_history` (URL or title, one row per URL, `%` and `_` stripped), the
 API-key setting, and the migrations — a new database lands at the current
 version, an unversioned one with data is upgraded without losing it, migrating

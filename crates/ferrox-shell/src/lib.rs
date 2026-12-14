@@ -19,6 +19,7 @@
 //!
 //! See `docs/modules/ferrox-shell.md` for the full map.
 
+mod audit;
 mod capture;
 mod mcp;
 
@@ -63,6 +64,8 @@ const SIDEBAR_W: u32 = 300;
 enum SidebarTab {
     Ai,
     Bookmarks,
+    /// The audit log: what models did in this profile over MCP.
+    Activity,
 }
 
 // ── MCP JS transformer ────────────────────────────────────────────────────────
@@ -1373,6 +1376,8 @@ struct BrowserState {
     bookmarks_dirty: bool,
     /// Storage failures, shown in the status bar.
     storage: StorageHealth,
+    /// Every MCP command, recorded before it runs and finished when answered.
+    audit: audit::AuditLog,
 
     next_tab_id: usize,
     /// `(request id, raw JS result)` — the id is carried by the callback
@@ -1422,6 +1427,8 @@ impl BrowserState {
             open_store_for_profile(&profile.name),
         );
 
+        let audit = audit::AuditLog::load(store.as_ref(), &mut storage);
+
         let data_dir = ferrox_config::profile_dir(&profile.name).ok();
         let mut web_ctx = wry::WebContext::new(data_dir);
 
@@ -1450,6 +1457,7 @@ impl BrowserState {
             bookmarks_cache: Vec::new(),
             bookmarks_dirty: true,
             storage,
+            audit,
             next_tab_id: 1,
             mcp_js_result_tx: mcp_js_tx,
             mcp_js_result_rx: mcp_js_rx,
@@ -1635,6 +1643,8 @@ impl BrowserState {
         self.poll_full_page();
         self.poll_waits();
         self.poll_element_shots();
+        // Last, so an answer produced above is logged and passed on this tick.
+        changed |= self.audit.poll(self.store.as_ref(), &mut self.storage);
         changed
     }
 
@@ -1781,6 +1791,17 @@ impl BrowserState {
     /// Dispatch a single MCP command on the main thread.
     /// Synchronous commands respond immediately via the oneshot sender.
     /// JS-injection commands queue a callback and complete via `poll()`.
+    /// Run an MCP command, recorded in the audit log. The log takes the reply
+    /// channel and passes the answer on once it is written down; a command
+    /// answered at once is finished here rather than a tick later.
+    fn dispatch_audited(&mut self, cmd: BrowserCommand, tx: oneshot::Sender<BrowserResponse>) {
+        let tx = self
+            .audit
+            .start(self.store.as_ref(), &mut self.storage, &cmd, tx);
+        self.dispatch_command(cmd, tx);
+        self.audit.poll(self.store.as_ref(), &mut self.storage);
+    }
+
     fn dispatch_command(&mut self, cmd: BrowserCommand, tx: oneshot::Sender<BrowserResponse>) {
         match cmd {
             BrowserCommand::Navigate { url } => {
@@ -2945,14 +2966,17 @@ fn draw_sidebar(ctx: &egui::Context, state: &mut BrowserState) {
         .show(ctx, |ui| {
             // Tab selector
             ui.horizontal(|ui| {
-                let ai_sel = state.tab().sidebar_tab == SidebarTab::Ai;
-                if ui.selectable_label(ai_sel, "AI").clicked() {
-                    state.tab_mut().sidebar_tab = SidebarTab::Ai;
-                }
-                if ui.selectable_label(!ai_sel, "Bookmarks").clicked() {
-                    state.tab_mut().sidebar_tab = SidebarTab::Bookmarks;
-                    if state.bookmarks_dirty {
-                        state.refresh_bookmarks();
+                let current = state.tab().sidebar_tab;
+                for (pane, label) in [
+                    (SidebarTab::Ai, "AI"),
+                    (SidebarTab::Bookmarks, "Bookmarks"),
+                    (SidebarTab::Activity, "Activity"),
+                ] {
+                    if ui.selectable_label(current == pane, label).clicked() {
+                        state.tab_mut().sidebar_tab = pane;
+                        if pane == SidebarTab::Bookmarks && state.bookmarks_dirty {
+                            state.refresh_bookmarks();
+                        }
                     }
                 }
             });
@@ -2961,6 +2985,7 @@ fn draw_sidebar(ctx: &egui::Context, state: &mut BrowserState) {
             match state.tab().sidebar_tab {
                 SidebarTab::Ai => draw_ai_pane(ctx, ui, state),
                 SidebarTab::Bookmarks => draw_bookmarks_pane(ui, state),
+                SidebarTab::Activity => draw_activity_pane(ctx, ui, state),
             }
         });
 }
@@ -3127,6 +3152,84 @@ fn draw_bookmarks_pane(ui: &mut egui::Ui, state: &mut BrowserState) {
             state.refresh_bookmarks();
         }
     }
+}
+
+/// The audit log: every MCP command this profile has run, newest first, with
+/// its arguments and how it ended.
+fn draw_activity_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut BrowserState) {
+    ui.heading("Activity");
+    ui.label("What models did in this profile over MCP, newest first.");
+    ui.separator();
+    if state.audit.recent.is_empty() {
+        ui.weak("Nothing yet. Commands a model sends over MCP are listed here.");
+        return;
+    }
+    // The ages below are relative; keep them current while the pane is open.
+    ctx.request_repaint_after(Duration::from_secs(1));
+    let now_ms = unix_now_ms();
+    let visuals = ui.visuals().clone();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for entry in &state.audit.recent {
+            let (word, colour) = match entry.outcome {
+                ferrox_store::AuditOutcome::Ok => ("ok", egui::Color32::from_rgb(90, 170, 100)),
+                ferrox_store::AuditOutcome::Error => ("error", visuals.error_fg_color),
+                ferrox_store::AuditOutcome::Pending => ("running", visuals.weak_text_color()),
+                ferrox_store::AuditOutcome::Interrupted => ("interrupted", visuals.warn_fg_color),
+            };
+            ui.horizontal(|ui| {
+                let tool = entry.tool.strip_prefix("browser_").unwrap_or(&entry.tool);
+                ui.monospace(egui::RichText::new(tool).strong());
+                ui.colored_label(colour, word);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let took = entry
+                        .duration_ms
+                        .map(|ms| format!(", took {ms} ms"))
+                        .unwrap_or_default();
+                    ui.weak(age(now_ms - entry.started_at_ms))
+                        .on_hover_text(format!("#{}{took}", entry.id));
+                });
+            });
+            if !entry.args.is_empty() {
+                let short = clip_chars(&entry.args, 160);
+                let shown = ui.small(&short);
+                if short != entry.args {
+                    shown.on_hover_text(&entry.args);
+                }
+            }
+            if let Some(detail) = entry.detail.as_deref().filter(|d| !d.is_empty()) {
+                ui.small(egui::RichText::new(detail).color(colour));
+            }
+            ui.separator();
+        }
+    });
+}
+
+/// "12 s ago", "4 min ago", "3 h ago", "2 d ago".
+fn age(ms: i64) -> String {
+    let s = (ms / 1000).max(0);
+    match s {
+        0..=59 => format!("{s} s ago"),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86_400),
+    }
+}
+
+/// `s` cut to `max` characters, with an ellipsis if anything was cut.
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
 }
 
 /// The URL of the active tab, or a storage failure until it is dismissed.
@@ -3915,7 +4018,7 @@ impl ApplicationHandler for App {
             while let Some((cmd, tx)) = rx.try_recv() {
                 redraw = true;
                 if let Some(st) = browser_state.as_mut() {
-                    st.dispatch_command(cmd, tx);
+                    st.dispatch_audited(cmd, tx);
                 } else {
                     let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
                 }

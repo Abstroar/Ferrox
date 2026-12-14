@@ -74,8 +74,6 @@ this section would be irresponsible.
 - **Confirmation for consequential actions.** Nothing currently asks the user
   before a tool runs. Navigation and reading are fine; form submission, JS
   execution, and anything on an authenticated origin are not.
-- **An audit log** of every MCP command, per profile, visible in the UI. If a
-  model is acting as you, you should be able to see what it did.
 - **API key out of plaintext SQLite** and into Windows Credential Manager /
   DPAPI.
 - **Origin policy** — let a profile restrict which sites MCP tools may touch.
@@ -194,6 +192,9 @@ For context on how the current shape came about.
   clearing the last two compiler warnings.
 - **Redraw only when something changed.** Idle CPU went from a whole core to
   under 1%; channels are still drained every 16 ms.
+- **Audit log.** Every MCP command that reaches the browser is recorded in the
+  profile's store before it runs and finished when answered, and shown in the
+  sidebar's Activity pane.
 - **Schema versioning in `ferrox-store`.** Numbered steps tracked in
   `user_version`, each in a transaction; a database from a newer build is
   refused rather than misread.

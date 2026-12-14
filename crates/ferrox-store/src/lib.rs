@@ -29,7 +29,8 @@ pub struct Store {
 ///
 /// Step 1 is the schema as it stood before versioning, written to be safe on a
 /// database that already has it (every profile before versioning is at 0).
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE IF NOT EXISTS history (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         url        TEXT    NOT NULL,
@@ -55,7 +56,23 @@ const MIGRATIONS: &[&str] = &["
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
-"];
+",
+    "
+    -- Every MCP command run in this profile. A row is written when the command
+    -- starts, as 'pending', and finished when it is answered, so a command
+    -- that never finished still shows.
+    CREATE TABLE audit (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        started_at  INTEGER NOT NULL,           -- Unix time, milliseconds
+        tool        TEXT    NOT NULL,           -- the MCP tool name
+        args        TEXT    NOT NULL,
+        outcome     TEXT    NOT NULL DEFAULT 'pending',
+        detail      TEXT,                       -- the error, or what came back
+        duration_ms INTEGER
+    );
+    CREATE INDEX audit_started ON audit(started_at DESC);
+",
+];
 
 /// The schema version this build writes: the number of [`MIGRATIONS`].
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -108,6 +125,72 @@ impl Store {
             tracing::info!("profile database upgraded to schema version {version}");
         }
         Ok(())
+    }
+
+    // ── Audit log ─────────────────────────────────────────────────────────────
+
+    /// Record that a command has started; returns the row to finish.
+    pub fn begin_audit(&self, tool: &str, args: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO audit (started_at, tool, args) VALUES (?1, ?2, ?3)",
+            params![unix_now_ms(), tool, args],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Record how a command ended.
+    pub fn finish_audit(
+        &self,
+        id: i64,
+        outcome: AuditOutcome,
+        detail: &str,
+        duration_ms: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE audit SET outcome = ?2, detail = ?3, duration_ms = ?4 WHERE id = ?1",
+            params![
+                id,
+                outcome.as_str(),
+                detail,
+                i64::try_from(duration_ms).unwrap_or(i64::MAX)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The most recent `limit` commands, newest first.
+    pub fn recent_audit(&self, limit: u32) -> Result<Vec<AuditEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, started_at, tool, args, outcome, detail, duration_ms FROM audit
+             ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok(AuditEntry {
+                id: row.get(0)?,
+                started_at_ms: row.get(1)?,
+                tool: row.get(2)?,
+                args: row.get(3)?,
+                outcome: AuditOutcome::parse(&row.get::<_, String>(4)?),
+                detail: row.get(5)?,
+                duration_ms: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Housekeeping for a profile being opened: mark commands a previous run
+    /// never finished as interrupted, and keep only the newest `keep` rows.
+    /// Returns how many were marked interrupted.
+    pub fn tidy_audit(&self, keep: u32) -> Result<usize> {
+        let interrupted = self.conn.execute(
+            "UPDATE audit SET outcome = 'interrupted' WHERE outcome = 'pending'",
+            [],
+        )?;
+        self.conn.execute(
+            "DELETE FROM audit WHERE id <= (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+            params![keep],
+        )?;
+        Ok(interrupted)
     }
 
     // ── Settings ──────────────────────────────────────────────────────────────
@@ -267,6 +350,58 @@ pub struct Bookmark {
     pub created_at: i64,
 }
 
+/// How an audited command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditOutcome {
+    /// Started and not yet answered.
+    Pending,
+    Ok,
+    Error,
+    /// Still pending when the browser last stopped: it never finished.
+    Interrupted,
+}
+
+impl AuditOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// Anything unrecognised reads as an error, the cautious reading.
+    fn parse(s: &str) -> Self {
+        match s {
+            "pending" => Self::Pending,
+            "ok" => Self::Ok,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Error,
+        }
+    }
+}
+
+/// One command from the audit log.
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub started_at_ms: i64,
+    pub tool: String,
+    pub args: String,
+    pub outcome: AuditOutcome,
+    pub detail: Option<String>,
+    pub duration_ms: Option<i64>,
+}
+
+fn unix_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
 fn unix_now() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -422,6 +557,44 @@ mod tests {
         assert!(store.search_history("%", 10).unwrap().len() == 3);
         // As a wildcard `r_st` would match "rust"; stripped, it is "rst".
         assert!(store.search_history("r_st", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_audited_command_is_recorded_then_finished() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store
+            .begin_audit("browser_navigate", r#"{ url: "https://a.test/" }"#)
+            .unwrap();
+        let pending = &store.recent_audit(10).unwrap()[0];
+        assert_eq!(pending.outcome, AuditOutcome::Pending);
+        assert_eq!(pending.duration_ms, None);
+
+        store.finish_audit(id, AuditOutcome::Ok, "Ok", 12).unwrap();
+        let done = &store.recent_audit(10).unwrap()[0];
+        assert_eq!(done.tool, "browser_navigate");
+        assert_eq!(done.outcome, AuditOutcome::Ok);
+        assert_eq!(done.detail.as_deref(), Some("Ok"));
+        assert_eq!(done.duration_ms, Some(12));
+        assert!(done.started_at_ms > 1_600_000_000_000, "milliseconds");
+    }
+
+    #[test]
+    fn tidying_marks_the_unfinished_and_keeps_the_newest() {
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..5 {
+            let id = store.begin_audit("browser_get_url", "").unwrap();
+            if i != 4 {
+                store.finish_audit(id, AuditOutcome::Ok, "", 1).unwrap();
+            }
+        }
+        assert_eq!(store.tidy_audit(3).unwrap(), 1);
+        let rows = store.recent_audit(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].outcome, AuditOutcome::Interrupted);
+        assert!(rows.windows(2).all(|w| w[0].id > w[1].id), "newest first");
+        // Fewer rows than `keep`: nothing deleted.
+        assert_eq!(store.tidy_audit(100).unwrap(), 0);
+        assert_eq!(store.recent_audit(10).unwrap().len(), 3);
     }
 
     #[test]

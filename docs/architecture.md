@@ -204,9 +204,9 @@ Worth knowing before changing anything:
   GPU path was tied to the deleted render pipeline. See
   [roadmap.md](roadmap.md).
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 136 tests it does have cover only
+  and needs a window and an event loop, so the 141 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (36), `ferrox-ai` (28),
-  `ferrox-config` (11), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (9).
+  `ferrox-config` (11), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (11).
 - **Back/forward/reload go through JavaScript** (`history.back()`), not wry's
   native navigation. It works and it is fragile — see
   [`modules/ferrox-shell.md`](modules/ferrox-shell.md).

@@ -558,11 +558,13 @@ Stated plainly so it can be reasoned about:
 | Model acts as the signed-in user | True, by design. Bounded only by which profile is connected. |
 | Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox, no allowlist. |
 | No confirmation prompts | Every tool executes on arrival. Nothing asks the user. |
+| Seeing what it did | Every command that reaches the browser is in the profile's audit log — tool, arguments, outcome, time — shown in the sidebar's Activity pane. |
 | API key at rest | Plaintext in SQLite. |
 | Page text to Anthropic | Only on explicit sidebar use; the page's main content, up to ~8,000 tokens, with its title and URL. |
 | Cross-profile leakage | None found — isolation is per-directory and per-`WebContext`. |
 
 The practical guidance: **give a model its own profile.** Profile isolation is
-the only real containment boundary ferrox has, and it is a good one. Hardening
-the rest — tool allowlists, confirmation for destructive actions, an OS keychain
-for the API key — is on [roadmap.md](roadmap.md) and is not done.
+the only real containment boundary ferrox has, and it is a good one. The audit log
+means you can see afterwards what a model did; it does not stop anything.
+Hardening the rest — tool allowlists, confirmation for destructive actions, an
+OS keychain for the API key — is on [roadmap.md](roadmap.md) and is not done.

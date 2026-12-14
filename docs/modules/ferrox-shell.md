@@ -3,8 +3,8 @@
 **Window, event loop, browser chrome, WebView hosting, and the MCP server.**
 
 The only crate with a real public API surface of one function, and by far the
-largest: ~2,315 lines in `lib.rs` (of which ~360 are tests), ~620 in `mcp.rs`,
-and ~445 in `capture.rs` (of which ~160 are tests). Everything that is not pure
+largest: ~5,250 lines in `lib.rs`, ~1,620 in `mcp.rs`, ~855 in `capture.rs`
+and ~335 in `audit.rs`, tests included. Everything that is not pure
 data lives here.
 
 ```rust
@@ -21,6 +21,7 @@ That is the entire public API. It returns when the window closes.
 - Holds the tokio runtime that background work runs on
 - Owns `BrowserState`, the whole of a browsing session
 - Hosts the MCP server thread and applies its commands (`mcp.rs`)
+- Records every MCP command in the profile's audit log and shows it (`audit.rs`)
 - Captures the page through WebView2's own API, and sizes the result to fit a
   pixel budget (`capture.rs`)
 
@@ -47,7 +48,7 @@ the symbol.
 | `BrowserState` | Session state, tabs, groups, bookmarks, MCP dispatch, `capture_viewport` and `inject_js` (the two paths answered by a WebView2 callback) |
 | `StorageHealth`, `open_store_for_profile` | Storage failures, logged and shown in the status bar |
 | `build_visuals` | `ThemeConfig` → `egui::Visuals` |
-| `draw_chrome` and `draw_*` | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI and Bookmarks panes, status bar) |
+| `draw_chrome` and `draw_*` | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI, Bookmarks and Activity panes, status bar) |
 | `page_origin`, `records_history`, `normalise_url` | URL helpers |
 | Software rasteriser | egui triangles → pixel buffer |
 | Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
@@ -55,8 +56,37 @@ the symbol.
 
 `capture.rs` is separate rather than another region of `lib.rs` because it is the
 only Windows-COM code in the workspace, and it should stay easy to find and easy
-to `#[cfg]` out.
-| Tests | 1955–end | The window-free parts |
+to `#[cfg]` out. `audit.rs` is separate because it is self-contained and is the
+one place every command passes through.
+
+## Audit log
+
+Every command off the bus goes through `dispatch_audited`, never straight to
+`dispatch_command`. `AuditLog::start` writes a `pending` row (tool name and
+arguments) to the profile's store and swaps the command's reply channel for one
+it owns; `AuditLog::poll`, last in `BrowserState::poll` and once more right
+after dispatch, finishes the row when the answer arrives — outcome, a one-line
+detail, duration — and only then passes the answer to the MCP thread.
+`dispatch_command` does not know it is being audited, so no command path can
+skip it.
+
+- **Tool name** comes from `audit::tool_name`, an exhaustive match; `mcp.rs`'s
+  catalogue test checks each name against the tool that produced the command.
+- **Arguments** are the command's `Debug` form minus the variant name, cut at
+  1,000 characters with a note of how much was left. Everything the model sent
+  is kept, including text it typed into a page.
+- **Detail** counts page content rather than copying it ("1045 characters of
+  text"); errors are kept, cut at 300 characters.
+- A command that drops its reply is logged as `error` / "no response". A row
+  still `pending` when the profile next opens is marked `interrupted`, and the
+  log is trimmed to its newest 10,000 rows (`AuditLog::load`).
+- Calls the MCP layer refuses — unknown tool, bad arguments — never become
+  commands and are not logged.
+
+The sidebar's **Activity** pane shows the newest 200, held in
+`AuditLog::recent`: tool, outcome in colour, arguments, detail, and age, which
+it keeps current by asking egui for a repaint each second while open. Without a
+store the log still works in memory, with negative ids, and is lost at exit.
 
 ## State model
 
@@ -128,6 +158,7 @@ sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-t
 With `--mcp`, `run()` creates the `ferrox-api` command bus and spawns the
 `ferrox-mcp` OS thread with a current-thread tokio runtime. `about_to_wait`
 drains the receiver with `try_recv()` and hands each command to
+`dispatch_audited`, which records it (see "Audit log") and calls
 `dispatch_command`. When `serve` returns — stdin closed, or a read or write
 failed — its sender drops, `is_closed()` turns true, and `about_to_wait` saves
 the session and exits the loop: a `--mcp` browser lives as long as its client.
@@ -431,7 +462,8 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-119 tests, covering everything here that runs without a window: `normalise_url`,
+141 tests, covering everything here that runs without a window: the audit
+log (arguments, outcomes, a command finished or never answered), `normalise_url`,
 `page_origin`, `build_visuals` (including the readability guard on
 `theme.text_color`), `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
 the full-page job's timing (`next_full_page_action`), settle and regrow rules
