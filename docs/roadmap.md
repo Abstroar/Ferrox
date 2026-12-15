@@ -47,21 +47,31 @@ after each, and re-save the baseline when one lands.
 
 ## Now — presentable
 
+**Check by eye first (next session).** The theme, icons, font, address field
+and tab strip were built and unit-tested without being looked at: the
+screen was in use. Before building on them, run ferrox with
+`--features dev-tools`, take `dev_window_screenshot`s of the light and a dark
+theme, with several tabs, a group, the sidebar, the shelf and the approval
+bar, and fix what looks wrong. Also re-run `tools/perf` (the system font and
+the icon font add to the shell's memory) and re-save the baseline.
+
+
 The chrome is egui's default look with the profile's colours applied. It
 should look like a finished browser: not a copy of one, but up to the
 standard of Zen or Firefox. In order:
 
-- **One theme for the whole chrome.** Spacing, corner radii, panel heights,
-  colours and type defined once (a `theme` module), and every panel drawn
-  from it instead of setting its own sizes.
-- **Real icons and a real font.** An icon font (`egui-phosphor`) in place of
-  Unicode symbols, and a bundled UI font such as Inter.
+- **One theme for the whole chrome** — built (`chrome/theme.rs`, `[theme]`
+  and `[ui]` in `config.toml`), awaiting the check by eye above.
+- **Real icons and a real font** — built: Phosphor icons, and the system UI
+  font (Segoe UI) read from Windows rather than a bundled one, which would
+  have meant downloading and shipping a font file. Awaiting the check by eye.
 - **Tabs down the side, by default.** Vertical tabs with favicons, in the
   side panel. The current strip along the top stays as the other choice, so
   placement is a setting (`side` | `top`) from the first version, not a
   rewrite later.
-- **Our own address bar and buttons.** A rounded address field that
-  emphasises the site, and quieter toolbar buttons.
+- **Our own address bar and buttons** — the rounded field and flat icon
+  buttons are built, awaiting the check by eye. Still to do: emphasise the
+  site's name within the address.
 - **Less fixed chrome.** The link under the pointer shown as a small overlay
   instead of a status bar that is always there; later, tabs and controls
   drawn into the title bar.

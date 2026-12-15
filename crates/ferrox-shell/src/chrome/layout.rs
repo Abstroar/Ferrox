@@ -85,16 +85,25 @@ pub(crate) struct Sizes {
     pub status: u32,
 }
 
-impl Default for Sizes {
-    fn default() -> Self {
+impl Sizes {
+    /// The profile's `[ui]` sizes, kept usable; the approval bar and the
+    /// shelf are not configurable.
+    pub(crate) fn from_ui(ui: &ferrox_config::UiConfig) -> Self {
+        let ui = ui.clamped();
         Self {
-            toolbar: 48,
-            tabs: 28,
-            sidebar: 300,
+            toolbar: ui.toolbar_height,
+            tabs: ui.tab_height,
+            sidebar: ui.sidebar_width,
             approval: 34,
             shelf: 34,
-            status: 20,
+            status: ui.status_height,
         }
+    }
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Self::from_ui(&ferrox_config::UiConfig::default())
     }
 }
 
@@ -113,9 +122,17 @@ pub(crate) struct Layout {
 
 impl Default for Layout {
     fn default() -> Self {
+        Self::from_ui(&ferrox_config::UiConfig::default())
+    }
+}
+
+impl Layout {
+    /// The layout a profile's `[ui]` asks for: the tabs along the top, above
+    /// the toolbar as in most browsers, so the active tab joins the toolbar.
+    pub(crate) fn from_ui(ui: &ferrox_config::UiConfig) -> Self {
         Self {
-            sizes: Sizes::default(),
-            top: vec![Component::Toolbar, Component::Tabs],
+            sizes: Sizes::from_ui(ui),
+            top: vec![Component::Tabs, Component::Toolbar],
             left: vec![],
             right: vec![Component::Sidebar],
             bottom: vec![Component::Status, Component::Shelf, Component::Approval],
@@ -301,16 +318,16 @@ mod tests {
 
     #[test]
     fn the_default_layout_leaves_the_page_what_the_old_constants_did() {
-        // Toolbar 48 + tabs 28 above, the status bar's 20 below.
+        // Tabs 36 + toolbar 44 above, the status bar's 22 below.
         let r = Layout::default().page_rect(1280, 800, bars_only);
-        assert_eq!((r.x, r.y, r.width, r.height), (0, 76, 1280, 704));
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 80, 1280, 698));
     }
 
     #[test]
     fn each_showing_component_takes_its_edge() {
         let r = Layout::default().page_rect(1280, 800, all);
-        // Sidebar 300 on the right; status, shelf and approval below.
-        assert_eq!((r.x, r.y, r.width, r.height), (0, 76, 980, 800 - 76 - 88));
+        // Sidebar 320 on the right; status, shelf and approval below.
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 80, 960, 800 - 80 - 90));
     }
 
     #[test]
@@ -320,7 +337,7 @@ mod tests {
         layout.left.push(Component::Tabs);
         layout.sizes.tabs = 220;
         let r = layout.page_rect(1280, 800, bars_only);
-        assert_eq!((r.x, r.y, r.width, r.height), (220, 48, 1060, 732));
+        assert_eq!((r.x, r.y, r.width, r.height), (220, 44, 1060, 734));
     }
 
     #[test]
@@ -329,7 +346,19 @@ mod tests {
         layout.bottom.retain(|&c| c != Component::Status);
         assert_eq!(layout.slot_of(Component::Status), None);
         assert!(layout.panel(Component::Status, "statusbar").is_none());
-        assert_eq!(layout.page_rect(1280, 800, all).height, 800 - 76 - 68);
+        assert_eq!(layout.page_rect(1280, 800, all).height, 800 - 80 - 68);
+    }
+
+    #[test]
+    fn the_profile_sizes_the_bars() {
+        let ui = ferrox_config::UiConfig {
+            toolbar_height: 52,
+            sidebar_width: 5000,
+            ..Default::default()
+        };
+        let layout = Layout::from_ui(&ui);
+        assert_eq!(layout.size(Component::Toolbar), 52);
+        assert_eq!(layout.size(Component::Sidebar), 800);
     }
 
     #[test]
@@ -358,16 +387,16 @@ mod tests {
         let toolbar = at(Component::Toolbar);
         assert_eq!(
             (toolbar.x, toolbar.y, toolbar.width, toolbar.height),
-            (0, 0, 1280, 48)
+            (0, 0, 1280, 44)
         );
         let tabs = at(Component::Tabs);
-        assert_eq!((tabs.x, tabs.y, tabs.width, tabs.height), (0, 48, 220, 752));
+        assert_eq!((tabs.x, tabs.y, tabs.width, tabs.height), (0, 44, 220, 756));
         let sidebar = at(Component::Sidebar);
-        assert_eq!((sidebar.x, sidebar.width), (980, 300));
+        assert_eq!((sidebar.x, sidebar.width), (960, 320));
         let status = at(Component::Status);
         assert_eq!(
             (status.x, status.y, status.width, status.height),
-            (220, 780, 760, 20)
+            (220, 778, 740, 22)
         );
         let approval = at(Component::Approval);
         assert_eq!(approval.y, page.y + page.height);
@@ -376,9 +405,9 @@ mod tests {
     #[test]
     fn the_inner_edge_counts_only_what_is_showing() {
         let layout = Layout::default();
-        assert_eq!(layout.inner_edge(Component::Toolbar, &all), Some(48));
-        assert_eq!(layout.inner_edge(Component::Tabs, &all), Some(76));
-        assert_eq!(layout.inner_edge(Component::Approval, &bars_only), Some(20));
-        assert_eq!(layout.inner_edge(Component::Approval, &all), Some(88));
+        assert_eq!(layout.inner_edge(Component::Tabs, &all), Some(36));
+        assert_eq!(layout.inner_edge(Component::Toolbar, &all), Some(80));
+        assert_eq!(layout.inner_edge(Component::Approval, &bars_only), Some(22));
+        assert_eq!(layout.inner_edge(Component::Approval, &all), Some(90));
     }
 }

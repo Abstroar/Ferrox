@@ -55,7 +55,7 @@ the symbol.
 | `BrowserState` | Session state, tabs, groups, bookmarks, MCP dispatch, `capture_viewport` and `inject_js` (the two paths answered by a WebView2 callback) |
 | `StorageHealth`, `open_store_for_profile` | Storage failures, logged and shown in the status bar |
 | `page_origin`, `records_history`, `address_to_url` | URL helpers |
-| `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` and `page_rect`. `mod.rs`: `draw_chrome` and `build_visuals` (`ThemeConfig` → `egui::Visuals`). `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, shelf, find bar, status bar) |
+| `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` (from `[ui]`) and `page_rect`. `theme.rs`: `Theme` (`[theme]` → colours and egui's style), `fonts`, and the shared widgets `icon_button`, `icon_toggle` and `tab_item`. `mod.rs`: `draw_chrome`. `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, shelf, find bar, status bar) |
 | `Ui::renderer` | `egui_software_backend`: egui's output → the softbuffer |
 | Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
 | `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
@@ -653,8 +653,34 @@ thick each one is (`Sizes`). Two things read it:
 Every panel has an exact size, because the WebView is a native window above
 egui: a panel that grew past what `page_rect` allowed for would slide under
 the page. (The sidebar used to be resizable to 500 px while the page made room
-for 300, so a wider sidebar went under the page.) Today `BrowserState` holds
-`Layout::default()`, which matches the old fixed sizes.
+for 300, so a wider sidebar went under the page.) `draw_chrome` rebuilds the layout from the profile's `[ui]` each frame and,
+when it changed, resizes the pages, so the sizes can change while the browser
+runs. The tabs sit above the toolbar, so the active tab, raised onto the
+toolbar's surface, joins it.
+
+### Look
+
+`chrome/theme.rs`. Three configured colours (background, text, accent) give
+the rest by mixing: a raised `surface` for the toolbar, the active tab and
+focused fields; `border`; `hover` and `pressed`; `weak` for secondary text.
+`Theme::style` sets egui's visuals, spacing and text sizes from them once a
+frame. The panels draw with their own frames on top: the tab strip on `bg`,
+the toolbar on `surface`.
+
+- **Icons** are the Phosphor icon font (`egui-phosphor`, regular), added after
+  the text fonts, so an icon can sit in any label.
+- **The font** is the platform's UI font when `theme.font` is `system`: Segoe
+  UI, read from `%WINDIR%\Fonts` rather than bundled. egui's own fonts stay
+  behind it for anything it lacks.
+- **Shared widgets.** `icon_button` / `icon_toggle`: a flat square with an
+  icon, shaded on hover, accent when on; each gives AccessKit a name (Back,
+  Reload, Bookmark…), which is what the development tools find it by.
+  `tab_item`: icon or spinner, title truncated to fit, close button on the
+  active or hovered tab, middle-click closes; the same widget will make a row
+  in a side list.
+- **The address field** is a rounded frame around a frameless `TextEdit`: a
+  padlock (https), globe or magnifier before it; the bookmark star, or a
+  spinner while loading, after it. The accent border shows focus.
 
 Repaints are held to one per `POLL_INTERVAL` (`Ui::last_frame`,
 `Ui::redraw_owed`): a request that comes sooner, whether from egui animating

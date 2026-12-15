@@ -55,6 +55,15 @@ created_at = 1750000000
 primary_color = "#1a73e8"
 background    = "#f1f3f4"
 text_color    = "#202124"
+radius        = 6         # corner rounding, 0-16
+font_size     = 13        # 9-24
+font          = "system"  # or "builtin"
+
+[ui]
+toolbar_height = 44       # each clamped to a usable range
+tab_height     = 36
+sidebar_width  = 320
+status_height  = 22
 
 [network]
 # proxy = "http://proxy.corp:8080"
@@ -95,9 +104,13 @@ worst kind of configuration bug because there is no error to notice.
 
 | Setting | Effect |
 |---|---|
-| `theme.primary_color` | Selection, active and hover widget fills. |
-| `theme.background` | Panel and window fill; its luminance also picks the light or dark egui base. |
-| `theme.text_color` | Chrome text, via `Visuals::override_text_color` — **when it is legible on `background`**, see below. |
+| `theme.primary_color` | The accent: the focused address field, the active state of the toolbar's toggles, selection, the Allow button. |
+| `theme.background` | Behind the tab strip and the bars; its luminance picks light or dark, and the raised surface, borders and hover shades are mixed from it. |
+| `theme.text_color` | Chrome text — **when it is legible on `background`**, see below. |
+| `theme.radius` | Corner rounding of buttons, fields and tabs, 0–16. |
+| `theme.font_size` | The chrome's text size, 9–24. |
+| `theme.font` | `system` (default): the platform's UI font where there is one (Segoe UI on Windows, read from the system, not bundled); `builtin`: egui's own. |
+| `ui.toolbar_height`, `ui.tab_height`, `ui.status_height`, `ui.sidebar_width` | The chrome's sizes, in logical pixels, each clamped to a usable range (`UiConfig::clamped`). |
 | `network.proxy` | Proxy for the HTTP requests ferrox makes itself: favicons (`ferrox-net`) and Claude API calls (`ferrox-ai`). Not page loads — WebView2 fetches those and takes its proxy from Windows. |
 | `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input; a browser page such as `ferrox://bookmarks` works too. Empty leaves tabs blank. |
 | `startup.restore_session` | Reopen the last session's tabs and groups at launch (default `true`). A `--mcp` browser neither restores nor saves. The older `restore_tabs` key is ignored. |
@@ -141,16 +154,18 @@ persist on their own.
 
 ## Theme application
 
-`ferrox-shell::build_visuals` converts `ThemeConfig` into
-`egui::Visuals`: it computes the background's perceptual luminance
-(`0.299r + 0.587g + 0.114b`), picks `Visuals::light()` or `Visuals::dark()` above
-or below 128, then overrides panel fill, window fill, selection, and the active
-and hovered widget fills. It runs on **every frame**, from the top of
-`draw_chrome`, so a config change would apply live — if anything could change the
-config at runtime, which nothing can. There is no settings UI; `config.toml` is
-edited by hand and read once at startup.
+`ferrox-shell`'s `chrome::Theme::from_config` turns `ThemeConfig` into the
+chrome's colours: the background's perceptual luminance
+(`0.299r + 0.587g + 0.114b`) picks light or dark around 128, and the raised
+surface, border, hover and pressed shades and the secondary text are mixed
+from the background and text colours, so any background gets a matching set.
+`Theme::style` makes egui's whole style from that (visuals, spacing, text
+sizes). Both run on **every frame**, from the top of `draw_chrome`, as does
+`Layout::from_ui` for `[ui]`, so a setting changed while the browser runs
+applies at once — the development tools' `dev_set_setting` does that. The
+font is read when the profile opens.
 
-`text_color` is applied last, and only when its luminance differs from the
+`text_color` is applied only when its luminance differs from the
 background's by at least 64. Someone who darkens `background` and leaves
 `text_color` at its near-black default would otherwise get black text on a black
 chrome, with no way to fix it from inside the app — there being no settings UI.

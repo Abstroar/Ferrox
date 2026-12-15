@@ -99,7 +99,7 @@ WebView may only be touched from the main thread.
 ## Tests
 
 ```bash
-cargo test --workspace              # 303, all offline
+cargo test --workspace              # 309, all offline
 cargo test --workspace -- --ignored # + 2 that hit the network
 ```
 

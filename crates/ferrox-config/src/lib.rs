@@ -57,6 +57,29 @@ pub struct ThemeConfig {
     /// unreadable against `background` — see `build_visuals`.
     #[serde(default = "default_text_color")]
     pub text_color: String,
+
+    /// Corner rounding of buttons, fields and tabs, in logical pixels.
+    #[serde(default = "default_radius")]
+    pub radius: u8,
+
+    /// Size of the chrome's text, in logical pixels.
+    #[serde(default = "default_font_size")]
+    pub font_size: u8,
+
+    /// The chrome's font: `"system"` (the default) uses the platform's UI
+    /// font (Segoe UI on Windows) where there is one, `"builtin"` egui's own.
+    #[serde(default = "default_font")]
+    pub font: String,
+}
+
+fn default_radius() -> u8 {
+    6
+}
+fn default_font_size() -> u8 {
+    13
+}
+fn default_font() -> String {
+    "system".to_string()
 }
 
 fn default_primary_color() -> String {
@@ -75,6 +98,9 @@ impl Default for ThemeConfig {
             primary_color: default_primary_color(),
             background: default_background(),
             text_color: default_text_color(),
+            radius: default_radius(),
+            font_size: default_font_size(),
+            font: default_font(),
         }
     }
 }
@@ -93,6 +119,64 @@ impl ThemeConfig {
     /// Parse `text_color` as an `[r, g, b]` triple (0–255). Returns near-black on error.
     pub fn text_rgb(&self) -> [u8; 3] {
         parse_hex_color(&self.text_color).unwrap_or([0x20, 0x21, 0x24])
+    }
+}
+
+// ── UI layout ─────────────────────────────────────────────────────────────────
+
+/// How the chrome is laid out: the size of each bar, in logical pixels.
+///
+/// Read when the profile opens. Each size is clamped to a usable range by
+/// [`UiConfig::clamped`], so a typo cannot hide a bar or swallow the page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// Height of the toolbar (back, forward, the address bar).
+    #[serde(default = "default_toolbar_height")]
+    pub toolbar_height: u32,
+    /// Height of the tab strip, when the tabs are along the top.
+    #[serde(default = "default_tab_height")]
+    pub tab_height: u32,
+    /// Width of the AI / bookmarks / activity sidebar.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u32,
+    /// Height of the status bar.
+    #[serde(default = "default_status_height")]
+    pub status_height: u32,
+}
+
+fn default_toolbar_height() -> u32 {
+    44
+}
+fn default_tab_height() -> u32 {
+    36
+}
+fn default_sidebar_width() -> u32 {
+    320
+}
+fn default_status_height() -> u32 {
+    22
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            toolbar_height: default_toolbar_height(),
+            tab_height: default_tab_height(),
+            sidebar_width: default_sidebar_width(),
+            status_height: default_status_height(),
+        }
+    }
+}
+
+impl UiConfig {
+    /// Every size within a range the chrome can be drawn in.
+    pub fn clamped(&self) -> Self {
+        Self {
+            toolbar_height: self.toolbar_height.clamp(32, 80),
+            tab_height: self.tab_height.clamp(24, 60),
+            sidebar_width: self.sidebar_width.clamp(200, 800),
+            status_height: self.status_height.clamp(16, 40),
+        }
     }
 }
 
@@ -305,6 +389,10 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub theme: ThemeConfig,
 
+    /// The chrome's layout.
+    #[serde(default)]
+    pub ui: UiConfig,
+
     /// Network / proxy settings.
     #[serde(default)]
     pub network: NetworkConfig,
@@ -341,6 +429,7 @@ impl ProfileConfig {
             name: name.into(),
             created_at: unix_now(),
             theme: ThemeConfig::default(),
+            ui: UiConfig::default(),
             network: NetworkConfig::default(),
             startup: StartupConfig::default(),
             ai: AiConfig::default(),
@@ -686,6 +775,28 @@ mod tests {
         "##;
         let cfg: ProfileConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.theme.text_color, "#ffffff");
+    }
+
+    #[test]
+    fn an_old_config_gets_the_default_look_and_layout() {
+        let cfg: ProfileConfig =
+            toml::from_str("name = \"old\"\n[theme]\nbackground = \"#202124\"\n").unwrap();
+        assert_eq!(cfg.theme.background, "#202124");
+        assert_eq!(cfg.theme.radius, 6);
+        assert_eq!(cfg.theme.font_size, 13);
+        assert_eq!(cfg.theme.font, "system");
+        assert_eq!(cfg.ui, UiConfig::default());
+    }
+
+    #[test]
+    fn ui_sizes_load_and_are_kept_usable() {
+        let cfg: ProfileConfig =
+            toml::from_str("name = \"p\"\n[ui]\ntoolbar_height = 52\nsidebar_width = 5\n").unwrap();
+        assert_eq!(cfg.ui.toolbar_height, 52);
+        assert_eq!(cfg.ui.tab_height, 36);
+        let ui = cfg.ui.clamped();
+        assert_eq!(ui.toolbar_height, 52);
+        assert_eq!(ui.sidebar_width, 200);
     }
 
     #[test]

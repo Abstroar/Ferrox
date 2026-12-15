@@ -42,6 +42,9 @@ image         = { version = "0.25", default-features = false, features = ["ico",
 # base64: encodes captured PNGs for the MCP image content block. Nothing else
 # in ferrox is base64 — this is purely a transport-boundary concern.
 base64        = "0.22"
+# egui-phosphor: the Phosphor icon font for the toolbar and tabs. 0.12 is the
+# release for egui 0.34; it follows egui up.
+egui-phosphor = "0.12"
 
 # Screenshots reach past wry to WebView2's own CapturePreview, which wry 0.40
 # does not wrap. Versions track wry's, so there is one copy of each in the tree.

@@ -1,15 +1,22 @@
 //! The tab strip, its menus, and the favicons it shows.
 
+use super::theme::{icon_button, tab_item, TabView};
 use crate::*;
 
 /// Tabs, grouped and ungrouped, the new-tab button and the group-name input.
 pub(crate) fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
+    use egui_phosphor::regular as icon;
     let ctx = &ui.ctx().clone();
+    let theme = state.theme.clone();
     let Some(panel) = state.layout.panel(Component::Tabs, "tabstrip") else {
         return;
     };
-    panel.show_inside(ui, |ui| {
-        ui.horizontal(|ui| {
+    let frame = egui::Frame::new()
+        .fill(theme.bg)
+        .inner_margin(egui::Margin::symmetric(6, 0));
+    panel.frame(frame).show_inside(ui, |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             let mut activate_idx: Option<usize> = None;
             let mut close_idx: Option<usize> = None;
             let mut toggle_group: Option<usize> = None;
@@ -22,16 +29,59 @@ pub(crate) fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
                 .collect();
             let n = state.tabs.len();
 
-            // Grouped tabs
-            for (gid, gname, gcolor, gcollapsed) in &group_snap {
+            // Every tab shown gets the same width: as wide as fits, within
+            // reason, after the buttons, the group names and any open menu.
+            let side = ui.spacing().interact_size.y + 4.0;
+            let shown = state
+                .tabs
+                .iter()
+                .filter(|t| {
+                    t.group_id.is_none_or(|g| {
+                        !group_snap
+                            .iter()
+                            .any(|(id, _, _, collapsed)| *id == g && *collapsed)
+                    })
+                })
+                .count()
+                .max(1);
+            let menu_open = state.strip_menu.is_some() || state.group_input.is_some();
+            let reserve = 2.0 * (side + 2.0)
+                + 96.0 * group_snap.len() as f32
+                + if menu_open { 320.0 } else { 0.0 };
+            let tab_w = ((ui.available_width() - reserve) / shown as f32).clamp(72.0, 220.0);
+            let tab_size = egui::vec2(tab_w, ui.available_height());
+
+            let draw_tab = |ui: &mut egui::Ui,
+                            state: &mut BrowserState,
+                            i: usize,
+                            group: Option<egui::Color32>| {
+                ensure_favicon_texture(ctx, &mut state.tabs[i]);
+                let t = &state.tabs[i];
+                let view = TabView {
+                    title: t.title_short(),
+                    favicon: t.favicon_texture.as_ref().map(|tex| tex.id()),
+                    loading: t.nav_loading,
+                    active: i == state.active_tab,
+                    closable: n > 1,
+                    group,
+                };
+                let id = egui::Id::new(("tab", &t.tab_id));
+                tab_item(ui, &theme, &view, tab_size, id)
+            };
+
+            // Grouped tabs, each group led by its name
+            'groups: for (gid, gname, gcolor, gcollapsed) in &group_snap {
                 let [r, gc, b] = *gcolor;
                 let col = egui::Color32::from_rgb(r, gc, b);
-                let arrow = if *gcollapsed { "⏵" } else { "⏷" };
-                let lbl = egui::RichText::new(format!("{arrow} {gname}"))
-                    .color(col)
-                    .small();
+                let caret = if *gcollapsed {
+                    icon::CARET_RIGHT
+                } else {
+                    icon::CARET_DOWN
+                };
                 let resp = ui
-                    .small_button(lbl)
+                    .add(egui::Button::new(
+                        egui::RichText::new(format!("{caret} {gname}")).color(col),
+                    ))
                     .on_hover_text("Click to collapse or expand; right-click for more");
                 if resp.clicked() {
                     toggle_group = Some(*gid);
@@ -48,75 +98,47 @@ pub(crate) fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
                         .map(|(i, _)| i)
                         .collect();
                     for i in indices {
-                        ensure_favicon_texture(ctx, &mut state.tabs[i]);
-                        if let Some(tex) = &state.tabs[i].favicon_texture {
-                            ui.image((tex.id(), egui::vec2(14.0, 14.0)));
-                        }
-                        let title = state.tabs[i]
-                            .title_short()
-                            .chars()
-                            .take(16)
-                            .collect::<String>();
-                        let label = if state.tabs[i].nav_loading {
-                            format!("⏳ {title}")
-                        } else {
-                            title
-                        };
-                        let resp = ui.selectable_label(i == state.active_tab, &label);
-                        if resp.clicked() {
+                        let clicks = draw_tab(ui, state, i, Some(col));
+                        if clicks.activate {
                             activate_idx = Some(i);
                         }
-                        if resp.secondary_clicked() {
+                        if clicks.menu {
                             open_menu = Some(StripMenu::Tab(state.tabs[i].tab_id.clone()));
                         }
-                        if n > 1 && ui.small_button("⊗").clicked() {
+                        if clicks.close {
                             close_idx = Some(i);
-                            break;
+                            break 'groups;
                         }
                     }
                 }
-                ui.separator();
+                ui.add_space(6.0);
             }
 
             // Ungrouped tabs
-            let ungrouped: Vec<usize> = state
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.group_id.is_none())
-                .map(|(i, _)| i)
-                .collect();
-            for i in ungrouped {
-                ensure_favicon_texture(ctx, &mut state.tabs[i]);
-                if let Some(tex) = &state.tabs[i].favicon_texture {
-                    ui.image((tex.id(), egui::vec2(14.0, 14.0)));
-                }
-                let title = state.tabs[i]
-                    .title_short()
-                    .chars()
-                    .take(20)
-                    .collect::<String>();
-                let label = if state.tabs[i].nav_loading {
-                    format!("⏳ {title}")
-                } else {
-                    title
-                };
-                let resp = ui
-                    .selectable_label(i == state.active_tab, &label)
-                    .on_hover_text("Right-click to move to a group");
-                if resp.clicked() {
-                    activate_idx = Some(i);
-                }
-                if resp.secondary_clicked() {
-                    open_menu = Some(StripMenu::Tab(state.tabs[i].tab_id.clone()));
-                }
-                if n > 1 && ui.small_button("⊗").clicked() {
-                    close_idx = Some(i);
-                    break;
+            if close_idx.is_none() {
+                let ungrouped: Vec<usize> = state
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.group_id.is_none())
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in ungrouped {
+                    let clicks = draw_tab(ui, state, i, None);
+                    if clicks.activate {
+                        activate_idx = Some(i);
+                    }
+                    if clicks.menu {
+                        open_menu = Some(StripMenu::Tab(state.tabs[i].tab_id.clone()));
+                    }
+                    if clicks.close {
+                        close_idx = Some(i);
+                        break;
+                    }
                 }
             }
 
-            if ui.small_button("+").clicked() {
+            if icon_button(ui, &theme, icon::PLUS, "New tab", "New tab  (Ctrl+T)", true).clicked() {
                 state.new_tab(None);
             }
 
@@ -131,7 +153,7 @@ pub(crate) fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
                 let resp = ui.add(
                     egui::TextEdit::singleline(name)
                         .hint_text("Group name…")
-                        .desired_width(100.0),
+                        .desired_width(120.0),
                 );
                 resp.request_focus();
                 let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -149,10 +171,15 @@ pub(crate) fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
                     state.group_input = None;
                     state.group_input_tab = None;
                 }
-            } else if ui
-                .small_button("⊞")
-                .on_hover_text("Add current tab to a new group  (Ctrl+Shift+G)")
-                .clicked()
+            } else if icon_button(
+                ui,
+                &theme,
+                icon::STACK,
+                "New group",
+                "Put this tab in a new group  (Ctrl+Shift+G)",
+                true,
+            )
+            .clicked()
             {
                 state.group_input = Some(String::new());
             }

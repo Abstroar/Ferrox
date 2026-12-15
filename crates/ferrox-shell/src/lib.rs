@@ -31,7 +31,7 @@ mod engine;
 mod events;
 mod pages;
 mod sites;
-use chrome::{draw_chrome, Component, Layout};
+use chrome::{draw_chrome, Component, Layout, Theme};
 use pages::PagesState;
 mod mcp;
 
@@ -1773,6 +1773,8 @@ struct BrowserState {
     window: Arc<winit::window::Window>,
     /// Where each part of the chrome goes; the page gets what is left.
     layout: Layout,
+    /// The chrome's look this frame, from the profile's `[theme]`.
+    theme: Theme,
     /// Development commands that passed the tool policy, for the window to
     /// answer: they act on the chrome, which only the window can reach.
     #[cfg(feature = "dev-tools")]
@@ -1919,7 +1921,8 @@ impl BrowserState {
         let mut engine: Box<dyn Engine> =
             Box::new(engine::WebView2::new(data_dir, download_dir, download_tx));
 
-        let layout = Layout::default();
+        let layout = Layout::from_ui(&profile.ui);
+        let theme = Theme::from_config(&profile.theme);
         let size = window.inner_size().to_logical::<u32>(window.scale_factor());
         // The first tab, with nothing open beside or below it yet.
         let bounds = layout.page_rect(size.width, size.height, |c| {
@@ -1940,6 +1943,7 @@ impl BrowserState {
             engine,
             window,
             layout,
+            theme,
             #[cfg(feature = "dev-tools")]
             dev_queue: Vec::new(),
             tabs: vec![initial_tab],
@@ -4028,6 +4032,12 @@ impl Ui {
             st.restore_session();
             st.open_startup_page();
         }
+        // The profile's font; the picker, before there is one, gets the default.
+        let theme_cfg = browser_state
+            .as_ref()
+            .map(|st| st.profile.theme.clone())
+            .unwrap_or_default();
+        egui_ctx.set_fonts(chrome::fonts(&theme_cfg));
         let picker = startup.picker_profiles.map(|profiles| ProfilePickerState {
             profiles,
             new_name: String::new(),
@@ -4269,6 +4279,7 @@ impl ApplicationHandler for App {
                     {
                         Ok(mut bs) => {
                             window.set_title(&format!("ferrox — {}", bs.profile.name));
+                            egui_ctx.set_fonts(chrome::fonts(&bs.profile.theme));
                             bs.restore_session();
                             bs.open_startup_page();
                             *browser_state = Some(bs);

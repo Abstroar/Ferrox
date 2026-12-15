@@ -43,7 +43,11 @@ pub(crate) fn draw_approval_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
                     {
                         decision = Some(approval::Decision::Session);
                     }
-                    if ui.button("Allow").clicked() {
+                    // The answer most often wanted, set apart from the others.
+                    let allow =
+                        egui::Button::new(egui::RichText::new("Allow").color(egui::Color32::WHITE))
+                            .fill(state.theme.accent);
+                    if ui.add(allow).clicked() {
                         decision = Some(approval::Decision::Once);
                     }
                     let queued = if more > 0 {
@@ -196,8 +200,12 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
     let Some(panel) = state.layout.panel(Component::Status, "statusbar") else {
         return;
     };
-    panel.show_inside(ui, |ui| {
-        ui.horizontal(|ui| {
+    let theme = state.theme.clone();
+    let frame = egui::Frame::new()
+        .fill(theme.bg)
+        .inner_margin(egui::Margin::symmetric(10, 0));
+    panel.frame(frame).show_inside(ui, |ui| {
+        ui.horizontal_centered(|ui| {
             // A storage failure takes the bar until dismissed: nothing else
             // tells the user their history or bookmarks are not being saved.
             if let Some(error) = state.storage.error.clone() {
@@ -221,11 +229,8 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
                 Some(page) => page.url(),
                 None => tab.current_url.as_str(),
             };
-            if url.is_empty() {
-                ui.label("Ready");
-            } else {
-                ui.label(url);
-            }
+            let text = if url.is_empty() { "Ready" } else { url };
+            ui.label(egui::RichText::new(text).small().color(theme.weak));
         });
     });
 }
