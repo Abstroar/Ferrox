@@ -11,8 +11,8 @@
 //!         → oneshot response → write_message() → stdout
 
 use ferrox_api::{
-    BrowserCommand, BrowserResponse, CaptureOptions, CommandSender, ElementTarget, ImageFormat,
-    PageSnapshot, ScrollDirection, TextScope, WaitCondition,
+    BrowserCommand, BrowserResponse, CaptureOptions, CommandSender, ElementTarget, EventKind,
+    EventQuery, ImageFormat, PageSnapshot, ScrollDirection, TextScope, WaitCondition,
 };
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -154,6 +154,14 @@ where
         }
     });
 
+    // Resources the client subscribed to, each with the framing to notify in.
+    let subscribed: Subscriptions = Default::default();
+    let notifier = tokio::spawn(notify_changes(
+        sender.event_marks(),
+        subscribed.clone(),
+        reply_tx.clone(),
+    ));
+
     // Requests in flight, by their JSON-RPC id as text, for cancellation.
     let mut running: std::collections::HashMap<String, tokio::task::AbortHandle> =
         std::collections::HashMap::new();
@@ -181,6 +189,10 @@ where
             }
             continue;
         }
+        if let Some(reply) = subscription(&msg, framing, &subscribed) {
+            let _ = reply_tx.send((reply, framing));
+            continue;
+        }
         let id = msg.get("id").filter(|v| !v.is_null()).map(Value::to_string);
         let (sender, replies) = (sender.clone(), reply_tx.clone());
         let task = tokio::spawn(async move {
@@ -194,6 +206,91 @@ where
     }
     for (_, task) in running.drain() {
         task.abort();
+    }
+    notifier.abort();
+}
+
+// ── Subscriptions ─────────────────────────────────────────────────────────────
+
+/// The resources a client may subscribe to: each changes as the browser's
+/// event log grows.
+const SUBSCRIBABLE: [&str; 2] = ["browser://events", "browser://tabs"];
+
+/// How long the notifier waits after a change before telling the client, so
+/// a burst — a page load is three or four events — is one notification.
+const NOTIFY_COALESCE: Duration = Duration::from_millis(200);
+
+type Subscriptions = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Framing>>>;
+
+/// Answer `resources/subscribe` and `resources/unsubscribe`; `None` for any
+/// other message. Handled in the read loop rather than a task, because the
+/// subscription must be in place before the next message is read.
+fn subscription(msg: &Value, framing: Framing, subscribed: &Subscriptions) -> Option<Value> {
+    let subscribe = match msg["method"].as_str()? {
+        "resources/subscribe" => true,
+        "resources/unsubscribe" => false,
+        _ => return None,
+    };
+    let id = msg.get("id").filter(|v| !v.is_null())?.clone();
+    let uri = msg["params"]["uri"].as_str().unwrap_or_default();
+    if !SUBSCRIBABLE.contains(&uri) {
+        return Some(json!({ "jsonrpc": "2.0", "id": id, "error": {
+            "code": -32602,
+            "message": format!(
+                "{uri:?} cannot be subscribed to; these can: {}",
+                SUBSCRIBABLE.join(", ")
+            )
+        }}));
+    }
+    if let Ok(mut subs) = subscribed.lock() {
+        if subscribe {
+            subs.insert(uri.to_string(), framing);
+        } else {
+            subs.remove(uri);
+        }
+    }
+    tracing::info!(
+        "MCP: {} {uri}",
+        if subscribe {
+            "subscribed to"
+        } else {
+            "unsubscribed from"
+        }
+    );
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+}
+
+/// Tell the client when a resource it subscribed to has changed, until the
+/// browser goes away. The client then reads it again; a notification carries
+/// no content.
+async fn notify_changes(
+    mut marks: tokio::sync::watch::Receiver<ferrox_api::EventMark>,
+    subscribed: Subscriptions,
+    out: tokio::sync::mpsc::UnboundedSender<(Value, Framing)>,
+) {
+    let mut last = *marks.borrow_and_update();
+    while marks.changed().await.is_ok() {
+        tokio::time::sleep(NOTIFY_COALESCE).await;
+        let mark = *marks.borrow_and_update();
+        let subs = match subscribed.lock() {
+            Ok(subs) => subs.clone(),
+            Err(_) => return,
+        };
+        let changed = [
+            ("browser://events", mark.latest != last.latest),
+            ("browser://tabs", mark.tabs != last.tabs),
+        ];
+        for (uri, moved) in changed {
+            if let (true, Some(framing)) = (moved, subs.get(uri)) {
+                let note = json!({ "jsonrpc": "2.0",
+                    "method": "notifications/resources/updated",
+                    "params": { "uri": uri } });
+                if out.send((note, *framing)).is_err() {
+                    return;
+                }
+            }
+        }
+        last = mark;
     }
 }
 
@@ -323,7 +420,7 @@ fn initialize() -> Value {
         "protocolVersion": "2024-11-05",
         "capabilities": {
             "tools":     {},
-            "resources": { "subscribe": false }
+            "resources": { "subscribe": true }
         },
         "serverInfo": { "name": "ferrox", "version": "0.1.0" }
     })
@@ -693,6 +790,43 @@ fn catalogue() -> Value {
                 }
             }})
         ),
+        t(
+            "browser_events",
+            "What has happened in the browser, so you need not poll: tabs opened, \
+           closed and switched to (by you, the user, or a page), loads started and \
+           finished (with failures and their reason), same-page URL changes, and \
+           downloads started and finished. Events are numbered; pass the reply's \
+           `next` back as since to get only newer ones. With wait_ms, holds until \
+           a matching event happens (at most 30000 ms) and replies with none if \
+           nothing did - e.g. after a click, wait for navigation_finished, or for \
+           download_finished after starting a download. Without since, returns the \
+           most recent events, or with wait_ms, only ones from now on.",
+            json!({ "type": "object", "properties": {
+                "since": {
+                    "type": "integer",
+                    "description": "Only events numbered after this: the `next` of \
+                                    your last call."
+                },
+                "types": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": EventKind::NAMES },
+                    "description": "Only these kinds of event (default all)."
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Only this tab's events. Downloads belong to no tab."
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "description": "If nothing matches yet, wait this long for \
+                                    something that does (default 0, at most 30000)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Most events returned, newest kept (default 50)."
+                }
+            }})
+        ),
     ])
 }
 
@@ -897,6 +1031,7 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
             values: option_values(args)?,
         },
         "browser_wait_for" => wait_command(args)?,
+        "browser_events" => events_command(args)?,
         "browser_press_key" => BrowserCommand::PressKey {
             target: optional_target(args)?,
             key: match args["key"].as_str() {
@@ -928,6 +1063,44 @@ fn element_target(args: &Value) -> Result<ElementTarget, (i64, String)> {
             "missing ref (from browser_snapshot) or selector".into(),
         )),
     }
+}
+
+/// Read `browser_events`' arguments. An unknown event type is rejected: a
+/// misspelt filter would otherwise wait the whole time for nothing.
+fn events_command(args: &Value) -> Result<BrowserCommand, (i64, String)> {
+    let mut types = Vec::new();
+    if let Some(list) = args.get("types").filter(|v| !v.is_null()) {
+        let list = list
+            .as_array()
+            .ok_or_else(|| (-32602i64, "types must be a list of event types".to_string()))?;
+        for t in list {
+            match t.as_str() {
+                Some(name) if EventKind::NAMES.contains(&name) => types.push(name.to_string()),
+                _ => {
+                    return Err((
+                        -32602,
+                        format!(
+                            "unknown event type {t}; known: {}",
+                            EventKind::NAMES.join(", ")
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+    let millis = |key: &str| args[key].as_f64().unwrap_or(0.0) / 1000.0;
+    Ok(BrowserCommand::Events {
+        query: EventQuery {
+            since: args["since"].as_u64(),
+            types,
+            tab_id: args["tab_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            limit: args["limit"].as_u64().map_or(0, |n| n as usize),
+            wait: crate::events::wait_from_secs(millis("wait_ms")),
+        },
+    })
 }
 
 /// Read `browser_wait_for`'s arguments. An element, text, or neither (settle);
@@ -1063,6 +1236,7 @@ fn response_text(resp: BrowserResponse) -> String {
         BrowserResponse::JsResult(v) => v.to_string(),
         BrowserResponse::Snapshot(s) => s.render(),
         BrowserResponse::Action(a) => a.render(),
+        BrowserResponse::Events(b) => serde_json::to_string(&b).unwrap_or_default(),
         // Only reached where a text block is structurally required — a resource
         // read, which serves JSON. `content_block` handles the tool path and
         // keeps the pixels; here, saying what was dropped beats emitting a
@@ -1080,13 +1254,14 @@ fn response_text(resp: BrowserResponse) -> String {
 /// The resources, less any that read through a tool the profile does not
 /// allow. Reading one is the same command as the tool, and is refused the same.
 fn resources_list(policy: &ToolPolicy) -> Value {
-    let needs: [(&str, &[&str]); 3] = [
+    let needs: [(&str, &[&str]); 4] = [
         (
             "browser://current-page",
             &["browser_get_url", "browser_get_page_text"],
         ),
         ("browser://tabs", &["browser_list_tabs"]),
         ("browser://bookmarks", &["browser_get_bookmarks"]),
+        ("browser://events", &["browser_events"]),
     ];
     let mut all = all_resources();
     if let Some(list) = all["resources"].as_array_mut() {
@@ -1112,6 +1287,10 @@ fn all_resources() -> Value {
         { "uri": "browser://bookmarks",  "name": "Bookmarks",
           "description": "All saved bookmarks",
           "mimeType": "application/json" },
+        { "uri": "browser://events",     "name": "Browser Events",
+          "description": "The 50 most recent browser events: tabs, loads, downloads. \
+                          Subscribe to be told when there are new ones.",
+          "mimeType": "application/json" },
     ]})
 }
 
@@ -1134,6 +1313,15 @@ async fn resources_read(params: &Value, sender: &CommandSender) -> Result<Value,
         }
         "browser://tabs" => send_text(sender, BrowserCommand::ListTabs).await?,
         "browser://bookmarks" => send_text(sender, BrowserCommand::GetBookmarks).await?,
+        "browser://events" => {
+            send_text(
+                sender,
+                BrowserCommand::Events {
+                    query: EventQuery::default(),
+                },
+            )
+            .await?
+        }
         _ => return Err((-32002, format!("unknown resource: {uri}"))),
     };
 
@@ -1824,7 +2012,7 @@ mod tests {
             listed(&tools_list(&p), "tools", "name").len(),
             catalogue().as_array().unwrap().len()
         );
-        assert_eq!(listed(&resources_list(&p), "resources", "uri").len(), 3);
+        assert_eq!(listed(&resources_list(&p), "resources", "uri").len(), 4);
     }
 
     #[test]
@@ -1966,5 +2154,70 @@ mod tests {
             more.is_err(),
             "no reply for the cancelled request: {more:?}"
         );
+    }
+    #[test]
+    fn an_events_read_parses_its_filters_and_rejects_unknown_types() {
+        let cmd = parse_command(
+            "browser_events",
+            &json!({ "since": 4, "types": ["tab_closed"], "tab_id": "tab-2",
+                     "wait_ms": 90000, "limit": 3 }),
+        )
+        .unwrap();
+        let BrowserCommand::Events { query } = cmd else {
+            panic!("expected an events read, got {cmd:?}");
+        };
+        assert_eq!(query.since, Some(4));
+        assert_eq!(query.types, ["tab_closed"]);
+        assert_eq!(query.tab_id.as_deref(), Some("tab-2"));
+        assert_eq!(query.limit, 3);
+        assert_eq!(query.wait, EventQuery::MAX_WAIT, "clamped");
+
+        let err =
+            parse_command("browser_events", &json!({ "types": ["page_loaded"] })).unwrap_err();
+        assert!(err.1.contains("navigation_finished"), "{}", err.1);
+    }
+
+    #[tokio::test]
+    async fn a_subscribed_client_is_told_when_events_arrive() {
+        policy_for_tests();
+        let (sender, rx) = ferrox_api::command_bus();
+        let (mut client, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        tokio::spawn(serve_on(server_in, server_out, sender));
+        let mut lines = BufReader::new(client_out).lines();
+
+        let request = |id: u64, method: &str, uri: &str| {
+            json!({ "jsonrpc": "2.0", "id": id, "method": method,
+                    "params": { "uri": uri } })
+            .to_string()
+                + "\n"
+        };
+        client
+            .write_all(request(1, "resources/subscribe", "browser://nope").as_bytes())
+            .await
+            .unwrap();
+        assert!(next_reply(&mut lines).await["error"].is_object());
+        client
+            .write_all(request(2, "resources/subscribe", "browser://events").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(next_reply(&mut lines).await["id"], 2);
+
+        // An event that does not change the tab list: only events is told.
+        rx.publish_events(ferrox_api::EventMark { latest: 1, tabs: 0 });
+        let note = next_reply(&mut lines).await;
+        assert_eq!(note["method"], "notifications/resources/updated");
+        assert_eq!(note["params"]["uri"], "browser://events");
+        assert!(note.get("id").is_none());
+
+        client
+            .write_all(request(3, "resources/unsubscribe", "browser://events").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(next_reply(&mut lines).await["id"], 3);
+        rx.publish_events(ferrox_api::EventMark { latest: 2, tabs: 2 });
+        let more =
+            tokio::time::timeout(std::time::Duration::from_millis(500), lines.next_line()).await;
+        assert!(more.is_err(), "nothing after unsubscribing: {more:?}");
     }
 }

@@ -22,6 +22,7 @@ That is the entire public API. It returns when the window closes.
 - Owns `BrowserState`, the whole of a browsing session
 - Hosts the MCP server thread and applies its commands (`mcp.rs`)
 - Records every MCP command in the profile's audit log and shows it (`audit.rs`)
+- Keeps a numbered log of tab, load and download events for `browser_events` (`events.rs`)
 - Captures the page through WebView2's own API, and sizes the result to fit a
   pixel budget (`capture.rs`)
 
@@ -308,11 +309,41 @@ id, and both are completed from `poll()`. Results are routed by id, never by
 arrival order — see
 [llm-integration.md](../llm-integration.md#how-a-command-actually-reaches-the-page).
 
+`resources/subscribe` and `unsubscribe` are answered in the read loop itself
+(`subscription`), so a subscription is in place before the next message is
+read. A notifier task (`notify_changes`) watches the bus's `EventMark` and
+sends `notifications/resources/updated` for subscribed resources, after
+200 ms so a burst of events is one notification.
+
 The bus was deliberately created **inside** the shell rather than in `main.rs`,
 so nothing outside this crate knows MCP exists.
 
 See [llm-integration.md](../llm-integration.md) for the protocol and the
 JS-injection completion path.
+
+## Event log
+
+`events.rs` holds `EventLog`: the last 1000 `BrowserEvent`s, numbered from 1,
+and the `browser_events` reads waiting for one. `BrowserState::poll` feeds it:
+
+- **Tabs** — `record_tab_changes` compares the tab ids, the active tab and each
+  tab's browser page with what it saw last, and records `tab_opened`,
+  `tab_closed`, `tab_activated` and `url_changed`. It runs at the start of
+  `poll`, so a tab is opened before its first load, and before an `Events`
+  command is answered, so a read sees what the command before it did.
+- **Loads** — `TabState::poll` and `settle_abort` push `navigation_started`,
+  `navigation_finished` and same-document `url_changed` into the tab's
+  `notices`, which `BrowserState::poll` records with the tab's id. A
+  superseded load records nothing; an aborted one is recorded once
+  `settle_abort` decides it.
+- **Downloads** — `poll_downloads` records `download_started` and
+  `download_finished`.
+
+`EventLog::start` answers a read at once when there is something to return or
+it will not wait, and otherwise holds it; `EventLog::poll` answers held reads
+when a matching event arrives or their time is up. After each pass,
+`about_to_wait` publishes `EventLog::mark()` through
+`CommandReceiver::publish_events` for the MCP notifier.
 
 ## Screenshot capture
 

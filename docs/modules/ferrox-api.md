@@ -98,11 +98,21 @@ cannot end itself early and impersonate another element.
 exactly its snapshot form — then each note on its own line. A refused action is
 not an `ActionReport`; it is `BrowserResponse::Error` with the page's reason.
 
+### Event types
+
+`BrowserEvent { seq, at_ms, tab_id, kind }` is one entry in the browser's event
+log; `EventKind` is what happened, serialised with its name in a `type` field
+(`tab_opened`, `navigation_finished`, `download_finished`…). `EventKind::NAMES`
+lists every name, and `changes_tabs` says which change the tab list.
+`EventQuery` is a `browser_events` read — `since`, `types`, `tab_id`, `limit`,
+`wait`, with `matches` for the filter — and `EventBatch` its answer, with
+`next` and `missed`. `EventMark { latest, tabs }` is how far the log has got.
+
 ### `BrowserResponse`
 
 `Ok`, `Url`, `Text`, `Html`, `Tabs`, `TabId`, `JsResult(serde_json::Value)`,
 `History`, `Bookmarks`, `Image(CapturedImage)`, `Snapshot(PageSnapshot)`, `Action(ActionReport)`,
-`Error(String)`.
+`Events(EventBatch)`, `Error(String)`.
 
 `Image` carries **raw encoded bytes**, not base64. The MCP layer encodes at the
 transport boundary, so nothing inside the browser holds the inflated copy.
@@ -126,6 +136,7 @@ queue.
 // MCP thread — send and await the reply
 impl CommandSender {
     pub async fn send(&self, cmd: BrowserCommand) -> Result<BrowserResponse, String>;
+    pub fn event_marks(&self) -> watch::Receiver<EventMark>;
 }
 
 // Event loop — never blocks
@@ -133,8 +144,15 @@ impl CommandReceiver {
     pub fn try_recv(&mut self) -> Option<CommandRequest>;
     pub fn is_closed(&self) -> bool;
     pub async fn recv(&mut self) -> Option<CommandRequest>;
+    pub fn publish_events(&self, mark: EventMark);
 }
 ```
+
+Beside the commands, the bus carries a `watch` channel the other way: the
+browser publishes its event log's `EventMark` and the MCP server watches it to
+notify subscribed clients. It is a value, not a queue — only the latest mark
+matters — and `publish_events` wakes the watcher only when the mark moved, so
+the event loop can call it every tick.
 
 `try_recv` is what the event loop uses. `is_closed` is true once every
 `CommandSender` is dropped — the MCP server has stopped — and is how the event
@@ -147,11 +165,11 @@ the model as MCP errors.
 
 ## Testing
 
-35 tests, all offline, covering send/receive round trips per command shape,
+39 tests, all offline, covering send/receive round trips per command shape,
 `Send + Clone` bounds on the sender, serde round trips for every data type, the
 sender-after-receiver-drop error path, every wording `CapturedImage::describe`
 can produce, snapshot parsing and rendering — including a name that tries to
-smuggle in a quote — and action-report rendering.
+smuggle in a quote — action-report rendering, event serialisation and filtering, and the event mark.
 
 This is the coverage model the rest of the workspace should follow: the crate has
 no I/O, so everything about it is testable, and it is.

@@ -24,6 +24,7 @@
 mod audit;
 mod capture;
 mod engine;
+mod events;
 mod pages;
 use pages::PagesState;
 mod mcp;
@@ -31,8 +32,8 @@ mod mcp;
 use anyhow::Result;
 use engine::{Bounds, DownloadEvent, DownloadOutcome, Engine, PageView};
 use ferrox_api::{
-    BrowserCommand, BrowserResponse, CaptureOptions, CaptureScope, CommandReceiver, ElementTarget,
-    TextScope, WaitCondition,
+    BrowserCommand, BrowserResponse, CaptureOptions, CaptureScope, CommandReceiver, DownloadResult,
+    ElementTarget, EventKind, NavOutcome, TextScope, WaitCondition,
 };
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -1253,6 +1254,9 @@ struct TabState {
     /// A browser page showing instead of the web page, whose view is hidden
     /// meanwhile. The web page underneath is kept: Back returns to it.
     internal: Option<InternalPage>,
+    /// Events for the event log, collected by `poll` and taken by
+    /// `BrowserState::poll`, which knows the tab's id is still current.
+    notices: Vec<EventKind>,
     focus_address_bar: bool,
     group_id: Option<usize>,
     tab_id: String,
@@ -1306,6 +1310,7 @@ impl TabState {
             nav_waiters: Vec::new(),
             aborted: None,
             internal: None,
+            notices: Vec::new(),
             focus_address_bar: false,
             group_id: None,
             tab_id,
@@ -1431,6 +1436,15 @@ impl TabState {
         let Some((_, url)) = self.aborted.take() else {
             return;
         };
+        self.notices.push(EventKind::NavigationFinished {
+            url: url.clone(),
+            outcome: if became_download {
+                NavOutcome::Download
+            } else {
+                NavOutcome::Failed
+            },
+            error: (!became_download).then(|| ABORTED_REASON.to_string()),
+        });
         let error = (!became_download).then(|| {
             tracing::info!("load failed: {url}: {ABORTED_REASON}");
             self.load_error = Some(ABORTED_REASON.to_string());
@@ -1488,6 +1502,8 @@ impl TabState {
                     for w in &mut self.nav_waiters {
                         w.started = true;
                     }
+                    self.notices
+                        .push(EventKind::NavigationStarted { url: url.clone() });
                     if self.internal.is_none() {
                         self.url_input = url;
                     }
@@ -1512,6 +1528,8 @@ impl TabState {
                     // move is a visit too — an SPA's pages are all this — so it is
                     // recorded here, with the title the page has now.
                     if same_document && moved {
+                        self.notices
+                            .push(EventKind::UrlChanged { url: url.clone() });
                         if let Some(s) = store {
                             if records_history(&url) {
                                 let title =
@@ -1553,6 +1571,17 @@ impl TabState {
                     // The page it was on is still showing, and was already
                     // recorded when it loaded.
                     let downloaded = outcome == LoadOutcome::Download;
+                    self.notices.push(EventKind::NavigationFinished {
+                        url: url.clone(),
+                        outcome: if downloaded {
+                            NavOutcome::Download
+                        } else if self.load_error.is_some() {
+                            NavOutcome::Failed
+                        } else {
+                            NavOutcome::Loaded
+                        },
+                        error: self.load_error.clone(),
+                    });
                     let reply = || match &self.load_error {
                         Some(why) => BrowserResponse::Error(format!("could not load {url}: {why}")),
                         None => BrowserResponse::Ok,
@@ -1778,6 +1807,15 @@ struct BrowserState {
     storage: StorageHealth,
     /// Every MCP command, recorded before it runs and finished when answered.
     audit: audit::AuditLog,
+    /// What happened, for `browser_events` and `browser://events`.
+    events: events::EventLog,
+    /// The tabs, by id, and the active one — as the event log last saw them,
+    /// so `poll` can record what was opened, closed and switched to, however
+    /// it happened.
+    seen_tabs: Vec<String>,
+    seen_active: Option<String>,
+    /// Which tabs were on which browser page, likewise.
+    seen_internal: Vec<(String, Option<InternalPage>)>,
     /// Which MCP tools this profile allows, from `[mcp]` in its config.
     tool_policy: mcp::ToolPolicy,
     /// A problem with `[mcp]`, shown in the status bar until dismissed.
@@ -1909,6 +1947,10 @@ impl BrowserState {
             bookmarks_dirty: true,
             storage,
             audit,
+            events: events::EventLog::default(),
+            seen_tabs: Vec::new(),
+            seen_active: None,
+            seen_internal: Vec::new(),
             policy_notice: tool_policy.error.clone(),
             keeps_session,
             downloads: Vec::new(),
@@ -2093,6 +2135,61 @@ impl BrowserState {
         }
     }
 
+    /// Record tabs opened, closed and switched to, and browser pages shown and
+    /// left, by comparing with what the log saw last. Comparing rather than
+    /// recording at each call site catches every way it can happen — the tab
+    /// strip, a shortcut, a command, a page opening a window.
+    fn record_tab_changes(&mut self) {
+        let ids: Vec<String> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
+        for gone in self.seen_tabs.iter().filter(|id| !ids.contains(id)) {
+            self.events.record(Some(gone.clone()), EventKind::TabClosed);
+        }
+        for tab in self
+            .tabs
+            .iter()
+            .filter(|t| !self.seen_tabs.contains(&t.tab_id))
+        {
+            let url = if tab.url_input.is_empty() {
+                tab.live_url()
+            } else {
+                tab.url_input.clone()
+            };
+            self.events
+                .record(Some(tab.tab_id.clone()), EventKind::TabOpened { url });
+        }
+        let active = self.tabs.get(self.active_tab).map(|t| t.tab_id.clone());
+        if active != self.seen_active {
+            if let Some(id) = &active {
+                self.events
+                    .record(Some(id.clone()), EventKind::TabActivated);
+            }
+        }
+        let internal: Vec<(String, Option<InternalPage>)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.tab_id.clone(), t.internal))
+            .collect();
+        for (tab, (id, page)) in self.tabs.iter().zip(&internal) {
+            let before = self
+                .seen_internal
+                .iter()
+                .find(|(seen, _)| seen == id)
+                .map(|(_, p)| *p);
+            // A new tab's first page is said by its `tab_opened`.
+            if before.is_some_and(|b| b != *page) {
+                self.events.record(
+                    Some(id.clone()),
+                    EventKind::UrlChanged {
+                        url: tab.live_url(),
+                    },
+                );
+            }
+        }
+        self.seen_tabs = ids;
+        self.seen_active = active;
+        self.seen_internal = internal;
+    }
+
     /// Apply what the engine said about downloads. A new one opens the shelf.
     fn poll_downloads(&mut self) -> bool {
         let mut changed = false;
@@ -2106,6 +2203,14 @@ impl BrowserState {
                     total,
                 } => {
                     tracing::info!("download {id} started: {url} -> {}", path.display());
+                    self.events.record(
+                        None,
+                        EventKind::DownloadStarted {
+                            id,
+                            url: url.clone(),
+                            path: path.display().to_string(),
+                        },
+                    );
                     // An aborted navigation waiting on this was this download.
                     for tab in &mut self.tabs {
                         tab.settle_abort(true);
@@ -2134,6 +2239,24 @@ impl BrowserState {
                 }
                 DownloadEvent::Finished { id, path, outcome } => {
                     tracing::info!("download {id} finished: {outcome:?}");
+                    let shown = match self.downloads.iter().find(|d| d.id == id) {
+                        Some(d) if path.as_os_str().is_empty() => d.path.display().to_string(),
+                        _ => path.display().to_string(),
+                    };
+                    let (result, error) = match &outcome {
+                        DownloadOutcome::Completed => (DownloadResult::Completed, None),
+                        DownloadOutcome::Cancelled => (DownloadResult::Cancelled, None),
+                        DownloadOutcome::Failed(why) => (DownloadResult::Failed, Some(why.clone())),
+                    };
+                    self.events.record(
+                        None,
+                        EventKind::DownloadFinished {
+                            id,
+                            path: shown,
+                            outcome: result,
+                            error,
+                        },
+                    );
                     if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
                         if !path.as_os_str().is_empty() {
                             d.path = path;
@@ -2198,6 +2321,8 @@ impl BrowserState {
     /// the event loop, whether or not it repaints, so a result never waits on
     /// a redraw. Returns whether anything the chrome shows may have changed.
     fn poll(&mut self) -> bool {
+        // Before the tabs' own events, so a tab is opened before it loads.
+        self.record_tab_changes();
         let store = &self.store;
         let rt = &self.rt;
         let proxy = self.profile.network.proxy.as_deref();
@@ -2207,6 +2332,12 @@ impl BrowserState {
             changed |= tab.poll(rt, store, proxy, model, &mut self.storage);
         }
         changed |= self.poll_downloads();
+        for tab in &mut self.tabs {
+            for kind in tab.notices.drain(..) {
+                self.events.record(Some(tab.tab_id.clone()), kind);
+            }
+        }
+        self.events.poll(Instant::now());
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
         while let Ok((id, raw)) = self.mcp_js_result_rx.try_recv() {
@@ -2808,6 +2939,11 @@ impl BrowserState {
             }
             BrowserCommand::WaitFor { condition, timeout } => {
                 self.start_wait(&condition, timeout, tx);
+            }
+            BrowserCommand::Events { query } => {
+                // Whatever the previous commands changed is in the log first.
+                self.record_tab_changes();
+                self.events.start(query, tx);
             }
             BrowserCommand::PressKey { target, key } => {
                 let extra = serde_json::json!({ "key": key });
@@ -5150,6 +5286,9 @@ impl ApplicationHandler for App {
                 } else {
                     let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
                 }
+            }
+            if let Some(st) = browser_state.as_ref() {
+                rx.publish_events(st.events.mark());
             }
             // The MCP server stopped: its client went away. A browser started
             // with `--mcp` exists for that client, so it goes too, saving its

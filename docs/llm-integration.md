@@ -120,17 +120,19 @@ validation are ours to maintain.
 
 | Method | Handler | Notes |
 |---|---|---|
-| `initialize` | `initialize` | Advertises protocol `2024-11-05`, tools + resources |
-| `tools/list` | `tools_list` → `catalogue` | The 25-tool catalogue |
+| `initialize` | `initialize` | Advertises protocol `2024-11-05`, tools + resources with `subscribe` |
+| `tools/list` | `tools_list` → `catalogue` | The 26-tool catalogue |
 | `tools/call` | `tools_call` → `parse_command` | Maps tool name → `BrowserCommand` |
-| `resources/list` | `resources_list` | Three `browser://` resources |
+| `resources/list` | `resources_list` | Four `browser://` resources |
 | `resources/read` | `resources_read` | |
+| `resources/subscribe` / `unsubscribe` | `subscription` | `browser://events` and `browser://tabs` — see [Events](#events) |
 | `ping` | — | Returns `{}` |
 
 Notifications (messages with no `id`) are consumed and not answered, as the spec
-requires (`handle_message`).
+requires (`handle_message`). The server sends one kind of its own,
+`notifications/resources/updated`, to a client that subscribed.
 
-### The 25 tools
+### The 26 tools
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -159,6 +161,7 @@ requires (`handle_message`).
 | `browser_select` | `ref` or `selector`, `values` | `Selected in [e5] combobox "Country".` and what is now selected |
 | `browser_press_key` | `key`, `ref?` or `selector?` | `Pressed Enter on [e4] searchbox "Search".` and what the key did |
 | `browser_wait_for` | `ref`/`selector` or `text` or neither, `state?`, `quiet_ms?`, `timeout_ms?` | `After 1.1 s: "Receipt ready" is on the page.`, or a timeout error saying what was there instead — see [Waiting](#waiting) |
+| `browser_events` | `since?`, `types?`, `tab_id?`, `wait_ms?`, `limit?` | `{"events": [...], "next": N}`: tabs opened, closed and switched, loads started and finished, same-page URL changes, downloads — see [Events](#events) |
 
 `browser_execute_js` is the escape hatch — anything not covered above is one
 `evaluate_script` away. The element tools — snapshot, click, hover, type,
@@ -175,7 +178,7 @@ a counter that only increases. Ids are not reused within a run and
 do not survive a restart, so a model should call `browser_list_tabs` rather than
 assume an id it saw earlier is still valid.
 
-### The three resources
+### The four resources
 
 Resources let the model pull context without spending a tool call:
 
@@ -184,6 +187,7 @@ Resources let the model pull context without spending a tool call:
 | `browser://current-page` | `{"url": …, "text": …}` for the active tab |
 | `browser://tabs` | Every open tab |
 | `browser://bookmarks` | All bookmarks in the profile |
+| `browser://events` | The 50 most recent [events](#events); subscribable, as is `browser://tabs` |
 
 ### How a command actually reaches the page
 
@@ -347,8 +351,8 @@ is not 1:1 with the page — which it needs before measuring anything in it.
 
 Honest gaps, not planned features dressed up as limitations:
 
-- **No page-change notification.** MCP is strictly request/response here; the
-  model cannot subscribe to navigations or DOM mutations.
+- **No DOM-change events.** [Events](#events) cover tabs, loads and
+  downloads; a change inside a page is waited for with `browser_wait_for`.
 - **No file uploads, and no custom dropdowns in one call.** A file input
   cannot be filled from the page; a dropdown a page builds from `div`s is
   clicked open and then clicked, not selected.
@@ -514,6 +518,50 @@ it started in, and ends with an error if that tab is closed.
 Settling is measured by a `MutationObserver` the first probe installs in each
 document. Attribute changes count, so a page with a running animation or a
 ticking clock never settles; wait for an element or text there instead.
+
+## Events
+
+The browser keeps a numbered log of what happens in it, whoever caused it — the
+model, the user, or a page opening a window — so a model can be told rather
+than poll (`events.rs`):
+
+| `type` | Fields | When |
+|---|---|---|
+| `tab_opened` | `url` | A tab was opened |
+| `tab_closed` | — | A tab was closed |
+| `tab_activated` | — | A tab became the one showing, which page tools act on |
+| `navigation_started` | `url` | A new document began loading |
+| `navigation_finished` | `url`, `outcome` (`loaded` / `failed` / `download`), `error?` | A load ended; `download` when the address was a file |
+| `url_changed` | `url` | The URL changed without a new document (`#hash`, `pushState`), or the tab moved to or from a `ferrox://` page |
+| `download_started` | `id`, `url`, `path` | A download began |
+| `download_finished` | `id`, `path`, `outcome` (`completed` / `cancelled` / `failed`), `error?` | A download ended |
+
+Every event has `seq`, `at_ms` (Unix milliseconds) and, except downloads,
+`tab_id`. Tab changes are found by comparing the tab list with what the log saw
+last, so every way a tab can open, close or be switched to is covered.
+
+**Reading.** `browser_events` returns the events after `since`, oldest first,
+and `next` — the number to pass as `since` next time. With no `since` it returns
+the most recent ones. `types` and `tab_id` filter; an unknown type is rejected
+rather than waited on for nothing. At most `limit` (default 50) are returned,
+the newest kept; `missed` says how many after `since` were not returned — past
+the limit, or older than the 1000 the log holds.
+
+**Waiting.** With `wait_ms` (at most 30 s), a read that finds nothing holds
+until a matching event happens, and replies with none if the time runs out —
+an empty answer, not an error. With no `since`, it waits for the next thing
+from now on. Because requests run concurrently, a model can start a wait and
+act meanwhile: wait for `navigation_finished` and click, or for
+`download_finished` and click the download link.
+
+**Push.** A client that sends `resources/subscribe` for `browser://events` gets
+`notifications/resources/updated` when new events arrive, and for
+`browser://tabs` when one changes the tab list — bursts within 200 ms are one
+notification. MCP clients use this to re-read the resource; none puts a server
+notification in front of the model on its own, which is why the waiting read
+exists. The browser tells the MCP thread how far the log has got through a
+`watch` channel on the command bus (`EventMark`), not a command, so nothing is
+written to the audit log for it.
 
 ## Page text
 

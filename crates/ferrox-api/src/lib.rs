@@ -4,7 +4,7 @@
 //! Leaf crate: no ferrox dependencies.
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 // ── Data types ────────────────────────────────────────────────────────────────
 
@@ -504,6 +504,182 @@ impl WaitCondition {
     pub const MAX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 }
 
+// ── Events ────────────────────────────────────────────────────────────────────
+
+/// Something that happened in the browser, recorded so a model can learn of it
+/// without polling the page: `browser_events` reads them, and a client
+/// subscribed to `browser://events` is told when there are new ones.
+///
+/// Events are numbered in order from 1. A model passes the last number it saw
+/// back as `since` and gets only what came after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserEvent {
+    pub seq: u64,
+    /// When it happened, in milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// The tab it happened in; `None` for downloads, which belong to the
+    /// profile rather than a tab.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
+/// What happened. Serialised with its name in a `type` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    /// A tab was opened, by the user, the model, or a page.
+    TabOpened {
+        url: String,
+    },
+    TabClosed,
+    /// A tab became the one showing (and the one page tools act on).
+    TabActivated,
+    /// A new document began loading.
+    NavigationStarted {
+        url: String,
+    },
+    /// A load ended: `loaded`, `failed` (with `error`), or `download` when the
+    /// address turned out to be a file.
+    NavigationFinished {
+        url: String,
+        outcome: NavOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The URL changed without a new document — a `#hash` link or a
+    /// single-page app's router.
+    UrlChanged {
+        url: String,
+    },
+    DownloadStarted {
+        id: u64,
+        url: String,
+        path: String,
+    },
+    DownloadFinished {
+        id: u64,
+        path: String,
+        outcome: DownloadResult,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+impl EventKind {
+    /// The name in the `type` field, which `browser_events` filters on.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::TabOpened { .. } => "tab_opened",
+            Self::TabClosed => "tab_closed",
+            Self::TabActivated => "tab_activated",
+            Self::NavigationStarted { .. } => "navigation_started",
+            Self::NavigationFinished { .. } => "navigation_finished",
+            Self::UrlChanged { .. } => "url_changed",
+            Self::DownloadStarted { .. } => "download_started",
+            Self::DownloadFinished { .. } => "download_finished",
+        }
+    }
+
+    /// Every name, for validating a filter.
+    pub const NAMES: [&'static str; 8] = [
+        "tab_opened",
+        "tab_closed",
+        "tab_activated",
+        "navigation_started",
+        "navigation_finished",
+        "url_changed",
+        "download_started",
+        "download_finished",
+    ];
+
+    /// Whether it changes what `browser_list_tabs` would say.
+    pub fn changes_tabs(&self) -> bool {
+        matches!(
+            self,
+            Self::TabOpened { .. }
+                | Self::TabClosed
+                | Self::TabActivated
+                | Self::NavigationFinished { .. }
+                | Self::UrlChanged { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavOutcome {
+    Loaded,
+    Failed,
+    Download,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadResult {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Which events `browser_events` returns, and how long it waits for one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventQuery {
+    /// Only events numbered after this. `None`: the most recent `limit`, or,
+    /// when waiting, only ones that happen from now on.
+    pub since: Option<u64>,
+    /// Only these types; empty means all.
+    pub types: Vec<String>,
+    /// Only this tab's events (downloads have no tab and are left out).
+    pub tab_id: Option<String>,
+    /// Most events returned; the oldest are dropped past it.
+    pub limit: usize,
+    /// How long to wait for a matching event when there is none yet.
+    pub wait: std::time::Duration,
+}
+
+impl EventQuery {
+    pub const DEFAULT_LIMIT: usize = 50;
+    /// Longest wait, for the same reason as `WaitCondition::MAX_TIMEOUT`.
+    pub const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub fn matches(&self, event: &BrowserEvent) -> bool {
+        (self.types.is_empty() || self.types.iter().any(|t| t == event.kind.name()))
+            && self
+                .tab_id
+                .as_ref()
+                .is_none_or(|id| event.tab_id.as_ref() == Some(id))
+    }
+}
+
+/// The answer to `browser_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventBatch {
+    pub events: Vec<BrowserEvent>,
+    /// Pass this as `since` next time: the newest event number the browser
+    /// has, matching or not.
+    pub next: u64,
+    /// Events after `since` that were no longer held — too old, or past
+    /// `limit` — so the model knows it did not see everything.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub missed: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How far the event log has got, sent from the browser to the MCP server so
+/// it can tell subscribed clients there is something new.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EventMark {
+    /// The newest event's number.
+    pub latest: u64,
+    /// The newest event that changed the tab list.
+    pub tabs: u64,
+}
+
 // ── Command ───────────────────────────────────────────────────────────────────
 
 /// Every action an MCP tool can ask the browser to perform.
@@ -600,6 +776,11 @@ pub enum BrowserCommand {
         condition: WaitCondition,
         timeout: std::time::Duration,
     },
+    /// Read the browser's event log, waiting for a matching event if there
+    /// is none yet. Answered with [`BrowserResponse::Events`].
+    Events {
+        query: EventQuery,
+    },
 }
 
 // ── Response ──────────────────────────────────────────────────────────────────
@@ -629,6 +810,7 @@ pub enum BrowserResponse {
     Image(CapturedImage),
     Snapshot(PageSnapshot),
     Action(ActionReport),
+    Events(EventBatch),
     Error(String),
 }
 
@@ -639,10 +821,16 @@ pub type CommandRequest = (BrowserCommand, oneshot::Sender<BrowserResponse>);
 
 /// Sending half of the command bus. `Send + Clone` — safe to move into tokio tasks.
 #[derive(Clone)]
-pub struct CommandSender(mpsc::Sender<CommandRequest>);
+pub struct CommandSender {
+    tx: mpsc::Sender<CommandRequest>,
+    marks: watch::Receiver<EventMark>,
+}
 
 /// Receiving half of the command bus. Held by `ferrox-shell`'s winit event loop.
-pub struct CommandReceiver(mpsc::Receiver<CommandRequest>);
+pub struct CommandReceiver {
+    rx: mpsc::Receiver<CommandRequest>,
+    marks: watch::Sender<EventMark>,
+}
 
 impl CommandSender {
     /// Send a command and wait for the browser to respond.
@@ -650,30 +838,46 @@ impl CommandSender {
     /// Returns `Err` only if the browser's event loop has shut down.
     pub async fn send(&self, cmd: BrowserCommand) -> Result<BrowserResponse, String> {
         let (tx, rx) = oneshot::channel();
-        self.0
+        self.tx
             .send((cmd, tx))
             .await
             .map_err(|_| "browser closed".to_string())?;
         rx.await.map_err(|_| "browser did not respond".to_string())
+    }
+
+    /// Follow the event log's progress. `changed()` on the result wakes when
+    /// the browser records an event, and errors once the browser is gone.
+    pub fn event_marks(&self) -> watch::Receiver<EventMark> {
+        self.marks.clone()
     }
 }
 
 impl CommandReceiver {
     /// Non-blocking poll — used by the winit `AboutToWait` handler.
     pub fn try_recv(&mut self) -> Option<CommandRequest> {
-        self.0.try_recv().ok()
+        self.rx.try_recv().ok()
     }
 
     /// Whether every sender is gone: the MCP server has stopped, because its
     /// client closed stdin or the pipe broke. Commands already queued can
     /// still be received; drain with [`try_recv`](Self::try_recv) first.
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.rx.is_closed()
     }
 
     /// Blocking async receive — for use in the ferrox-mcp server task.
     pub async fn recv(&mut self) -> Option<CommandRequest> {
-        self.0.recv().await
+        self.rx.recv().await
+    }
+
+    /// Tell the MCP server how far the event log has got. Cheap, and only
+    /// wakes anyone when the mark moved, so it can be called every tick.
+    pub fn publish_events(&self, mark: EventMark) {
+        self.marks.send_if_modified(|old| {
+            let moved = *old != mark;
+            *old = mark;
+            moved
+        });
     }
 }
 
@@ -683,7 +887,17 @@ impl CommandReceiver {
 /// `ferrox-shell`'s winit event loop.
 pub fn command_bus() -> (CommandSender, CommandReceiver) {
     let (tx, rx) = mpsc::channel(64);
-    (CommandSender(tx), CommandReceiver(rx))
+    let (marks_tx, marks_rx) = watch::channel(EventMark::default());
+    (
+        CommandSender {
+            tx,
+            marks: marks_rx,
+        },
+        CommandReceiver {
+            rx,
+            marks: marks_tx,
+        },
+    )
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -712,6 +926,58 @@ mod tests {
         assert!(!rx.is_closed());
         drop(other);
         assert!(rx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_new_event_mark_wakes_the_server_and_a_repeat_does_not() {
+        let (sender, rx) = command_bus();
+        let mut marks = sender.event_marks();
+        let mark = EventMark { latest: 3, tabs: 2 };
+        rx.publish_events(mark);
+        assert!(marks.has_changed().unwrap());
+        assert_eq!(*marks.borrow_and_update(), mark);
+        rx.publish_events(mark);
+        assert!(!marks.has_changed().unwrap());
+    }
+
+    #[test]
+    fn an_event_serialises_with_its_type_and_without_empty_fields() {
+        let event = BrowserEvent {
+            seq: 7,
+            at_ms: 1,
+            tab_id: Some("tab-1".into()),
+            kind: EventKind::NavigationFinished {
+                url: "https://e.com/".into(),
+                outcome: NavOutcome::Loaded,
+                error: None,
+            },
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "navigation_finished");
+        assert_eq!(json["outcome"], "loaded");
+        assert_eq!(json["tab_id"], "tab-1");
+        assert!(json.get("error").is_none());
+        assert_eq!(event.kind.name(), "navigation_finished");
+        assert!(EventKind::NAMES.contains(&event.kind.name()));
+    }
+
+    #[test]
+    fn a_query_filters_by_type_and_tab() {
+        let event = |tab: Option<&str>, kind| BrowserEvent {
+            seq: 1,
+            at_ms: 0,
+            tab_id: tab.map(str::to_string),
+            kind,
+        };
+        let q = EventQuery {
+            types: vec!["tab_closed".into()],
+            tab_id: Some("tab-2".into()),
+            ..Default::default()
+        };
+        assert!(q.matches(&event(Some("tab-2"), EventKind::TabClosed)));
+        assert!(!q.matches(&event(Some("tab-1"), EventKind::TabClosed)));
+        assert!(!q.matches(&event(Some("tab-2"), EventKind::TabActivated)));
+        assert!(EventQuery::default().matches(&event(None, EventKind::TabClosed)));
     }
 
     #[test]

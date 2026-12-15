@@ -51,9 +51,11 @@ pushing is the next section.
 
 ### Notification
 
-**Page-change events pushed to the model** — navigation completed, DOM settled,
-network idle. Every interaction is currently a poll. A model waiting for a page
-to load has no signal but to keep asking.
+**Browser events are done**: tabs, loads and downloads are logged, read and
+waited for with `browser_events`, and pushed to subscribed clients as
+`browser://events` updates — see
+[llm-integration.md](llm-integration.md#events). Still open: **network idle**
+as an event, and DOM changes beyond what `browser_wait_for` covers.
 
 ### Better page context
 
@@ -112,7 +114,7 @@ For context on how the current shape came about.
 - **Phase 4 — polish.** Session persistence, address-bar history suggestions,
   Ctrl+F find, favicons, AI SSE streaming, per-profile API keys.
 - **Phases MCP-1 to MCP-3 — the LLM surface.** `ferrox-api` command bus, the
-  MCP stdio server inside `ferrox-shell` (17 tools then, 25 now), three
+  MCP stdio server inside `ferrox-shell` (17 tools then, 26 now), three
   `browser://` resources,
   and `--mcp-install` for Claude Desktop. Built by hand on `serde_json` rather
   than with `rmcp`.
@@ -182,6 +184,9 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **`browser_events`.** A numbered log of tab, load and download events,
+  read after a cursor, filtered, and waited on; `browser://events` and
+  `browser://tabs` can be subscribed to.
 - **Settings, history and bookmark pages.** `ferrox://settings` edits the
   profile and applies it live; `ferrox://history` searches, removes and clears;
   `ferrox://bookmarks` filters, renames and removes. ⚙ in the toolbar, Ctrl+,

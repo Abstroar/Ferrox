@@ -183,6 +183,7 @@ pub(crate) fn tool_name(cmd: &BrowserCommand) -> &'static str {
         C::Select { .. } => "browser_select",
         C::PressKey { .. } => "browser_press_key",
         C::WaitFor { .. } => "browser_wait_for",
+        C::Events { .. } => "browser_events",
     }
 }
 
@@ -228,6 +229,7 @@ fn outcome(resp: &BrowserResponse) -> (AuditOutcome, String) {
             clip(&s.url, 100)
         )),
         R::Action(a) => ok(clip(&a.did, MAX_DETAIL)),
+        R::Events(b) => ok(format!("{} event(s), up to {}", b.events.len(), b.next)),
     }
 }
 

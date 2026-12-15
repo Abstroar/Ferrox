@@ -19,7 +19,7 @@ Working, early, Windows-only in practice.
 
 **What works:** multi-tab browsing with per-profile isolation (cookies, cache,
 history, bookmarks, theme), tab groups, find-in-page, session restore, favicons,
-address-bar history suggestions, a streaming Claude sidebar, and a 25-tool MCP
+address-bar history suggestions, a streaming Claude sidebar, and a 26-tool MCP
 server.
 
 **What doesn't yet:** a model can snapshot the page, screenshot it or one
