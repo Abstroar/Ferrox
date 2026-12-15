@@ -119,6 +119,19 @@ and confirmation now sit inside it.
   made by what it lets ferrox do about that. The engine already sits behind
   `Engine` / `PageView` (`engine.rs`), so trying one is an addition, and
   `tools/perf` can weigh it the same way.
+- **Is a Chromium base what makes a browser bloated?** Chromium-based
+  browsers have a name for bloat, and it is not yet clear how much of that
+  comes from Chromium and how much from what each vendor adds on top
+  (wallets, rewards, shopping, news, assistants). It matters to ferrox in two
+  ways. WebView2 is Edge's runtime, so it may bring Edge's background
+  services: SmartScreen checks, diagnostic data, the component updater. And
+  any engine change (above) could bring more. Before deciding, measure what
+  ferrox runs and sends when idle: the processes and their memory, every
+  network connection an idle profile opens and where it goes, and the size on
+  disk. Then turn off whatever ferrox does not need through browser
+  arguments and WebView2 settings, and record what each one saved. The
+  measure is the same as for the engine question: what is running that nobody
+  asked for.
 
 ---
 
