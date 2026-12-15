@@ -70,10 +70,24 @@ standard of Zen or Firefox. In order:
 - **Keep the look from slipping.** Screenshot tests with `egui_kittest`
   (see Engineering debt).
 
-**Principle: layout is configuration.** Where browsers differ by taste (tab
-placement, density, which bars show), build the choice as a setting with a
-sensible default, even when only one or two values exist at first. The full
-set of layout options belongs under Later.
+**Principle: layout is configuration, not constants.** Today the chrome's
+sizes are constants in `lib.rs` (`TOOLBAR_H`, `TABSTRIP_H`, `SIDEBAR_W`,
+`STATUSBAR_H`, …), used in about 25 places, and they also decide where the
+WebView sits. Build this section on a structure that will not need undoing:
+
+- **Theme values come from the profile.** Spacing, radii, colours, type and
+  bar sizes live in `config.toml` (with defaults), not in Rust constants.
+- **The chrome is made of components placed in slots.** Each part (tabs,
+  toolbar, address bar, sidebar, status, shelf, approval bar) is a component
+  with a name; a layout (data, from the profile) says which slot each goes in
+  (`top`, `side`, `bottom`) or hides it.
+- **The page's rectangle is worked out from the layout.** One function
+  measures what the components take and gives the WebView the rest, in place
+  of `TOP_CHROME` arithmetic scattered through the code.
+
+Defaults ship for every choice, and only a few values need to exist at first
+(tabs `side` | `top`). The full set of options belongs under Later, and so do
+widgets: with components and slots in place, a widget is one more component.
 
 ## Now — the model's control surface
 
@@ -141,6 +155,9 @@ and confirmation now sit inside it.
 - **A configurable layout.** Building on the settings started under
   Presentable: compact and roomy densities, hiding or moving each bar,
   per-profile layouts, and all of it editable from `ferrox://settings`.
+- **Widgets.** Small panels the user adds to the chrome (a clock, notes,
+  what the model is working on), placed like any built-in component. Whether
+  others can write them, and how, is a question for then.
 
 ## Open questions
 
