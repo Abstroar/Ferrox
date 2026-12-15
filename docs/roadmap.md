@@ -210,6 +210,21 @@ Not urgent, but it compounds.
   history and bookmark pages, the downloads shelf) are checked only by hand,
   because posted clicks never reach egui. Now that egui is on 0.34,
   `egui_kittest` can drive the UI in tests.
+- **Development tools over MCP.** The MCP server already drives live checks
+  of pages, but not of ferrox itself: it cannot see or click the chrome,
+  open `ferrox://` pages, or read the browser's own state. A `dev-tools`
+  Cargo feature, off in release builds, would add tools that can:
+  - capture the whole window, chrome included;
+  - list the chrome's components and where each sits (the layout above);
+  - click or type into a chrome element by name;
+  - change a setting or theme value live;
+  - report frame times and memory.
+  Two rules: the approval bar is never clickable this way, even in a
+  development build, because a model that can press Allow makes the
+  approval check meaningless; and none of these tools exists in a release
+  build. egui's AccessKit support is the other half: turned on, it exposes
+  the chrome to Windows UI Automation, which gives screen readers the chrome
+  and gives tests a second way to find and press its buttons.
 - **Split `ferrox-shell/src/lib.rs`.** About 6,600 lines; the chrome drawing,
   the MCP dispatch and the capture jobs would each stand as a module.
 - **Dependencies behind.** `wry` 0.40 (current 0.58) and with it
