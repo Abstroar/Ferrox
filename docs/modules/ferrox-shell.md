@@ -23,6 +23,7 @@ That is the entire public API. It returns when the window closes.
 - Hosts the MCP server thread and applies its commands (`mcp.rs`)
 - Records every MCP command in the profile's audit log and shows it (`audit.rs`)
 - Keeps a numbered log of tab, load and download events for `browser_events` (`events.rs`)
+- Holds the tools `[mcp] confirm` names until the user allows them (`approval.rs`)
 - Captures the page through WebView2's own API, and sizes the result to fit a
   pixel budget (`capture.rs`)
 
@@ -320,6 +321,19 @@ so nothing outside this crate knows MCP exists.
 
 See [llm-integration.md](../llm-integration.md) for the protocol and the
 JS-injection completion path.
+
+## Approvals
+
+`dispatch_audited` checks the tool policy, then `ToolPolicy::confirms`: a tool
+the profile asks about, and that was not allowed for the session, goes to
+`ask_approval` instead of `dispatch_command`. `approval::Approvals` queues it
+with a summary, the active tab's id and site, and a 60 s deadline. While the
+queue is non-empty, `draw_approval_bar` shows its oldest entry and
+`bottom_chrome` grows by `APPROVAL_H`, so the pages are resized to make room.
+`decide_approval` applies the answer: a denial is answered with an error; an
+allowed command runs through `dispatch_command` only if the active tab and its
+site are still the ones asked about. `poll_approvals` refuses what timed out
+and repaints the countdown once a second.
 
 ## Event log
 

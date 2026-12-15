@@ -21,6 +21,7 @@
 //!
 //! See `docs/modules/ferrox-shell.md` for the full map.
 
+mod approval;
 mod audit;
 mod capture;
 mod engine;
@@ -59,6 +60,8 @@ const TABSTRIP_H: u32 = 28;
 const STATUSBAR_H: u32 = 20;
 /// The download shelf, above the status bar while it is showing.
 const SHELF_H: u32 = 34;
+/// Height of the bar that asks the user to approve a model's request.
+const APPROVAL_H: u32 = 34;
 /// Y-coordinate where the wry content area begins (below top chrome panels).
 const TOP_CHROME: u32 = TOOLBAR_H + TABSTRIP_H;
 /// How often the open tabs are compared with the saved session, and written
@@ -1809,6 +1812,11 @@ struct BrowserState {
     audit: audit::AuditLog,
     /// What happened, for `browser_events` and `browser://events`.
     events: events::EventLog,
+    /// MCP requests waiting for the user to allow them (`[mcp] confirm`).
+    approvals: approval::Approvals,
+    /// The countdown second the approval bar last showed, so it repaints
+    /// once a second rather than every tick.
+    approval_second: u64,
     /// The tabs, by id, and the active one — as the event log last saw them,
     /// so `poll` can record what was opened, closed and switched to, however
     /// it happened.
@@ -1948,6 +1956,8 @@ impl BrowserState {
             storage,
             audit,
             events: events::EventLog::default(),
+            approvals: approval::Approvals::default(),
+            approval_second: 0,
             seen_tabs: Vec::new(),
             seen_active: None,
             seen_internal: Vec::new(),
@@ -2120,7 +2130,13 @@ impl BrowserState {
 
     /// The chrome below the page: the status bar, and the shelf when showing.
     fn bottom_chrome(&self) -> u32 {
-        STATUSBAR_H + if self.shelf_showing() { SHELF_H } else { 0 }
+        STATUSBAR_H
+            + if self.shelf_showing() { SHELF_H } else { 0 }
+            + if self.approvals.front().is_some() {
+                APPROVAL_H
+            } else {
+                0
+            }
     }
 
     fn shelf_showing(&self) -> bool {
@@ -2338,6 +2354,7 @@ impl BrowserState {
             }
         }
         self.events.poll(Instant::now());
+        changed |= self.poll_approvals();
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
         while let Ok((id, raw)) = self.mcp_js_result_rx.try_recv() {
@@ -2699,14 +2716,86 @@ impl BrowserState {
             .audit
             .start(self.store.as_ref(), &mut self.storage, &cmd, tx);
         let tool = audit::tool_name(&cmd);
-        if self.tool_policy.permits(tool) {
-            self.dispatch_command(cmd, tx);
-        } else {
+        if !self.tool_policy.permits(tool) {
             let why = match &self.tool_policy.error {
                 Some(e) => e.clone(),
                 None => format!("{tool} is not allowed in this profile ([mcp] in its config.toml)"),
             };
             let _ = tx.send(BrowserResponse::Error(why));
+        } else if self.tool_policy.confirms(tool) && self.approvals.must_ask(tool) {
+            self.ask_approval(cmd, tx, tool);
+        } else {
+            self.dispatch_command(cmd, tx);
+        }
+        self.audit.poll(self.store.as_ref(), &mut self.storage);
+    }
+
+    /// Hold a command until the user answers the approval bar.
+    fn ask_approval(
+        &mut self,
+        cmd: BrowserCommand,
+        tx: oneshot::Sender<BrowserResponse>,
+        tool: &'static str,
+    ) {
+        let url = self.tab().live_url();
+        let site = page_origin(&url).unwrap_or(url);
+        let showing = self.approvals.front().is_some();
+        self.approvals.ask(approval::Pending {
+            summary: approval::summarise(&cmd, tool),
+            cmd,
+            reply: tx,
+            tool,
+            tab_id: self.tab().tab_id.clone(),
+            site,
+            deadline: Instant::now() + approval::APPROVAL_WAIT,
+        });
+        if !showing {
+            self.resize_webviews();
+            self.window
+                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
+    /// Refuse approval requests nobody answered, and tick the bar's countdown.
+    fn poll_approvals(&mut self) -> bool {
+        let showing = self.approvals.front().is_some();
+        let mut changed = self.approvals.expire(Instant::now());
+        if showing && self.approvals.front().is_none() {
+            self.resize_webviews();
+        }
+        if let Some(p) = self.approvals.front() {
+            let left = p
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs();
+            if left != self.approval_second {
+                self.approval_second = left;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Apply the user's answer to the approval bar.
+    fn decide_approval(&mut self, decision: approval::Decision) {
+        let run = self.approvals.decide(decision);
+        for p in run {
+            // An approval is for what the user saw: the same tab, on the
+            // same site.
+            let url = self.tab().live_url();
+            let site = page_origin(&url).unwrap_or(url);
+            if self.tab().tab_id != p.tab_id || site != p.site {
+                let _ = p.reply.send(BrowserResponse::Error(format!(
+                    "{} was approved for {} in {}, but the active tab has changed since; \
+                     ask again",
+                    p.tool, p.site, p.tab_id
+                )));
+                continue;
+            }
+            self.dispatch_command(p.cmd, p.reply);
+        }
+        if self.approvals.front().is_none() {
+            self.resize_webviews();
         }
         self.audit.poll(self.store.as_ref(), &mut self.storage);
     }
@@ -3594,9 +3683,65 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
     if state.shelf_showing() {
         draw_download_shelf(ctx, state);
     }
+    if state.approvals.front().is_some() {
+        draw_approval_bar(ctx, state);
+    }
     // Last: the central panel takes what the other panels leave.
     if let Some(page) = state.tab().internal {
         egui::CentralPanel::default().show(ctx, |ui| pages::draw(ui, state, page));
+    }
+}
+
+/// The oldest MCP request waiting for the user, above the status bar and the
+/// shelf: what it would do, where, and Allow / Allow for this session / Deny.
+fn draw_approval_bar(ctx: &egui::Context, state: &mut BrowserState) {
+    let Some(p) = state.approvals.front() else {
+        return;
+    };
+    let more = state.approvals.len() - 1;
+    let left = p
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    let mut decision = None;
+    egui::TopBottomPanel::bottom("approval")
+        .exact_height(APPROVAL_H as f32)
+        .frame(egui::Frame::side_top_panel(&ctx.style()).fill(ctx.style().visuals.extreme_bg_color))
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, "⚠");
+                ui.label(egui::RichText::new(format!("The model wants to {}", p.summary)).strong())
+                    .on_hover_text(format!("{} on {} ({})", p.tool, p.site, p.tab_id));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Deny").clicked() {
+                        decision = Some(approval::Decision::Deny);
+                    }
+                    if ui
+                        .button("Allow for this session")
+                        .on_hover_text(format!(
+                            "Allow {} without asking until the browser closes",
+                            p.tool
+                        ))
+                        .clicked()
+                    {
+                        decision = Some(approval::Decision::Session);
+                    }
+                    if ui.button("Allow").clicked() {
+                        decision = Some(approval::Decision::Once);
+                    }
+                    let queued = if more > 0 {
+                        format!(" · {more} more waiting")
+                    } else {
+                        String::new()
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("on {} · {left} s{queued}", p.site)).small(),
+                    );
+                });
+            });
+        });
+    if let Some(d) = decision {
+        state.decide_approval(d);
     }
 }
 

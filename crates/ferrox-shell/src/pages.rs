@@ -232,6 +232,12 @@ fn settings(ui: &mut egui::Ui, state: &mut BrowserState) {
     if !saved.mcp.deny.is_empty() {
         hint(ui, &format!("Denied: {}", saved.mcp.deny.join(", ")));
     }
+    let confirm = if saved.mcp.confirm.is_empty() {
+        "nothing".to_string()
+    } else {
+        saved.mcp.confirm.join(", ")
+    };
+    hint(ui, &format!("Asks you first: {confirm}"));
     hint(
         ui,
         "Change these in the [mcp] section of config.toml; they take effect at the next launch.",

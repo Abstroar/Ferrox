@@ -32,6 +32,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolPolicy {
     allowed: Vec<String>,
+    /// Tools the user is asked about before each use.
+    confirm: Vec<String>,
     /// What is wrong with the settings, if anything. Then nothing is allowed.
     pub(crate) error: Option<String>,
 }
@@ -44,6 +46,7 @@ impl ToolPolicy {
             .iter()
             .flatten()
             .chain(&cfg.deny)
+            .chain(&cfg.confirm)
             .map(String::as_str)
             .filter(|name| !known.iter().any(|k| k == name))
             .collect();
@@ -51,6 +54,7 @@ impl ToolPolicy {
             // A misspelt deny would leave the tool open; fail closed instead.
             return Self {
                 allowed: Vec::new(),
+                confirm: Vec::new(),
                 error: Some(format!(
                     "config.toml [mcp] names unknown tools ({}), so no MCP tools are \
                      offered until it is fixed",
@@ -65,8 +69,14 @@ impl ToolPolicy {
             .collect();
         Self {
             allowed,
+            confirm: cfg.confirm.clone(),
             error: None,
         }
+    }
+
+    /// Whether the user must approve each use of `tool`.
+    pub(crate) fn confirms(&self, tool: &str) -> bool {
+        self.confirm.iter().any(|t| t == tool)
     }
 
     pub(crate) fn permits(&self, tool: &str) -> bool {
@@ -1990,6 +2000,7 @@ mod tests {
         ToolPolicy::from_config(&ferrox_config::McpConfig {
             allow: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),
             deny: deny.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         })
     }
 
@@ -2051,6 +2062,23 @@ mod tests {
         assert!(!p.permits("browser_navigate"));
         assert!(listed(&tools_list(&p), "tools", "name").is_empty());
         assert!(p.error.as_deref().unwrap().contains("browser_exec_js"));
+    }
+
+    #[test]
+    fn confirm_names_the_tools_that_ask_and_a_typo_there_fails_closed_too() {
+        let p = policy(None, &[]);
+        assert!(
+            p.confirms("browser_execute_js"),
+            "asks for JavaScript by default"
+        );
+        assert!(!p.confirms("browser_navigate"));
+
+        let typo = ToolPolicy::from_config(&ferrox_config::McpConfig {
+            confirm: vec!["browser_clik".into()],
+            ..Default::default()
+        });
+        assert!(!typo.permits("browser_click"));
+        assert!(typo.error.as_deref().unwrap().contains("browser_clik"));
     }
 
     // ── Concurrency ───────────────────────────────────────────────────────────

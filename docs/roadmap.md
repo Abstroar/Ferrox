@@ -71,9 +71,10 @@ as an event, and DOM changes beyond what `browser_wait_for` covers.
 The capabilities above make ferrox genuinely powerful. Shipping them without
 this section would be irresponsible.
 
-- **Confirmation for consequential actions.** Nothing currently asks the user
-  before a tool runs. Navigation and reading are fine; form submission, JS
-  execution, and anything on an authenticated origin are not.
+- **Confirmation for more than named tools.** `[mcp] confirm` asks before
+  each use of the tools it names (JavaScript by default). Not yet: asking by
+  what an action does — a click that submits a form — or by origin, such as
+  any action on a site the profile is signed in to.
 - **API key out of plaintext SQLite** and into Windows Credential Manager /
   DPAPI.
 - **Origin policy** — let a profile restrict which sites MCP tools may touch.
@@ -184,6 +185,9 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Asking before risky tools.** `[mcp] confirm` holds a request until the
+  user allows it in a bar above the status bar, for the tab and site shown;
+  JavaScript asks by default.
 - **`browser_events`.** A numbered log of tab, load and download events,
   read after a cursor, filtered, and waited on; `browser://events` and
   `browser://tabs` can be subscribed to.

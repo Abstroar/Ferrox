@@ -97,6 +97,28 @@ profile then offers **no** tools, and the status bar says which name was
 wrong. A misspelt `deny` must not quietly leave the tool open. The settings are
 read when the browser starts.
 
+### Asking the user first
+
+`confirm` names tools that ask the user in the browser window before each use
+(`approval.rs`):
+
+```toml
+[mcp]
+# The default: ask before running JavaScript. [] asks for nothing.
+confirm = ["browser_execute_js", "browser_type"]
+```
+
+The request is held and a bar appears above the status bar — *The model wants
+to run JavaScript: document.title*, the site, a countdown — with **Allow**,
+**Allow for this session** (that tool, until the browser closes) and **Deny**.
+The taskbar button flashes. A denial is an error to the model, and so is no
+answer within 60 s. Other requests keep running meanwhile.
+
+An approval is for what the user saw: if the active tab, or its site, changed
+before the answer, the command is refused instead of run somewhere else.
+Names in `confirm` are checked like `allow` and `deny`: a misspelt one makes
+the profile offer no tools.
+
 Every command that reaches the browser, allowed or refused, is recorded in the
 profile's audit log and listed in the sidebar's **Activity** pane.
 
@@ -640,9 +662,9 @@ Stated plainly so it can be reasoned about:
 | Concern | Where it stands |
 |---|---|
 | Model acts as the signed-in user | True, by design. Bounded only by which profile is connected. |
-| Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox, no allowlist. |
-| Which tools | All 25 unless the profile's `[mcp]` `allow`/`deny` narrows them; enforced in the browser, not only hidden from the list. |
-| No confirmation prompts | Every allowed tool executes on arrival. Nothing asks the user. |
+| Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox — but asks the user first, by default. |
+| Which tools | All 26 unless the profile's `[mcp]` `allow`/`deny` narrows them; enforced in the browser, not only hidden from the list. |
+| Confirmation | Tools named in `[mcp] confirm` (default `browser_execute_js`) wait for the user to allow them in the window, for the tab and site shown; the rest run on arrival. |
 | Seeing what it did | Every command that reaches the browser is in the profile's audit log — tool, arguments, outcome, time — shown in the sidebar's Activity pane. |
 | API key at rest | Plaintext in SQLite. |
 | Page text to Anthropic | Only on explicit sidebar use; the page's main content, up to ~8,000 tokens, with its title and URL. |
@@ -651,5 +673,6 @@ Stated plainly so it can be reasoned about:
 The practical guidance: **give a model its own profile.** Profile isolation is
 the only real containment boundary ferrox has, and it is a good one. A tool
 allowlist narrows what a model can do there, and the audit log shows what it
-did. Confirmation for consequential actions, an OS keychain for the API key and
-per-site limits are on [roadmap.md](roadmap.md) and are not done.
+did, and `confirm` puts the user in front of the risky tools. An OS keychain
+for the API key and per-site limits are on [roadmap.md](roadmap.md) and are
+not done.

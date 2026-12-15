@@ -190,7 +190,7 @@ pub(crate) fn tool_name(cmd: &BrowserCommand) -> &'static str {
 /// The command's arguments as text: its `Debug` form without the variant
 /// name, so every field of every command is recorded without a hand-written
 /// list to fall out of date. Empty for a command that takes none.
-fn describe_args(cmd: &BrowserCommand) -> String {
+pub(crate) fn describe_args(cmd: &BrowserCommand) -> String {
     let debug = format!("{cmd:?}");
     let args = debug
         .find([' ', '{', '('])

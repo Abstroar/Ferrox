@@ -204,7 +204,7 @@ impl Default for HistoryConfig {
 /// them against its catalogue: a name it does not know is an error, and the
 /// profile then offers no tools at all until it is fixed — a misspelt `deny`
 /// must not quietly leave the tool open.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpConfig {
     /// The only tools offered. Unset means every tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +212,33 @@ pub struct McpConfig {
     /// Tools never offered, even when `allow` names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    /// Tools that ask the user in the browser window before each use, and are
+    /// refused if the user says no or does not answer. Defaults to
+    /// `["browser_execute_js"]`, the one tool that can do anything a page can;
+    /// `confirm = []` asks for nothing.
+    #[serde(
+        default = "default_confirm",
+        skip_serializing_if = "is_default_confirm"
+    )]
+    pub confirm: Vec<String>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            allow: None,
+            deny: Vec::new(),
+            confirm: default_confirm(),
+        }
+    }
+}
+
+fn default_confirm() -> Vec<String> {
+    vec!["browser_execute_js".to_string()]
+}
+
+fn is_default_confirm(v: &[String]) -> bool {
+    v == default_confirm().as_slice()
 }
 
 // ── Startup ───────────────────────────────────────────────────────────────────
@@ -817,5 +844,22 @@ mod tests {
         // Nothing set, nothing written.
         let text = toml::to_string_pretty(&ProfileConfig::new("w")).unwrap();
         assert!(!text.contains("allow") && !text.contains("deny"), "{text}");
+    }
+
+    #[test]
+    fn mcp_confirm_defaults_to_javascript_and_an_empty_list_is_kept() {
+        let cfg: McpConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.confirm, ["browser_execute_js"]);
+        assert_eq!(cfg, McpConfig::default());
+        assert!(!toml::to_string(&cfg).unwrap().contains("confirm"));
+
+        let none: McpConfig = toml::from_str("confirm = []").unwrap();
+        assert!(none.confirm.is_empty());
+        let written = toml::to_string(&none).unwrap();
+        let back: McpConfig = toml::from_str(&written).unwrap();
+        assert!(
+            back.confirm.is_empty(),
+            "an empty list survives a save: {written}"
+        );
     }
 }
