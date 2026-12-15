@@ -12,3 +12,11 @@ thiserror  = { workspace = true }
 tracing    = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
+
+# DPAPI seals the API key at rest. Same version as ferrox-shell's, so there is
+# one copy in the tree.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.56", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }

@@ -3,7 +3,8 @@
 **Per-profile SQLite: history, bookmarks, and settings.**
 
 435 lines, `rusqlite` with the `bundled` feature — SQLite is compiled in, so
-there is no system library to install. A leaf crate.
+there is no system library to install, and on Windows `windows` for DPAPI. A
+leaf crate.
 
 It does not decide where the database lives. `Store::open` takes a path;
 `ferrox-config::db_path()` computes it and `ferrox-shell` connects the two.
@@ -71,8 +72,8 @@ audit      (id, started_at ms, tool, args, outcome, detail, duration_ms)
 
 `audit.outcome` is `pending`, `ok`, `error` or `interrupted`
 (`AuditOutcome`). The shell decides what goes in it — see the audit log in
-[ferrox-shell.md](ferrox-shell.md). Like the API key, it is plaintext:
-arguments include anything a model typed into a page.
+[ferrox-shell.md](ferrox-shell.md). It is plaintext: arguments include
+anything a model typed into a page.
 
 `add_history` inserts a row **per visit**, never deduplicating, which is what
 makes `search_history` need `GROUP BY url` with `MAX(visited_at)`.
@@ -89,12 +90,22 @@ than adding one. `about:` and `data:` URLs are not recorded.
 ## Settings and the API key
 
 `settings` is a generic key/value table with exactly one key in use,
-`anthropic_api_key`, wrapped by `get_api_key`/`set_api_key`.
+`anthropic_api_key`, wrapped by `get_api_key`/`set_api_key`/`has_api_key`.
 
-**The key is stored in plaintext.** SQLite is unencrypted; anything that can read
-the profile directory can read the key. The sidebar masks the input field, which
-protects it from shoulder-surfing and nothing else. Moving to the Windows
-Credential Manager / DPAPI is a roadmap item.
+**The key is sealed with Windows DPAPI** (`secret.rs`): `CryptProtectData`
+with the current user's credentials and a fixed entropy string, stored as
+`dpapi:` and the blob in hex. Only the Windows user who saved it can open it;
+a copy of the database elsewhere cannot. Code running as that same user can,
+as it could read anything else of theirs. `has_api_key` answers without
+unsealing, for the sidebar, which asks every frame.
+
+A value without the prefix is a plaintext key from before sealing:
+`get_api_key` returns it and seals it in place, with `secure_delete` on for the
+write and a `wal_checkpoint(TRUNCATE)` after, so the plaintext is not left in
+the file's free space or its log. A sealed key that will not open — the
+database came from another user or computer — is an error saying to enter the
+key again. An older ferrox build reads a sealed key as the literal `dpapi:…`
+text, which the API rejects. On other platforms keys stay as they are.
 
 ## Failure behaviour
 

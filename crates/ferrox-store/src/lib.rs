@@ -9,14 +9,20 @@
 //!
 //! # Security
 //!
-//! The API key in the `settings` table is stored in plaintext. Anything that
-//! can read the profile directory can read the key. See
-//! `docs/_internal/known-issues.md`.
+//! The API key in the `settings` table is sealed with Windows DPAPI (see
+//! [`secret`](crate::secret)): readable only by the Windows user who saved
+//! it. A key saved in plaintext by an older version is sealed the first time
+//! it is read.
+
+mod secret;
 
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
 // ── Database ──────────────────────────────────────────────────────────────────
+
+/// The settings key the API key is stored under.
+const API_KEY: &str = "anthropic_api_key";
 
 pub struct Store {
     conn: Connection,
@@ -213,13 +219,52 @@ impl Store {
     }
 
     /// Return this profile's stored Claude API key, if one has been set.
+    ///
+    /// A key stored in plaintext, by a version before sealing, is sealed now,
+    /// and the plaintext scrubbed from the database file and its log.
     pub fn get_api_key(&self) -> Result<Option<String>> {
-        self.get_setting("anthropic_api_key")
+        let Some(stored) = self.get_setting(API_KEY)? else {
+            return Ok(None);
+        };
+        let key = secret::open(&stored)?;
+        if !secret::is_sealed(&stored) && cfg!(windows) {
+            match self.store_api_key(&key, true) {
+                Ok(()) => tracing::info!("the stored API key is now sealed with DPAPI"),
+                Err(e) => tracing::warn!("could not seal the stored API key: {e:#}"),
+            }
+        }
+        Ok(Some(key))
     }
 
-    /// Store a Claude API key for this profile, overwriting any existing key.
+    /// Whether a key is stored, without unsealing it — cheap enough to ask
+    /// every frame.
+    pub fn has_api_key(&self) -> Result<bool> {
+        Ok(self.get_setting(API_KEY)?.is_some())
+    }
+
+    /// Store a Claude API key for this profile, sealed, overwriting any
+    /// existing key.
     pub fn set_api_key(&self, key: &str) -> Result<()> {
-        self.set_setting("anthropic_api_key", key)
+        self.store_api_key(key, false)
+    }
+
+    /// Seal and save `key`. `scrub` also zeroes the space the old value
+    /// leaves and checkpoints the log, so a plaintext key being replaced is
+    /// not left behind in the file.
+    fn store_api_key(&self, key: &str, scrub: bool) -> Result<()> {
+        let sealed = secret::seal(key)?;
+        if scrub {
+            self.conn.pragma_update(None, "secure_delete", true)?;
+        }
+        let saved = self.set_setting(API_KEY, &sealed);
+        if scrub {
+            self.conn.pragma_update(None, "secure_delete", false)?;
+            saved?;
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            return Ok(());
+        }
+        saved
     }
 
     // ── History ───────────────────────────────────────────────────────────────
@@ -699,5 +744,82 @@ mod tests {
         store.set_api_key("one").unwrap();
         store.set_api_key("two").unwrap();
         assert_eq!(store.get_api_key().unwrap().as_deref(), Some("two"));
+        assert!(store.has_api_key().unwrap());
+    }
+
+    fn stored_key(store: &Store) -> String {
+        store
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'anthropic_api_key'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_api_key_is_stored_sealed() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_api_key("sk-ant-secret").unwrap();
+        let stored = stored_key(&store);
+        assert!(stored.starts_with("dpapi:"), "{stored}");
+        assert!(!stored.contains("sk-ant"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plaintext_key_from_before_is_sealed_when_read() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings VALUES ('anthropic_api_key', 'sk-ant-old')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.get_api_key().unwrap().as_deref(), Some("sk-ant-old"));
+        assert!(stored_key(&store).starts_with("dpapi:"));
+        assert_eq!(store.get_api_key().unwrap().as_deref(), Some("sk-ant-old"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sealing_an_old_key_leaves_no_plaintext_in_the_files() {
+        let dir = std::env::temp_dir().join(format!("ferrox-store-seal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.db");
+        let secret = "sk-ant-PLAINTEXT-MARKER-0123456789";
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .add_history("https://example.com/", Some("filler"))
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO settings VALUES ('anthropic_api_key', ?1)",
+                    params![secret],
+                )
+                .unwrap();
+            store
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+            assert_eq!(store.get_api_key().unwrap().as_deref(), Some(secret));
+            // While the store is open: closing it would checkpoint the log
+            // anyway, hiding a missing scrub.
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let file = entry.unwrap().path();
+                let bytes = std::fs::read(&file).unwrap();
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "the plaintext key is still in {}",
+                    file.display()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

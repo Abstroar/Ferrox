@@ -4341,8 +4341,8 @@ fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut BrowserState
     let has_key = state
         .store
         .as_ref()
-        .and_then(|s| s.get_api_key().ok().flatten())
-        .is_some()
+        .and_then(|s| s.has_api_key().ok())
+        .unwrap_or(false)
         || std::env::var("ANTHROPIC_API_KEY").is_ok();
 
     if !has_key {

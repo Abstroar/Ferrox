@@ -75,8 +75,6 @@ this section would be irresponsible.
   each use of the tools it names (JavaScript by default). Not yet: asking by
   what an action does — a click that submits a form — or by origin, such as
   any action on a site the profile is signed in to.
-- **API key out of plaintext SQLite** and into Windows Credential Manager /
-  DPAPI.
 
 Profile isolation is ferrox's main containment boundary. Tool and site limits
 and confirmation now sit inside it.
@@ -184,6 +182,8 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **API key sealed with DPAPI.** Stored keys are encrypted for the Windows
+  user, and old plaintext keys sealed and scrubbed on first read.
 - **Site limits.** `[mcp] allow_sites` and `deny_sites` keep a model's
   navigation and page tools to the sites a profile names.
 - **Asking before risky tools.** `[mcp] confirm` holds a request until the

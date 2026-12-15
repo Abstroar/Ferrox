@@ -677,8 +677,11 @@ Resolution order, decided in `poll()`:
 2. `ANTHROPIC_API_KEY` from the environment
 
 When neither is set, the sidebar shows an inline password field that writes the
-key to the profile store. The key is stored **in plaintext**; anything that can
-read the profile directory can read it.
+key to the profile store, sealed with Windows DPAPI: only the Windows user who
+saved it can unseal it, so a copy of the profile directory — a backup, a synced
+folder — does not give the key away. It is no defence against other programs
+running as that same user. A key an older version stored in plaintext is
+sealed the first time it is read, and the plaintext scrubbed from the file.
 
 ## Security model
 
@@ -692,7 +695,7 @@ Stated plainly so it can be reasoned about:
 | Which sites | All, unless `[mcp] allow_sites`/`deny_sites` narrow them; navigation to a closed site and page tools on one are refused. URLs of other sites still appear in tab lists, history and events. |
 | Confirmation | Tools named in `[mcp] confirm` (default `browser_execute_js`) wait for the user to allow them in the window, for the tab and site shown; the rest run on arrival. |
 | Seeing what it did | Every command that reaches the browser is in the profile's audit log — tool, arguments, outcome, time — shown in the sidebar's Activity pane. |
-| API key at rest | Plaintext in SQLite. |
+| API key at rest | Sealed with DPAPI in SQLite, for the Windows user who saved it. |
 | Page text to Anthropic | Only on explicit sidebar use; the page's main content, up to ~8,000 tokens, with its title and URL. |
 | Cross-profile leakage | None found — isolation is per-directory and per-`WebContext`. |
 
@@ -700,5 +703,4 @@ The practical guidance: **give a model its own profile.** Profile isolation is
 the only real containment boundary ferrox has, and it is a good one. A tool
 allowlist narrows what a model can do there, and the audit log shows what it
 did, `confirm` puts the user in front of the risky tools, and `allow_sites`
-keeps the model to the sites it needs. An OS keychain for the API key is on
-[roadmap.md](roadmap.md) and is not done.
+keeps the model to the sites it needs.
