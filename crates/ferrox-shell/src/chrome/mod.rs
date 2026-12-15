@@ -42,6 +42,10 @@ pub(crate) fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
             }
             match c {
                 Component::Toolbar => addr_has_focus = draw_toolbar(ui, state),
+                // A strip across the top or bottom, a list down a side.
+                Component::Tabs if matches!(slot, Slot::Left | Slot::Right) => {
+                    draw_tab_list(ui, state)
+                }
                 Component::Tabs => draw_tab_strip(ui, state),
                 Component::Sidebar => draw_sidebar(ui, state),
                 Component::Approval => draw_approval_bar(ui, state),

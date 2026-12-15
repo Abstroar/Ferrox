@@ -295,6 +295,46 @@ pub(crate) fn icon_toggle(
     }
 }
 
+/// A flat, full-width row with an icon and a label, like a list's
+/// "New tab": shaded on hover and press.
+pub(crate) fn row_button(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    icon: &str,
+    label: &str,
+    size: egui::Vec2,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let name = label.to_string();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+    if ui.is_rect_visible(rect) {
+        let inner = rect.shrink2(egui::vec2(2.0, 1.0));
+        if resp.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(inner, CornerRadius::same(theme.radius), theme.pressed);
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(inner, CornerRadius::same(theme.radius), theme.hover);
+        }
+        let x = inner.left() + 10.0;
+        ui.painter().text(
+            egui::pos2(x + 8.0, inner.center().y),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(ICON_SIZE - 2.0),
+            theme.weak,
+        );
+        ui.painter().text(
+            egui::pos2(x + 24.0, inner.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(theme.font_size),
+            theme.weak,
+        );
+    }
+    resp
+}
+
 /// What a tab shows.
 pub(crate) struct TabView<'a> {
     pub title: &'a str,
@@ -303,8 +343,11 @@ pub(crate) struct TabView<'a> {
     pub active: bool,
     /// Whether it has a close button: not when it is the last tab.
     pub closable: bool,
-    /// A group's colour, shown as a stripe.
+    /// A group's colour, shown as a stripe: under a tab in a strip, beside a
+    /// row in a list.
     pub group: Option<Color32>,
+    /// A row in a list down the side rather than a tab in a strip.
+    pub in_list: bool,
 }
 
 /// What happened to a tab this frame.
@@ -355,10 +398,17 @@ pub(crate) fn tab_item(
         painter.rect_filled(inner, radius, theme.hover);
     }
     if let Some(color) = tab.group {
-        let stripe = egui::Rect::from_min_size(
-            egui::pos2(inner.left() + 6.0, inner.bottom() - 3.0),
-            egui::vec2(inner.width() - 12.0, 2.0),
-        );
+        let stripe = if tab.in_list {
+            egui::Rect::from_min_size(
+                egui::pos2(inner.left() + 2.0, inner.top() + 6.0),
+                egui::vec2(3.0, inner.height() - 12.0),
+            )
+        } else {
+            egui::Rect::from_min_size(
+                egui::pos2(inner.left() + 6.0, inner.bottom() - 3.0),
+                egui::vec2(inner.width() - 12.0, 2.0),
+            )
+        };
         painter.rect_filled(stripe, CornerRadius::same(1), color);
     }
 
@@ -526,9 +576,11 @@ mod tests {
 
     #[test]
     fn rounding_and_text_size_are_kept_in_range() {
-        let mut cfg = ThemeConfig::default();
-        cfg.radius = 200;
-        cfg.font_size = 2;
+        let cfg = ThemeConfig {
+            radius: 200,
+            font_size: 2,
+            ..Default::default()
+        };
         let t = Theme::from_config(&cfg);
         assert_eq!(t.radius, 16);
         assert_eq!(t.font_size, 9.0);

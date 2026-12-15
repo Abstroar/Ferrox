@@ -12,6 +12,7 @@
 //! under the page.
 
 use crate::engine::Bounds;
+use ferrox_config::TabPlacement;
 
 /// A part of the chrome that has a place in the layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +93,11 @@ impl Sizes {
         let ui = ui.clamped();
         Self {
             toolbar: ui.toolbar_height,
-            tabs: ui.tab_height,
+            // Across its edge: a strip's height, a list's width.
+            tabs: match ui.tabs {
+                TabPlacement::Top => ui.tab_height,
+                TabPlacement::Side => ui.side_width,
+            },
             sidebar: ui.sidebar_width,
             approval: 34,
             shelf: 34,
@@ -127,13 +132,18 @@ impl Default for Layout {
 }
 
 impl Layout {
-    /// The layout a profile's `[ui]` asks for: the tabs along the top, above
-    /// the toolbar as in most browsers, so the active tab joins the toolbar.
+    /// The layout a profile's `[ui]` asks for. The tabs go down the left side
+    /// below the toolbar, or along the top above it, as in most browsers, so
+    /// the active tab joins the toolbar.
     pub(crate) fn from_ui(ui: &ferrox_config::UiConfig) -> Self {
+        let (top, left) = match ui.tabs {
+            TabPlacement::Side => (vec![Component::Toolbar], vec![Component::Tabs]),
+            TabPlacement::Top => (vec![Component::Tabs, Component::Toolbar], vec![]),
+        };
         Self {
             sizes: Sizes::from_ui(ui),
-            top: vec![Component::Tabs, Component::Toolbar],
-            left: vec![],
+            top,
+            left,
             right: vec![Component::Sidebar],
             bottom: vec![Component::Status, Component::Shelf, Component::Approval],
         }
@@ -308,6 +318,30 @@ impl Layout {
 mod tests {
     use super::*;
 
+    /// The tabs along the top: what most of these tests were written for.
+    fn top_tabs() -> Layout {
+        Layout::from_ui(&ferrox_config::UiConfig {
+            tabs: TabPlacement::Top,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn by_default_the_tabs_run_down_the_left_below_the_toolbar() {
+        let layout = Layout::default();
+        assert_eq!(layout.slot_of(Component::Tabs), Some(Slot::Left));
+        let r = layout.page_rect(1280, 800, bars_only);
+        // Toolbar 44 above, the 240-wide list on the left, status 22 below.
+        assert_eq!((r.x, r.y, r.width, r.height), (240, 44, 1040, 734));
+        let rects = layout.component_rects(1280, 800, bars_only);
+        let tabs = rects
+            .iter()
+            .find(|(c, _, _)| *c == Component::Tabs)
+            .unwrap()
+            .2;
+        assert_eq!((tabs.x, tabs.y, tabs.width, tabs.height), (0, 44, 240, 756));
+    }
+
     fn all(_: Component) -> bool {
         true
     }
@@ -319,20 +353,20 @@ mod tests {
     #[test]
     fn the_default_layout_leaves_the_page_what_the_old_constants_did() {
         // Tabs 36 + toolbar 44 above, the status bar's 22 below.
-        let r = Layout::default().page_rect(1280, 800, bars_only);
+        let r = top_tabs().page_rect(1280, 800, bars_only);
         assert_eq!((r.x, r.y, r.width, r.height), (0, 80, 1280, 698));
     }
 
     #[test]
     fn each_showing_component_takes_its_edge() {
-        let r = Layout::default().page_rect(1280, 800, all);
+        let r = top_tabs().page_rect(1280, 800, all);
         // Sidebar 320 on the right; status, shelf and approval below.
         assert_eq!((r.x, r.y, r.width, r.height), (0, 80, 960, 800 - 80 - 90));
     }
 
     #[test]
     fn a_component_on_the_left_moves_the_page_right() {
-        let mut layout = Layout::default();
+        let mut layout = top_tabs();
         layout.top.retain(|&c| c != Component::Tabs);
         layout.left.push(Component::Tabs);
         layout.sizes.tabs = 220;
@@ -342,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_component_left_out_takes_nothing_and_has_no_panel() {
-        let mut layout = Layout::default();
+        let mut layout = top_tabs();
         layout.bottom.retain(|&c| c != Component::Status);
         assert_eq!(layout.slot_of(Component::Status), None);
         assert!(layout.panel(Component::Status, "statusbar").is_none());
@@ -363,14 +397,14 @@ mod tests {
 
     #[test]
     fn a_window_smaller_than_the_chrome_leaves_an_empty_page() {
-        let r = Layout::default().page_rect(200, 50, all);
+        let r = top_tabs().page_rect(200, 50, all);
         assert_eq!((r.width, r.height), (0, 0));
         assert!(r.y <= 50);
     }
 
     #[test]
     fn the_components_and_the_page_tile_the_window() {
-        let mut layout = Layout::default();
+        let mut layout = top_tabs();
         layout.top.retain(|&c| c != Component::Tabs);
         layout.left.push(Component::Tabs);
         layout.sizes.tabs = 220;
@@ -404,7 +438,7 @@ mod tests {
 
     #[test]
     fn the_inner_edge_counts_only_what_is_showing() {
-        let layout = Layout::default();
+        let layout = top_tabs();
         assert_eq!(layout.inner_edge(Component::Tabs, &all), Some(36));
         assert_eq!(layout.inner_edge(Component::Toolbar, &all), Some(80));
         assert_eq!(layout.inner_edge(Component::Approval, &bars_only), Some(22));

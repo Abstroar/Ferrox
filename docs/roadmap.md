@@ -65,10 +65,9 @@ standard of Zen or Firefox. In order:
 - **Real icons and a real font** — built: Phosphor icons, and the system UI
   font (Segoe UI) read from Windows rather than a bundled one, which would
   have meant downloading and shipping a font file. Awaiting the check by eye.
-- **Tabs down the side, by default.** Vertical tabs with favicons, in the
-  side panel. The current strip along the top stays as the other choice, so
-  placement is a setting (`side` | `top`) from the first version, not a
-  rewrite later.
+- **Tabs down the side, by default** — built: `[ui] tabs = "side" | "top"`,
+  side by default, the strip above the toolbar as the other choice. Awaiting
+  the check by eye. Later: a narrow, icons-only list.
 - **Our own address bar and buttons** — the rounded field and flat icon
   buttons are built, awaiting the check by eye. Still to do: emphasise the
   site's name within the address.

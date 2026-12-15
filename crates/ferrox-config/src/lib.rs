@@ -124,12 +124,31 @@ impl ThemeConfig {
 
 // ── UI layout ─────────────────────────────────────────────────────────────────
 
-/// How the chrome is laid out: the size of each bar, in logical pixels.
+/// Where the tabs go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabPlacement {
+    /// A list down the left side, below the toolbar.
+    #[default]
+    Side,
+    /// A strip along the top, above the toolbar.
+    Top,
+}
+
+/// How the chrome is laid out: where the tabs go, and the size of each bar,
+/// in logical pixels.
 ///
 /// Read when the profile opens. Each size is clamped to a usable range by
 /// [`UiConfig::clamped`], so a typo cannot hide a bar or swallow the page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiConfig {
+    /// Where the tabs go: `"side"` (default) or `"top"`. Anything else is
+    /// the default, with a warning, rather than a profile that will not open.
+    #[serde(default, deserialize_with = "lenient_tabs")]
+    pub tabs: TabPlacement,
+    /// Width of the tab list, when the tabs are down the side.
+    #[serde(default = "default_side_width")]
+    pub side_width: u32,
     /// Height of the toolbar (back, forward, the address bar).
     #[serde(default = "default_toolbar_height")]
     pub toolbar_height: u32,
@@ -144,6 +163,21 @@ pub struct UiConfig {
     pub status_height: u32,
 }
 
+fn lenient_tabs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TabPlacement, D::Error> {
+    let raw = String::deserialize(d)?;
+    Ok(match raw.as_str() {
+        "side" => TabPlacement::Side,
+        "top" => TabPlacement::Top,
+        other => {
+            tracing::warn!("[ui] tabs = \"{other}\" is not side or top; using side");
+            TabPlacement::Side
+        }
+    })
+}
+
+fn default_side_width() -> u32 {
+    240
+}
 fn default_toolbar_height() -> u32 {
     44
 }
@@ -160,6 +194,8 @@ fn default_status_height() -> u32 {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            tabs: TabPlacement::default(),
+            side_width: default_side_width(),
             toolbar_height: default_toolbar_height(),
             tab_height: default_tab_height(),
             sidebar_width: default_sidebar_width(),
@@ -172,6 +208,8 @@ impl UiConfig {
     /// Every size within a range the chrome can be drawn in.
     pub fn clamped(&self) -> Self {
         Self {
+            tabs: self.tabs,
+            side_width: self.side_width.clamp(160, 480),
             toolbar_height: self.toolbar_height.clamp(32, 80),
             tab_height: self.tab_height.clamp(24, 60),
             sidebar_width: self.sidebar_width.clamp(200, 800),
@@ -797,6 +835,16 @@ mod tests {
         let ui = cfg.ui.clamped();
         assert_eq!(ui.toolbar_height, 52);
         assert_eq!(ui.sidebar_width, 200);
+    }
+
+    #[test]
+    fn tabs_go_down_the_side_unless_the_profile_says_top() {
+        let side: ProfileConfig = toml::from_str("name = \"p\"\n").unwrap();
+        assert_eq!(side.ui.tabs, TabPlacement::Side);
+        let top: ProfileConfig = toml::from_str("name = \"p\"\n[ui]\ntabs = \"top\"\n").unwrap();
+        assert_eq!(top.ui.tabs, TabPlacement::Top);
+        let typo: ProfileConfig = toml::from_str("name = \"p\"\n[ui]\ntabs = \"left\"\n").unwrap();
+        assert_eq!(typo.ui.tabs, TabPlacement::Side);
     }
 
     #[test]

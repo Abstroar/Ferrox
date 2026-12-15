@@ -655,8 +655,18 @@ egui: a panel that grew past what `page_rect` allowed for would slide under
 the page. (The sidebar used to be resizable to 500 px while the page made room
 for 300, so a wider sidebar went under the page.) `draw_chrome` rebuilds the layout from the profile's `[ui]` each frame and,
 when it changed, resizes the pages, so the sizes can change while the browser
-runs. The tabs sit above the toolbar, so the active tab, raised onto the
-toolbar's surface, joins it.
+runs. `ui.tabs` places the tabs: `side` (the default) puts them in the left
+slot, below the toolbar, `top` in the top slot above it, so the active tab,
+raised onto the toolbar's surface, joins it. `draw_chrome` draws the tabs in a
+side slot with `draw_tab_list` and in a top or bottom one with
+`draw_tab_strip`; both use `tab_item`, and share `apply_tab_actions` and
+`group_name_input`.
+
+The side list: a New tab row; each group's name (click to collapse,
+right-click for its menu) over its tabs, marked with a stripe of its colour;
+the tabs in no group; scrolling when they do not fit. At its foot, in a
+bottom panel of its own: a right-click's menu, the group-name input, or New
+group.
 
 ### Look
 

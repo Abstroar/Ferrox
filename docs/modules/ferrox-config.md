@@ -60,8 +60,10 @@ font_size     = 13        # 9-24
 font          = "system"  # or "builtin"
 
 [ui]
-toolbar_height = 44       # each clamped to a usable range
-tab_height     = 36
+tabs           = "side"   # or "top"
+side_width     = 240      # the tab list, when tabs = "side"
+toolbar_height = 44       # each size clamped to a usable range
+tab_height     = 36       # the tab strip, when tabs = "top"
 sidebar_width  = 320
 status_height  = 22
 
@@ -110,7 +112,8 @@ worst kind of configuration bug because there is no error to notice.
 | `theme.radius` | Corner rounding of buttons, fields and tabs, 0–16. |
 | `theme.font_size` | The chrome's text size, 9–24. |
 | `theme.font` | `system` (default): the platform's UI font where there is one (Segoe UI on Windows, read from the system, not bundled); `builtin`: egui's own. |
-| `ui.toolbar_height`, `ui.tab_height`, `ui.status_height`, `ui.sidebar_width` | The chrome's sizes, in logical pixels, each clamped to a usable range (`UiConfig::clamped`). |
+| `ui.tabs` | `side` (default): a list down the left, below the toolbar; `top`: a strip above the toolbar. Anything else is `side`, with a warning, rather than a profile that will not open. |
+| `ui.side_width`, `ui.toolbar_height`, `ui.tab_height`, `ui.status_height`, `ui.sidebar_width` | The chrome's sizes, in logical pixels, each clamped to a usable range (`UiConfig::clamped`). |
 | `network.proxy` | Proxy for the HTTP requests ferrox makes itself: favicons (`ferrox-net`) and Claude API calls (`ferrox-ai`). Not page loads — WebView2 fetches those and takes its proxy from Windows. |
 | `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input; a browser page such as `ferrox://bookmarks` works too. Empty leaves tabs blank. |
 | `startup.restore_session` | Reopen the last session's tabs and groups at launch (default `true`). A `--mcp` browser neither restores nor saves. The older `restore_tabs` key is ignored. |
