@@ -96,7 +96,7 @@ worst kind of configuration bug because there is no error to notice.
 | `theme.background` | Panel and window fill; its luminance also picks the light or dark egui base. |
 | `theme.text_color` | Chrome text, via `Visuals::override_text_color` — **when it is legible on `background`**, see below. |
 | `network.proxy` | Proxy for the HTTP requests ferrox makes itself: favicons (`ferrox-net`) and Claude API calls (`ferrox-ai`). Not page loads — WebView2 fetches those and takes its proxy from Windows. |
-| `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input. Empty leaves tabs blank. |
+| `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input; a browser page such as `ferrox://bookmarks` works too. Empty leaves tabs blank. |
 | `startup.restore_session` | Reopen the last session's tabs and groups at launch (default `true`). A `--mcp` browser neither restores nor saves. The older `restore_tabs` key is ignored. |
 | `ai.model` | The Claude model the AI sidebar asks. Unset means the default (`claude-opus-5-5`). Written by the sidebar's model picker; any model id may be set by hand. |
 | `downloads.dir` | Folder downloads are saved in. Empty (default) leaves the choice to WebView2, which uses the user's Downloads folder. A name already taken gets ` (1)`, ` (2)`… |

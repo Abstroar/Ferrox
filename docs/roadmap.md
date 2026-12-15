@@ -83,11 +83,8 @@ one, and it should not be the only one.
 
 ## Later — product
 
-- **Settings UI.** `config.toml` is edited by hand; nothing in the app can change
-  a setting.
 - **Move a tab to another profile.** Each profile is its own process, so this
   means handing the URL to another ferrox instance.
-- **History and bookmark management UI** beyond the sidebar list.
 
 ---
 
@@ -185,6 +182,10 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Settings, history and bookmark pages.** `ferrox://settings` edits the
+  profile and applies it live; `ferrox://history` searches, removes and clears;
+  `ferrox://bookmarks` filters, renames and removes. ⚙ in the toolbar, Ctrl+,
+  Ctrl+H and Ctrl+Shift+O open them.
 - **Moving tabs between groups.** Right-click a tab to move it, a group to
   ungroup or close it; empty groups disappear.
 - **Downloads shelf.** Progress, cancel and show-in-folder for each download,

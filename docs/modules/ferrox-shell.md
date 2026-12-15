@@ -199,6 +199,34 @@ Stage 1 asks the page for its text via a JS callback; stage 2 spawns the Claude
 request once that text arrives. Both stages deliver through `poll()`. The full
 sequence is in [architecture.md](../architecture.md#2-ai-sidebar--browser-asks-the-model).
 
+## Browser pages
+
+`ferrox://settings`, `ferrox://history` and `ferrox://bookmarks`
+(`InternalPage`) are drawn by egui, in `pages.rs`, as a `CentralPanel` added
+after every other panel. While one shows, `TabState::internal` is set and the
+tab's page view is hidden — nothing egui draws can overlap a page — and the web
+page under it is kept: Back (`leave_internal`) or any navigation returns to it.
+`title_short`, `live_url`, the status bar and `list_tabs` report the browser
+page; page events do not overwrite the address bar while it shows; and
+`switch_tab`/`close_tab_at` show a view only when its tab is not on one.
+
+They open from ⚙ in the toolbar, the keys below, the address bar, or the
+homepage setting. `open_internal` switches to a tab already showing the page,
+else reuses a blank tab or a browser page, else opens a tab. An MCP command
+that reads or acts on the page (`acts_on_page`) is refused on a browser page
+with an error saying so; `browser_go_back` and `browser_navigate` leave it.
+
+**Settings** edits a copy of the profile (`PagesState::settings`); Save writes
+`config.toml` through `apply_settings`, which applies everything that can
+change while running — theme, search, homepage, proxy, model and session
+restore at once, the download folder through `Engine::set_download_dir`, a
+shorter history now pruned. The `[mcp]` policy is shown, not edited: it is
+fixed for the life of the process. **History** lists the last 500 visits or
+search matches; × removes every visit to an address; Clear all asks once
+more. **Bookmarks** filters, renames (Enter or Save) and removes; removing one
+empties the star on tabs showing it. Times read as "5 min ago" up to
+yesterday, then as a UTC date.
+
 ## Tab groups
 
 A group is a name and a colour; a tab belongs to at most one
@@ -555,6 +583,9 @@ Handled as raw winit events before egui sees them (`run`, event loop):
 | Ctrl+D | Toggle bookmark |
 | Ctrl+F | Open find bar |
 | Ctrl+Shift+G | Name a group for the current tab |
+| Ctrl+, | Settings (`ferrox://settings`) |
+| Ctrl+H | History (`ferrox://history`) |
+| Ctrl+Shift+O | Bookmarks (`ferrox://bookmarks`) |
 | Alt+← / Alt+→ | Back / forward |
 | Esc | Close the find bar, else cancel the group-name field, else close the tab strip's menu |
 
@@ -566,7 +597,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-152 tests, covering everything here that runs without a window: the tool
+155 tests, covering everything here that runs without a window: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `address_to_url`,
 `page_origin`, `build_visuals` (including the readability guard on

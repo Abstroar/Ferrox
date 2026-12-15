@@ -63,6 +63,11 @@ closes). It neither restores nor saves the profile's session, so a model's
 tabs never become what you see at your next launch. It exists for that client; a browser you
 opened yourself, without `--mcp`, is unaffected.
 
+A tab can show one of the browser's own pages (`ferrox://settings`,
+`ferrox://history`, `ferrox://bookmarks`). `browser_get_url` and
+`browser_list_tabs` report it; tools that read or act on the page return an
+error naming it, and `browser_go_back` or `browser_navigate` leaves it.
+
 Requests run concurrently: each is its own task and its reply is written when
 it is ready, so a `browser_wait_for` does not hold up a screenshot asked for
 meanwhile. Replies can therefore arrive out of order, which JSON-RPC allows —

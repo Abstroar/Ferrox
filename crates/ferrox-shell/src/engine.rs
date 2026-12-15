@@ -60,6 +60,8 @@ pub(crate) trait Engine {
     /// Stop a download that is still running. `false` if there is no such
     /// download running.
     fn cancel_download(&self, id: u64) -> bool;
+    /// Where new downloads are saved; `None` leaves it to the engine.
+    fn set_download_dir(&mut self, dir: Option<PathBuf>);
 }
 
 /// What happens to a download. Downloads belong to the profile, not to the
@@ -142,8 +144,9 @@ pub(crate) struct WebView2 {
 #[derive(Clone)]
 struct Downloads {
     events: UnboundedSender<DownloadEvent>,
-    /// Where to save, when the profile names a folder.
-    dir: Option<PathBuf>,
+    /// Where to save, when the profile names a folder. Shared, so a change
+    /// in settings reaches views made before it.
+    dir: Rc<RefCell<Option<PathBuf>>>,
     next_id: Rc<Cell<u64>>,
     /// Downloads still running, kept to cancel them.
     #[cfg(windows)]
@@ -175,7 +178,7 @@ impl WebView2 {
                 events: downloads,
                 // Rebuilt from its parts, so `C:/x/y` becomes `C:\x\y`:
                 // WebView2 will not save to a path with mixed separators.
-                dir: download_dir.map(|d| d.components().collect()),
+                dir: Rc::new(RefCell::new(download_dir.map(|d| d.components().collect()))),
                 next_id: Rc::new(Cell::new(1)),
                 running: Rc::new(RefCell::new(HashMap::new())),
             },
@@ -250,6 +253,10 @@ impl Engine for WebView2 {
             tracing::warn!("WebView2 URL/history events unavailable: {e}");
         }
         Ok(Box::new(WebView2View { webview }))
+    }
+
+    fn set_download_dir(&mut self, dir: Option<PathBuf>) {
+        *self.downloads.dir.borrow_mut() = dir.map(|d| d.components().collect());
     }
 
     fn cancel_download(&self, id: u64) -> bool {
@@ -331,7 +338,8 @@ fn watch_downloads(
                 let mut suggested = PWSTR::null();
                 args.ResultFilePath(&mut suggested)?;
                 let mut path = PathBuf::from(take_pwstr(suggested));
-                if let (Some(dir), Some(name)) = (&downloads.dir, path.file_name()) {
+                let dir = downloads.dir.borrow().clone();
+                if let (Some(dir), Some(name)) = (&dir, path.file_name()) {
                     path = unique_path(dir, &name.to_string_lossy(), Path::exists);
                     args.SetResultFilePath(&HSTRING::from(path.as_path()))?;
                 }

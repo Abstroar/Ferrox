@@ -24,6 +24,8 @@
 mod audit;
 mod capture;
 mod engine;
+mod pages;
+use pages::PagesState;
 mod mcp;
 
 use anyhow::Result;
@@ -882,6 +884,65 @@ const GROUP_COLORS: &[[u8; 3]] = &[
 
 // ── Events relayed from engine callbacks → main thread ────────────────────────
 
+/// A page the browser draws itself, in place of the tab's web page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InternalPage {
+    Settings,
+    History,
+    Bookmarks,
+}
+
+impl InternalPage {
+    const ALL: [InternalPage; 3] = [Self::Settings, Self::History, Self::Bookmarks];
+
+    fn url(self) -> &'static str {
+        match self {
+            Self::Settings => "ferrox://settings",
+            Self::History => "ferrox://history",
+            Self::Bookmarks => "ferrox://bookmarks",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Settings",
+            Self::History => "History",
+            Self::Bookmarks => "Bookmarks",
+        }
+    }
+
+    /// `ferrox://settings`, with any case and a trailing `/`.
+    fn from_url(raw: &str) -> Option<Self> {
+        let raw = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+        Self::ALL.into_iter().find(|p| p.url() == raw)
+    }
+}
+
+/// Whether a command reads or acts on the active tab's web page — which, on
+/// a browser page, is hidden and not what the user sees.
+fn acts_on_page(cmd: &BrowserCommand) -> bool {
+    use BrowserCommand as C;
+    matches!(
+        cmd,
+        C::GetPageText { .. }
+            | C::GetPageHtml
+            | C::ExecuteJs { .. }
+            | C::Scroll { .. }
+            | C::FindText { .. }
+            | C::Screenshot { .. }
+            | C::ScreenshotElement { .. }
+            | C::Snapshot { .. }
+            | C::Click { .. }
+            | C::Hover { .. }
+            | C::Type { .. }
+            | C::Select { .. }
+            | C::PressKey { .. }
+            | C::WaitFor { .. }
+            | C::Reload
+            | C::GoForward
+    )
+}
+
 /// What a right-click in the tab strip opened. Drawn inline in the strip,
 /// not as a popup: anything egui draws over the page is hidden by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1189,6 +1250,9 @@ struct TabState {
     /// When the last navigation was aborted and at what URL, until a download
     /// claims it or `ABORT_GRACE` makes it a failure.
     aborted: Option<(Instant, String)>,
+    /// A browser page showing instead of the web page, whose view is hidden
+    /// meanwhile. The web page underneath is kept: Back returns to it.
+    internal: Option<InternalPage>,
     focus_address_bar: bool,
     group_id: Option<usize>,
     tab_id: String,
@@ -1241,6 +1305,7 @@ impl TabState {
             load_error: None,
             nav_waiters: Vec::new(),
             aborted: None,
+            internal: None,
             focus_address_bar: false,
             group_id: None,
             tab_id,
@@ -1258,6 +1323,9 @@ impl TabState {
     }
 
     fn title_short(&self) -> &str {
+        if let Some(page) = self.internal {
+            return page.title();
+        }
         if self.page_title.is_empty() {
             if self.current_url.is_empty() {
                 "New Tab"
@@ -1275,6 +1343,9 @@ impl TabState {
     /// what the model is told comes from here. Falls back to `current_url`
     /// before the first navigation, when there is no source yet.
     fn live_url(&self) -> String {
+        if let Some(page) = self.internal {
+            return page.url().to_string();
+        }
         if let Some(url) = &self.pending_url {
             return url.clone();
         }
@@ -1282,6 +1353,7 @@ impl TabState {
     }
 
     fn navigate(&mut self, url: String) {
+        self.leave_internal();
         self.pending_url = None;
         self.url_input = url.clone();
         self.nav_loading = true;
@@ -1289,8 +1361,23 @@ impl TabState {
     }
 
     fn go_back(&mut self) {
+        // Back from a browser page is the web page underneath it.
+        if self.leave_internal() {
+            return;
+        }
         self.nav_loading = true;
         self.view.go_back();
+    }
+
+    /// Stop showing a browser page and show the web page again. Whether one
+    /// was showing. Only an active tab is ever on one, so the view is shown.
+    fn leave_internal(&mut self) -> bool {
+        if self.internal.take().is_none() {
+            return false;
+        }
+        self.url_input = self.current_url.clone();
+        self.view.set_visible(true);
+        true
     }
 
     fn go_forward(&mut self) {
@@ -1305,7 +1392,8 @@ impl TabState {
 
     /// Whether going back can do anything; `true` when the engine has not said.
     fn can_go_back(&self) -> bool {
-        self.can_go.is_none_or(|(back, _)| back)
+        // From a browser page, Back returns to the web page under it.
+        self.internal.is_some() || self.can_go.is_none_or(|(back, _)| back)
     }
 
     fn can_go_forward(&self) -> bool {
@@ -1400,7 +1488,9 @@ impl TabState {
                     for w in &mut self.nav_waiters {
                         w.started = true;
                     }
-                    self.url_input = url;
+                    if self.internal.is_none() {
+                        self.url_input = url;
+                    }
                     self.nav_title = None;
                     self.visit_recorded = false;
                 }
@@ -1415,7 +1505,9 @@ impl TabState {
                     }
                     let moved = url != self.current_url;
                     self.current_url = url.clone();
-                    self.url_input = url.clone();
+                    if self.internal.is_none() {
+                        self.url_input = url.clone();
+                    }
                     // A new document is recorded by `NavFinished`. A same-document
                     // move is a visit too — an SPA's pages are all this — so it is
                     // recorded here, with the title the page has now.
@@ -1445,7 +1537,9 @@ impl TabState {
                         url
                     };
                     self.current_url = url.clone();
-                    self.url_input = url.clone();
+                    if self.internal.is_none() {
+                        self.url_input = url.clone();
+                    }
                     if outcome == LoadOutcome::Aborted {
                         // Undecided: see `settle_abort`. Waiters keep waiting.
                         self.nav_loading = false;
@@ -1673,6 +1767,10 @@ struct BrowserState {
     group_input_tab: Option<String>,
     /// The tab-strip menu open after a right-click, if any.
     strip_menu: Option<StripMenu>,
+    /// Started with `--mcp`.
+    mcp: bool,
+    /// The browser pages' own state.
+    pages: PagesState,
 
     bookmarks_cache: Vec<ferrox_store::Bookmark>,
     bookmarks_dirty: bool,
@@ -1805,6 +1903,8 @@ impl BrowserState {
             group_input: None,
             group_input_tab: None,
             strip_menu: None,
+            mcp,
+            pages: PagesState::default(),
             bookmarks_cache: Vec::new(),
             bookmarks_dirty: true,
             storage,
@@ -1868,6 +1968,12 @@ impl BrowserState {
         self.tabs.push(TabState::new(view, event_rx, tab_id));
         self.active_tab = self.tabs.len() - 1;
 
+        if url.is_none() {
+            if let Some(page) = InternalPage::from_url(&self.profile.startup.homepage) {
+                self.show_internal(page);
+                return;
+            }
+        }
         if let Some(target) = url.or_else(|| self.homepage_url()) {
             self.navigate_push(target);
         }
@@ -1888,6 +1994,11 @@ impl BrowserState {
     /// has already put something there.
     fn open_startup_page(&mut self) {
         if self.tabs.iter().any(|t| !t.url_input.is_empty()) {
+            return;
+        }
+        // A browser page as the home page: `ferrox://bookmarks`, say.
+        if let Some(page) = InternalPage::from_url(&self.profile.startup.homepage) {
+            self.show_internal(page);
             return;
         }
         if let Some(url) = self.homepage_url() {
@@ -1928,7 +2039,9 @@ impl BrowserState {
                 self.tabs[active].navigate(url);
             }
             self.apply_webview_bounds(active, self.sidebar_width_for(active));
-            self.tabs[active].view.set_visible(true);
+            self.tabs[active]
+                .view
+                .set_visible(self.tabs[active].internal.is_none());
             self.tabs[active].view.focus();
         }
         self.prune_empty_groups();
@@ -1944,7 +2057,8 @@ impl BrowserState {
             self.tabs[new_idx].navigate(url);
         }
         self.apply_webview_bounds(new_idx, self.sidebar_width_for(new_idx));
-        self.tabs[self.active_tab].view.set_visible(true);
+        let tab = &self.tabs[self.active_tab];
+        tab.view.set_visible(tab.internal.is_none());
         self.tabs[self.active_tab].view.focus();
     }
 
@@ -2358,6 +2472,65 @@ impl BrowserState {
         self.bookmarks_dirty = false;
     }
 
+    /// Show a browser page: switch to a tab already showing it, else use the
+    /// active tab if it is blank or on another browser page, else a new tab.
+    fn open_internal(&mut self, page: InternalPage) {
+        if let Some(i) = self.tabs.iter().position(|t| t.internal == Some(page)) {
+            self.switch_tab(i);
+            return;
+        }
+        let t = self.tab();
+        let blank = t.internal.is_some()
+            || (t.pending_url.is_none()
+                && !t.nav_loading
+                && (t.current_url.is_empty() || t.current_url == "about:blank"));
+        if !blank {
+            self.new_tab(Some("about:blank".into()));
+        }
+        self.show_internal(page);
+    }
+
+    /// Put a browser page in the active tab.
+    fn show_internal(&mut self, page: InternalPage) {
+        if page == InternalPage::Settings {
+            self.pages.settings = None;
+            self.pages.settings_notice = None;
+        }
+        self.pages.history = None;
+        self.pages.confirm_clear = false;
+        self.pages.bookmark_edit = None;
+        if page == InternalPage::Bookmarks {
+            self.refresh_bookmarks();
+        }
+        let tab = self.tab_mut();
+        tab.internal = Some(page);
+        tab.find_bar_open = false;
+        tab.url_input = page.url().to_string();
+        tab.view.set_visible(false);
+    }
+
+    /// Save the settings form and apply what can change while running.
+    fn apply_settings(&mut self, new: ferrox_config::ProfileConfig) -> Result<(), String> {
+        ferrox_config::save_profile(&new).map_err(|e| format!("{e:#}"))?;
+        let old = std::mem::replace(&mut self.profile, new);
+        let p = &self.profile;
+        self.keeps_session = p.startup.restore_session && !self.mcp;
+        if p.downloads.dir != old.downloads.dir {
+            let dir = Some(p.downloads.dir.trim())
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from);
+            self.engine.set_download_dir(dir);
+        }
+        if p.history.keep_days != old.history.keep_days {
+            if let Some(store) = &self.store {
+                let days = p.history.keep_days;
+                self.storage
+                    .check("prune history", store.prune_history(days));
+            }
+        }
+        Ok(())
+    }
+
     fn toggle_bookmark(&mut self) {
         let url = self.tab().current_url.clone();
         let title = if self.tab().page_title.is_empty() {
@@ -2408,6 +2581,16 @@ impl BrowserState {
     }
 
     fn dispatch_command(&mut self, cmd: BrowserCommand, tx: oneshot::Sender<BrowserResponse>) {
+        if let Some(page) = self.tab().internal {
+            if acts_on_page(&cmd) {
+                let _ = tx.send(BrowserResponse::Error(format!(
+                    "the active tab shows {}, a browser page rather than a web page: \
+                     navigate it, go back, or switch to another tab",
+                    page.url()
+                )));
+                return;
+            }
+        }
         match cmd {
             BrowserCommand::Navigate { url } => {
                 // Answered when the load ends: an error if it failed, so the
@@ -2430,7 +2613,10 @@ impl BrowserState {
                     .map(|(i, t)| ferrox_api::TabInfo {
                         id: t.tab_id.clone(),
                         url: t.live_url(),
-                        title: t.page_title.clone(),
+                        title: match t.internal {
+                            Some(page) => page.title().to_string(),
+                            None => t.page_title.clone(),
+                        },
                         active: i == self.active_tab,
                     })
                     .collect();
@@ -3272,6 +3458,10 @@ fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
     if state.shelf_showing() {
         draw_download_shelf(ctx, state);
     }
+    // Last: the central panel takes what the other panels leave.
+    if let Some(page) = state.tab().internal {
+        egui::CentralPanel::default().show(ctx, |ui| pages::draw(ui, state, page));
+    }
 }
 
 /// The downloads, newest first, in a strip above the status bar: progress
@@ -3412,6 +3602,13 @@ fn draw_toolbar(ctx: &egui::Context, state: &mut BrowserState) -> bool {
                 } else {
                     "☆"
                 };
+                if ui
+                    .button("⚙")
+                    .on_hover_text("Settings, history and bookmarks  (Ctrl+,)")
+                    .clicked()
+                {
+                    state.open_internal(InternalPage::Settings);
+                }
                 if !state.downloads.is_empty() {
                     let running = state
                         .downloads
@@ -3464,7 +3661,9 @@ fn draw_toolbar(ctx: &egui::Context, state: &mut BrowserState) -> bool {
                     let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     if go || enter {
                         let raw = state.tab().url_input.clone();
-                        if !raw.is_empty() {
+                        if let Some(page) = InternalPage::from_url(&raw) {
+                            state.show_internal(page);
+                        } else if !raw.is_empty() {
                             let url = address_to_url(&raw, state.profile.search.template());
                             state.tab_mut().url_input = url.clone();
                             state.navigate_push(url);
@@ -4094,11 +4293,15 @@ fn draw_status_bar(ctx: &egui::Context, state: &mut BrowserState) {
                     }
                     return;
                 }
-                let url = &state.tab().current_url;
+                let tab = state.tab();
+                let url = match tab.internal {
+                    Some(page) => page.url(),
+                    None => tab.current_url.as_str(),
+                };
                 if url.is_empty() {
                     ui.label("Ready");
                 } else {
-                    ui.label(url.as_str());
+                    ui.label(url);
                 }
             });
         });
@@ -4798,6 +5001,18 @@ impl ApplicationHandler for App {
                                     st.tab_mut().focus_find_bar = true;
                                     window.request_redraw();
                                 }
+                                "h" | "H" if !st.shift_held => {
+                                    st.open_internal(InternalPage::History);
+                                    window.request_redraw();
+                                }
+                                "o" | "O" if st.shift_held => {
+                                    st.open_internal(InternalPage::Bookmarks);
+                                    window.request_redraw();
+                                }
+                                "," => {
+                                    st.open_internal(InternalPage::Settings);
+                                    window.request_redraw();
+                                }
                                 "g" | "G" if st.shift_held => {
                                     st.group_input = Some(String::new());
                                     window.request_redraw();
@@ -4975,11 +5190,28 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |_| {});
         let font = egui::FontId::proportional(12.0);
-        let missing: Vec<char> = "◀▶⏵⏷⟳☆★⬇×⊗⊞⏳…“”⚠·—"
+        let missing: Vec<char> = "◀▶⏵⏷⟳☆★⬇×⊗⊞⏳…“”⚠·—⚙"
             .chars()
             .filter(|c| !ctx.fonts(|f| f.has_glyph(&font, *c)))
             .collect();
         assert!(missing.is_empty(), "not in the font: {missing:?}");
+    }
+
+    #[test]
+    fn browser_pages_are_found_by_their_address() {
+        assert_eq!(
+            InternalPage::from_url(" FERROX://Settings/ "),
+            Some(InternalPage::Settings)
+        );
+        assert_eq!(
+            InternalPage::from_url("ferrox://history"),
+            Some(InternalPage::History)
+        );
+        assert_eq!(InternalPage::from_url("ferrox://nope"), None);
+        assert_eq!(InternalPage::from_url("https://example.com"), None);
+        for page in InternalPage::ALL {
+            assert_eq!(InternalPage::from_url(page.url()), Some(page));
+        }
     }
 
     #[test]
