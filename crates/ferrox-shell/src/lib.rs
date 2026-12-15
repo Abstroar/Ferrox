@@ -96,8 +96,7 @@ impl JsTransformer {
         match self {
             Self::Html => BrowserResponse::Html(decode_js_string(raw)),
             Self::Exec => {
-                let val =
-                    serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::String(raw));
+                let val = serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw));
                 BrowserResponse::JsResult(val)
             }
             // A script that threw comes back as `null`; a page that replaced a

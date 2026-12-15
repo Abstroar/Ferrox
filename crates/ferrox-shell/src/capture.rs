@@ -113,7 +113,11 @@ fn decode_reply(reply: &str) -> Result<Vec<u8>, String> {
 /// will fire it. Calls after the first are dropped.
 #[cfg(windows)]
 #[derive(Clone)]
-struct Answer(std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(Result<Vec<u8>, String>)>>>>);
+struct Answer(std::rc::Rc<std::cell::RefCell<Option<Reply>>>);
+
+/// What a capture is answered with: the PNG, or why there is none.
+#[cfg(windows)]
+type Reply = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
 
 #[cfg(windows)]
 impl Answer {
@@ -291,7 +295,8 @@ pub struct ElementBox {
 /// is rounded outwards, so an element is never shaved by a pixel. `None` when
 /// nothing of it is inside the capture.
 pub fn element_region(b: &ElementBox, png_w: u32, png_h: u32) -> Option<(Region, bool)> {
-    if !(b.viewport_width > 0.0) || png_w == 0 || png_h == 0 {
+    // NaN, from a page that reported nothing, is as unusable as zero.
+    if b.viewport_width.is_nan() || b.viewport_width <= 0.0 || png_w == 0 || png_h == 0 {
         return None;
     }
     let s = f64::from(png_w) / b.viewport_width;

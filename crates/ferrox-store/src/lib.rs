@@ -359,7 +359,7 @@ impl Store {
     /// Fuzzy-match recent history by URL or title substring, most recent first.
     /// Deduplicates by URL (keeping the most recent visit).
     pub fn search_history(&self, query: &str, limit: u32) -> Result<Vec<HistoryEntry>> {
-        let pattern = format!("%{}%", query.replace('%', "").replace('_', ""));
+        let pattern = format!("%{}%", query.replace(['%', '_'], ""));
         let mut stmt = self.conn.prepare(
             "SELECT url, title, MAX(visited_at) AS visited_at
              FROM history

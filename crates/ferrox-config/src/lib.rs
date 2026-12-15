@@ -797,8 +797,10 @@ mod tests {
 
     #[test]
     fn theme_rgb_parsing() {
-        let mut theme = ThemeConfig::default();
-        theme.primary_color = "#ff0000".to_string();
+        let theme = ThemeConfig {
+            primary_color: "#ff0000".to_string(),
+            ..Default::default()
+        };
         assert_eq!(theme.primary_rgb(), [255, 0, 0]);
     }
 
