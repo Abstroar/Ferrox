@@ -95,7 +95,11 @@ Not urgent, but it compounds.
 - **A GPU chrome path.** egui is rasterised by scalar CPU code
   (`paint_egui_software`). The old wgpu backend was welded to the deleted render
   pipeline and has been removed — a new one via `egui-wgpu` would be a clean
-  rewrite, not a restoration.
+  rewrite, not a restoration. A smaller step: upgrade egui to 0.34 and use
+  `egui_software_backend`.
+- **Speed.** [performance.md](performance.md) lists what profiling found left
+  to do: waking the event loop on events instead of every 16 ms, full-page
+  screenshots without resizing the page, and suspending background tabs.
 
 ---
 
@@ -248,3 +252,7 @@ For context on how the current shape came about.
   - Tests: 73 offline, up from 31 — 26 in `ferrox-shell`, which had none, and an
     extracted `ferrox-ai` SSE parser tested against splits mid-line and
     mid-UTF-8.
+- **Profiling.** `tools/perf/run.py` drives a fixed scenario and weighs every
+  process; a `profiling` build records `tracing` spans to a Perfetto trace
+  ([performance.md](performance.md)). The first run found screenshots taking
+  1.0–1.6 s and chrome repaints 6.6 ms; they now take 0.3 s and 3.1 ms.

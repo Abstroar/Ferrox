@@ -84,13 +84,14 @@ WebView may only be touched from the main thread.
 
 [`docs/`](docs/) — [architecture](docs/architecture.md) ·
 [LLM integration](docs/llm-integration.md) ·
-[development](docs/development.md) · [roadmap](docs/roadmap.md) ·
+[development](docs/development.md) · [performance](docs/performance.md) ·
+[roadmap](docs/roadmap.md) ·
 [per-module docs](docs/modules/)
 
 ## Tests
 
 ```bash
-cargo test --workspace              # 73, all offline
+cargo test --workspace              # 296, all offline
 cargo test --workspace -- --ignored # + 2 that hit the network
 ```
 

@@ -17,6 +17,8 @@ That is the entire public API. It returns when the window closes.
 
 - Owns the winit event loop and the single OS window
 - Rasterises the egui chrome on the CPU and blits it with softbuffer
+- Marks its frames, event-loop ticks and MCP commands with `trace`-level
+  `tracing` spans, which a profiling build records ([performance.md](../performance.md))
 - Creates and positions one page view per tab through the page engine (`engine.rs`; WebView2 via `wry`)
 - Holds the tokio runtime that background work runs on
 - Owns `BrowserState`, the whole of a browsing session
@@ -364,10 +366,17 @@ when a matching event arrives or their time is up. After each pass,
 
 ## Screenshot capture
 
-`capture.rs` reaches past `wry` — which has no capture API in 0.40 — to
-WebView2's `ICoreWebView2::CapturePreview`, via `WebViewExtWindows::controller()`.
-The bytes land in an `IStream` created with `CreateStreamOnHGlobal`, which
-`read_stream` rewinds and drains.
+`capture.rs` reaches past `wry` — which has no capture API in 0.40 — to the
+WebView2 controller (`WebViewExtWindows::controller()`) and calls the DevTools
+protocol's `Page.captureScreenshot` with `fromSurface: false`. The reply is
+JSON with the PNG in base64, which `decode_reply` unpacks.
+
+It used `ICoreWebView2::CapturePreview` until profiling showed why captures
+were slow: that call, like the protocol reading the composited surface, waits
+for the compositor's next frame, which took from 50 ms to 1.6 s depending on
+whether the window was in front. `fromSurface: false` has the renderer paint
+the view afresh and takes about 270 ms every time, with the same picture
+(animations, scrollbars and all). See [performance.md](../performance.md).
 
 Two things about it are worth knowing before changing it:
 
@@ -376,7 +385,7 @@ Two things about it are worth knowing before changing it:
   down a channel, exactly like a JS callback, and why `Answer` uses `Rc` rather
   than `Arc`.
 - **`done` can be called from two places**: the completion handler, or the early
-  return taken when `CapturePreview` refuses the request and so never arms that
+  return taken when WebView2 refuses the call and so never arms that
   handler. `Answer` is a single-shot cell that lets either win without the caller
   having to supply a clonable closure — dropping the second call rather than
   double-answering a `oneshot`.
@@ -388,7 +397,7 @@ capture by cropping one (both below).
 
 ### Full-page capture
 
-`CapturePreview` cannot see past the viewport, so `full_page` makes the viewport
+A capture cannot see past the viewport, so `full_page` makes the viewport
 as tall as the document for the length of one capture. That is not one request
 and one callback, so it does not go through a `PendingMap`. It is a `FullPageJob`
 with a stage, advanced from `poll()` by `poll_full_page`:
@@ -433,7 +442,7 @@ settle probes and the paint grace. Why resize rather than scroll-and-stitch is i
 
 ### Sizing
 
-`CapturePreview` hands back a PNG of whatever the viewport happens to be.
+The capture hands back a PNG of whatever the viewport happens to be.
 `fit` (in `capture.rs`) turns that into the image a particular request asked for, and it
 is the half of `capture.rs` that is not COM — bytes in, bytes out, testable
 anywhere the crate builds.
@@ -607,9 +616,12 @@ Measured: 75–110 ms per action including the MCP round trip.
 
 ## Rendering the chrome
 
-egui is rasterised by hand (`paint_egui_software`, `:1400`): walk each clipped
+egui is rasterised by hand (`paint_egui_software`): walk each clipped
 primitive, scan-convert every triangle, interpolate barycentric colour, sample
 the font atlas, alpha-blend into the softbuffer. Scalar Rust, no SIMD, no GPU.
+A triangle whose three corners share one colour and one atlas point, which is
+most of the chrome, has its colour worked out once rather than per pixel
+(`shade`, then `over` to blend); that halved a repaint, to about 3 ms.
 
 It is correct and it is the frame-time floor. A GPU path existed once but was
 welded to the deleted render pipeline and has been removed; re-adding one via

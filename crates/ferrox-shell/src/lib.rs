@@ -502,7 +502,7 @@ enum ElementShotStage {
         until: Instant,
         measure: ElementMeasure,
     },
-    /// `CapturePreview` is running.
+    /// The capture is running.
     Capturing { measure: ElementMeasure },
 }
 
@@ -518,6 +518,10 @@ enum ElementShotEvent {
 /// MCP command waits to be picked up. Waking costs a few `try_recv`s; only a
 /// change repaints.
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Logs, once, that the window has been drawn: the start-up mark a profiling
+/// trace measures to (`docs/performance.md`).
+static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
 
 /// How long a command waits for its WebView2 callback before its reply channel
 /// is dropped. Applies to JS injection and to viewport capture alike.
@@ -644,7 +648,7 @@ impl PendingCaptureMap {
 
 // -- Full-page capture --------------------------------------------------------
 //
-// `CapturePreview` photographs the viewport, so a full-page capture is made by
+// A capture photographs the viewport, so a full-page capture is made by
 // briefly *making the viewport the page*: resize the WebView to the document
 // height, capture, put it back. Unlike everything above it, that is not one
 // request and one callback - it is measure, resize, wait, capture, restore, with
@@ -737,7 +741,7 @@ enum FullPageStage {
     },
     /// The page reported the new height. Letting it paint before capturing.
     Painting { until: Instant },
-    /// `CapturePreview` is running.
+    /// The capture is running.
     Capturing,
 }
 
@@ -2363,7 +2367,7 @@ impl BrowserState {
         }
         self.mcp_pending_js.expire(JS_CALLBACK_TIMEOUT);
 
-        // Same again for viewport captures. CapturePreview's completion handler
+        // Same again for viewport captures. The capture's completion handler
         // already ran on this thread; this is where its bytes become a response.
         while let Ok((id, result)) = self.mcp_capture_rx.try_recv() {
             self.mcp_pending_capture.complete(id, result);
@@ -2717,6 +2721,7 @@ impl BrowserState {
             .audit
             .start(self.store.as_ref(), &mut self.storage, &cmd, tx);
         let tool = audit::tool_name(&cmd);
+        let _span = tracing::trace_span!("command", tool).entered();
         if !self.tool_policy.permits(tool) {
             let why = match &self.tool_policy.error {
                 Some(e) => e.clone(),
@@ -4846,56 +4851,79 @@ fn paint_egui_software(
                 let x1 = max_x.min(clip_x1).min(win_w as i32 - 1);
                 let y0 = min_y.max(clip_y0).max(0);
                 let y1 = max_y.min(clip_y1).min(win_h as i32 - 1);
+                // Most of the chrome is flat: panel and button backgrounds,
+                // separators, where all three corners have one colour and one
+                // texture point. Their colour is worked out once, not per pixel.
+                let flat = (v0.color == v1.color
+                    && v1.color == v2.color
+                    && v0.uv == v1.uv
+                    && v1.uv == v2.uv)
+                    .then(|| shade(v0.color, use_atlas.then(|| atlas.sample(v0.uv.x, v0.uv.y))));
+                if flat.is_some_and(|c| c[3] == 0) {
+                    continue;
+                }
                 for iy in y0..=y1 {
+                    let row = iy as usize * win_w as usize;
                     for ix in x0..=x1 {
                         let fx = ix as f32 + 0.5;
                         let fy = iy as f32 + 0.5;
                         if !point_in_triangle(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]) {
                             continue;
                         }
-                        let (bx, by, bz) =
-                            barycentric(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]);
-                        let vr = blend_u8(v0.color.r(), v1.color.r(), v2.color.r(), bx, by, bz);
-                        let vg = blend_u8(v0.color.g(), v1.color.g(), v2.color.g(), bx, by, bz);
-                        let vb = blend_u8(v0.color.b(), v1.color.b(), v2.color.b(), bx, by, bz);
-                        let va = blend_u8(v0.color.a(), v1.color.a(), v2.color.a(), bx, by, bz);
-                        let (r, g, b, a) = if use_atlas {
-                            let u = bx * v0.uv.x + by * v1.uv.x + bz * v2.uv.x;
-                            let v = bx * v0.uv.y + by * v1.uv.y + bz * v2.uv.y;
-                            let tex = atlas.sample(u, v);
-                            (
-                                (vr as u32 * tex[0] as u32 / 255) as u8,
-                                (vg as u32 * tex[1] as u32 / 255) as u8,
-                                (vb as u32 * tex[2] as u32 / 255) as u8,
-                                (va as u32 * tex[3] as u32 / 255) as u8,
-                            )
-                        } else {
-                            (vr, vg, vb, va)
+                        let [r, g, b, a] = match flat {
+                            Some(c) => c,
+                            None => {
+                                let (bx, by, bz) =
+                                    barycentric(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]);
+                                let vr =
+                                    blend_u8(v0.color.r(), v1.color.r(), v2.color.r(), bx, by, bz);
+                                let vg =
+                                    blend_u8(v0.color.g(), v1.color.g(), v2.color.g(), bx, by, bz);
+                                let vb =
+                                    blend_u8(v0.color.b(), v1.color.b(), v2.color.b(), bx, by, bz);
+                                let va =
+                                    blend_u8(v0.color.a(), v1.color.a(), v2.color.a(), bx, by, bz);
+                                let tex = use_atlas.then(|| {
+                                    let u = bx * v0.uv.x + by * v1.uv.x + bz * v2.uv.x;
+                                    let v = bx * v0.uv.y + by * v1.uv.y + bz * v2.uv.y;
+                                    atlas.sample(u, v)
+                                });
+                                shade(egui::Color32::from_rgba_premultiplied(vr, vg, vb, va), tex)
+                            }
                         };
                         if a == 0 {
                             continue;
                         }
-                        let idx = iy as usize * win_w as usize + ix as usize;
-                        if idx >= buf.len() {
+                        let Some(px_out) = buf.get_mut(row + ix as usize) else {
                             continue;
-                        }
-                        let existing = buf[idx];
-                        let dst_r = ((existing >> 16) & 0xFF) as u8;
-                        let dst_g = ((existing >> 8) & 0xFF) as u8;
-                        let dst_b = (existing & 0xFF) as u8;
-                        let af = a as f32 / 255.0;
-                        let out_r = (r as f32 * af + dst_r as f32 * (1.0 - af)) as u8;
-                        let out_g = (g as f32 * af + dst_g as f32 * (1.0 - af)) as u8;
-                        let out_b = (b as f32 * af + dst_b as f32 * (1.0 - af)) as u8;
-                        buf[idx] = (0xFF << 24)
-                            | ((out_r as u32) << 16)
-                            | ((out_g as u32) << 8)
-                            | out_b as u32;
+                        };
+                        *px_out = over(*px_out, [r, g, b, a]);
                     }
                 }
             }
         }
     }
+}
+
+/// A vertex colour times a texel, as egui means it: each channel scaled.
+#[inline]
+fn shade(c: egui::Color32, tex: Option<[u8; 4]>) -> [u8; 4] {
+    let c = [c.r(), c.g(), c.b(), c.a()];
+    match tex {
+        None => c,
+        Some(t) => std::array::from_fn(|i| (c[i] as u32 * t[i] as u32 / 255) as u8),
+    }
+}
+
+/// `src` drawn over the 0RGB pixel `dst` with `src`'s alpha; opaque result.
+#[inline]
+fn over(dst: u32, [r, g, b, a]: [u8; 4]) -> u32 {
+    if a == 255 {
+        return 0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+    }
+    let a = a as u32;
+    let mix = |s: u8, d: u32| (s as u32 * a + (d & 0xFF) * (255 - a) + 127) / 255;
+    0xFF00_0000 | mix(r, dst >> 16) << 16 | mix(g, dst >> 8) << 8 | mix(b, dst)
 }
 
 #[inline]
@@ -5350,6 +5378,7 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::RedrawRequested => {
+                let _frame = tracing::trace_span!("frame").entered();
                 // Only on a change: setting a window's title makes Windows
                 // repaint it, which arrives as another RedrawRequested, so
                 // setting it every frame kept the window painting forever.
@@ -5370,6 +5399,7 @@ impl ApplicationHandler for App {
                 let win_h = size.height.max(1);
 
                 let raw_input = egui_state.take_egui_input(window);
+                let egui_span = tracing::trace_span!("frame.egui").entered();
                 let full_output = egui_ctx.run(raw_input, |ctx| {
                     if let Some(p) = picker {
                         draw_profile_picker(ctx, p);
@@ -5377,6 +5407,7 @@ impl ApplicationHandler for App {
                         draw_chrome(ctx, st);
                     }
                 });
+                drop(egui_span);
                 egui_state.handle_platform_output(window, full_output.platform_output);
                 // egui says when it next wants a frame; "never" is a huge
                 // duration, which must not be added to an Instant.
@@ -5418,10 +5449,14 @@ impl ApplicationHandler for App {
                     )
                     .expect("resize softbuffer");
 
+                let raster_span = tracing::trace_span!("frame.raster").entered();
                 let mut buf = surface.buffer_mut().expect("softbuffer buffer");
                 buf.fill(0xFF_F8_F8_F8_u32);
 
-                let clipped = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                let clipped = {
+                    let _t = tracing::trace_span!("frame.tessellate").entered();
+                    egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point)
+                };
                 paint_egui_software(
                     &clipped,
                     atlas,
@@ -5430,7 +5465,12 @@ impl ApplicationHandler for App {
                     win_h,
                     full_output.pixels_per_point,
                 );
-                buf.present().expect("softbuffer present");
+                drop(raster_span);
+                {
+                    let _t = tracing::trace_span!("frame.present").entered();
+                    buf.present().expect("softbuffer present");
+                }
+                FIRST_FRAME.call_once(|| tracing::trace!("first frame"));
             }
 
             _ => {}
@@ -5453,8 +5493,10 @@ impl ApplicationHandler for App {
         else {
             return;
         };
+        let _tick = tracing::trace_span!("tick").entered();
         let mut redraw = false;
         if let Some(st) = browser_state.as_mut() {
+            let _t = tracing::trace_span!("tick.poll").entered();
             redraw |= st.poll();
         }
         // Poll the MCP command bus (non-blocking — never stalls the event loop).
@@ -5502,6 +5544,25 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blending_covers_opaque_clear_and_half_alpha() {
+        let dst = 0xFF_00_00_00; // black
+        assert_eq!(over(dst, [10, 20, 30, 255]), 0xFF_0A_14_1E);
+        assert_eq!(over(0xFF_10_20_30, [200, 200, 200, 0]), 0xFF_10_20_30);
+        assert_eq!(over(0xFF_FF_FF_FF, [0, 0, 0, 128]) & 0xFF, 127);
+        assert_eq!(
+            shade(
+                egui::Color32::from_rgba_premultiplied(255, 128, 0, 255),
+                Some([255, 255, 255, 255])
+            ),
+            [255, 128, 0, 255]
+        );
+        assert_eq!(
+            shade(egui::Color32::WHITE, Some([0, 0, 0, 128])),
+            [0, 0, 0, 128]
+        );
+    }
 
     /// Every symbol the chrome draws must be in egui's bundled fonts, or it
     /// shows as an empty box — as `▼` on group labels and `✕` once did.

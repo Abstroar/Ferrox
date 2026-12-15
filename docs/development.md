@@ -20,14 +20,19 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 294 tests, all offline
+cargo test --workspace             # 296 tests, all offline
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
 cargo clippy --workspace -- -D warnings
 
 RUST_LOG=ferrox=debug cargo run    # verbose; logs go to stderr
+
+python tools/perf/run.py --compare tools/perf/baseline.json   # profile
 ```
+
+Before and after a change that could cost time or memory, run the profiling
+script; [performance.md](performance.md) explains it and the other tools.
 
 The first build takes a while — `rusqlite` compiles SQLite from C and `wry`
 pulls the WebView2 bindings.
@@ -38,6 +43,7 @@ pulls the WebView2 bindings.
 |---|---|
 | `ANTHROPIC_API_KEY` | Fallback Claude key. The profile's stored key wins if set. |
 | `RUST_LOG` | Log filter. Default `ferrox=info`. |
+| `FERROX_TRACE` | In a `--features profiling` build, write a timing trace to this file. |
 
 Outbound HTTP — favicons and Claude requests — goes through the profile's
 `network.proxy` setting, not through `HTTP_PROXY`. Page loads take their proxy
@@ -96,11 +102,11 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-294 offline tests, unevenly distributed:
+296 offline tests, unevenly distributed:
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 178 | MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-shell` | 180 | MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, chrome blending, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
 | `ferrox-api` | 39 | Command bus, event marks, event serialisation and filters |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
 | `ferrox-config` | 17 | Defaults and parsing; session save, backup fallback and legacy import against a temp dir |

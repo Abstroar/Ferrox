@@ -1,8 +1,9 @@
 //! Page capture, and sizing it to something worth sending.
 //!
 //! `wry 0.40` exposes no screenshot API. It does expose the underlying WebView2
-//! controller on Windows (`WebViewExtWindows::controller()`), and WebView2 has
-//! `ICoreWebView2::CapturePreview`. This module is the bridge between the two.
+//! controller on Windows (`WebViewExtWindows::controller()`), through which
+//! the DevTools protocol's `Page.captureScreenshot` can be called. This module
+//! is the bridge between the two.
 //!
 //! # Threading
 //!
@@ -15,7 +16,7 @@
 //!
 //! # What is captured
 //!
-//! `CapturePreview` renders the WebView's **viewport** — what is on screen right
+//! The capture is of the WebView's **viewport** — what is on screen right
 //! now, not the whole document. ferrox sizes each WebView to the content area
 //! below the chrome, so a capture contains the page and none of ferrox's own
 //! toolbar, tab strip, or sidebar. For a model driving the page that is the
@@ -43,59 +44,69 @@ use ferrox_api::{CaptureOptions, CaptureScope, CapturedImage, ImageFormat};
 /// human-readable reason it could not be produced. It is never called twice and
 /// never dropped without being called — except if WebView2 itself abandons the
 /// request, which is why callers register the pending capture with a timeout.
+///
+/// This asks the DevTools protocol (`Page.captureScreenshot`) with
+/// `fromSurface: false`, which has the renderer paint the view afresh, rather
+/// than `ICoreWebView2::CapturePreview`. Both give the same picture, but
+/// `CapturePreview`, and the protocol reading the composited surface, wait for
+/// the compositor's next frame, which took anywhere from 50 ms to 1.6 s
+/// depending on whether the window was in front. Painting afresh takes about
+/// 270 ms every time. Measured with `tools/perf`; see `docs/performance.md`.
 #[cfg(windows)]
 pub fn capture_png(webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
-    use webview2_com::CapturePreviewCompletedHandler;
-    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
-    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::{HSTRING, PCWSTR};
     use wry::WebViewExtWindows;
 
     // Two paths can reach `done`: the completion handler, or the early return
-    // taken when `CapturePreview` refuses the request and so never invokes that
-    // handler. Exactly one of them happens, but the compiler cannot see that, and
-    // `done` is `FnOnce`. The cell lets either be the one to call it while
-    // guaranteeing it fires at most once. `Rc` and not `Arc` on purpose: both
-    // paths are the main thread, which is the only thread allowed near a WebView.
+    // taken when the call is refused and so never invokes that handler. The
+    // cell lets either be the one to call it, at most once. `Rc` and not `Arc`
+    // on purpose: both paths are the main thread.
     let done = Answer::new(done);
-
-    // `fdeleteonrelease = true` hands the backing HGLOBAL's lifetime to the
-    // stream, so dropping the stream frees the pixels.
-    let stream = match unsafe { CreateStreamOnHGlobal(None, true) } {
-        Ok(s) => s,
-        Err(e) => return done.send(Err(format!("could not allocate a capture buffer: {e}"))),
-    };
-
     let core = match unsafe { webview.controller().CoreWebView2() } {
         Ok(c) => c,
         Err(e) => return done.send(Err(format!("WebView2 controller unavailable: {e}"))),
     };
-
-    // The handler holds the only other reference to the stream, so the bytes stay
-    // alive until the capture completes even though `stream` goes out of scope.
-    // `webview2-com` turns the callback's raw HRESULT into a `Result` before it
-    // reaches us, so `outcome` is already "did the capture succeed".
-    let stream_for_handler = stream.clone();
-    let handler_answer = done.clone();
-    let handler = CapturePreviewCompletedHandler::create(Box::new(move |outcome| {
-        handler_answer.send(
-            outcome
+    let started = std::time::Instant::now();
+    let answer = done.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |outcome, reply: String| {
+            let png = outcome
                 .map_err(|e| format!("capture failed: {e}"))
-                .and_then(|()| read_stream(&stream_for_handler)),
-        );
-        Ok(())
-    }));
-
+                .and_then(|()| decode_reply(&reply));
+            tracing::debug!(
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                bytes = png.as_ref().map_or(0, Vec::len),
+                "page captured"
+            );
+            answer.send(png);
+            Ok(())
+        },
+    ));
+    let method = HSTRING::from("Page.captureScreenshot");
+    let params = HSTRING::from(r#"{"format":"png","fromSurface":false}"#);
     if let Err(e) = unsafe {
-        core.CapturePreview(
-            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-            &stream,
-            &handler,
-        )
+        core.CallDevToolsProtocolMethod(PCWSTR(method.as_ptr()), PCWSTR(params.as_ptr()), &handler)
     } {
         // The handler was never armed, so nothing else will answer this request.
-        // Reporting here is what keeps the caller from waiting out its timeout.
         done.send(Err(format!("could not start capture: {e}")));
     }
+}
+
+/// The PNG in a `Page.captureScreenshot` reply: `{"data": "<base64>"}`.
+fn decode_reply(reply: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+
+    let v: serde_json::Value =
+        serde_json::from_str(reply).map_err(|e| format!("capture reply was not JSON: {e}"))?;
+    let data = v["data"].as_str().ok_or("capture reply had no image")?;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("capture reply was not base64: {e}"))?;
+    if png.is_empty() {
+        return Err("capture produced no image data".to_string());
+    }
+    Ok(png)
 }
 
 /// A `FnOnce` callback that several code paths may hold, of which at most one
@@ -118,53 +129,6 @@ impl Answer {
             f(result);
         }
     }
-}
-
-/// Drain an `IStream` from position zero into a byte vector.
-///
-/// WebView2 leaves the stream seeked to the end of what it wrote, so the rewind
-/// is not optional. `Read` reports a short count at the end of the stream rather
-/// than an error, which is the loop's exit condition.
-#[cfg(windows)]
-fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Result<Vec<u8>, String> {
-    use windows::Win32::System::Com::STREAM_SEEK_SET;
-
-    /// Chunk size for draining the capture stream. A 1280×800 PNG of a text page
-    /// is a few hundred KB, so this is a handful of iterations, not hundreds.
-    const CHUNK: usize = 64 * 1024;
-
-    unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }
-        .map_err(|e| format!("could not rewind the capture buffer: {e}"))?;
-
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let mut read: u32 = 0;
-        let hr = unsafe {
-            stream.Read(
-                buf.as_mut_ptr() as *mut std::ffi::c_void,
-                CHUNK as u32,
-                Some(&mut read),
-            )
-        };
-        // S_FALSE means "fewer bytes than asked for", which is normal at the end
-        // of the stream — only a genuine failure is an error.
-        if hr.is_err() {
-            return Err(format!(
-                "could not read the capture buffer: {}",
-                hr.message()
-            ));
-        }
-        if read == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..read as usize]);
-    }
-
-    if out.is_empty() {
-        return Err("capture produced no image data".to_string());
-    }
-    Ok(out)
 }
 
 /// Non-Windows stub. ferrox targets WebView2, so this path is unreachable in
@@ -488,7 +452,22 @@ fn encode(img: &image::DynamicImage, format: ImageFormat) -> Result<Vec<u8>, Str
 mod tests {
     use super::*;
 
-    /// A PNG of the requested size, standing in for what `CapturePreview` hands
+    #[test]
+    fn a_capture_reply_decodes_to_its_png_and_a_bad_one_is_an_error() {
+        use base64::Engine as _;
+        let bytes = png(4, 3);
+        let reply = serde_json::json!({
+            "data": base64::engine::general_purpose::STANDARD.encode(&bytes)
+        })
+        .to_string();
+        assert_eq!(decode_reply(&reply).unwrap(), bytes);
+        assert!(decode_reply("not json").is_err());
+        assert!(decode_reply("{}").is_err());
+        assert!(decode_reply(r#"{"data":"%%%"}"#).is_err());
+        assert!(decode_reply(r#"{"data":""}"#).is_err());
+    }
+
+    /// A PNG of the requested size, standing in for what a capture hands
     /// back. Flat colour, so the file stays small.
     fn png(w: u32, h: u32) -> Vec<u8> {
         encode_test_png(image::RgbaImage::from_pixel(

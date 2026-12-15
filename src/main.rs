@@ -114,13 +114,7 @@ fn main() -> Result<()> {
     // JSON-RPC transport: a single log line written there corrupts it and the
     // MCP client drops the connection. stderr is also simply the right place
     // for diagnostics, so this holds in every mode.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ferrox=info".into()),
-        )
-        .init();
+    let _trace = init_logging();
 
     match command {
         Command::McpInstall { profile } => install_mcp_config(profile.as_deref()),
@@ -133,6 +127,43 @@ fn main() -> Result<()> {
         }
         Command::Help | Command::Version => Ok(()),
     }
+}
+
+/// Send logs to stderr and, in a `profiling` build with `FERROX_TRACE` set, a
+/// timing trace to that file. The trace is written out as the returned guard
+/// drops, so `main` holds it until the browser has closed.
+fn init_logging() -> Option<Box<dyn std::any::Any>> {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer, Registry};
+
+    #[allow(unused_mut)]
+    let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> =
+        vec![tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "ferrox=info".into()),
+            )
+            .boxed()];
+    #[allow(unused_mut)]
+    let mut guard: Option<Box<dyn std::any::Any>> = None;
+    #[cfg(feature = "profiling")]
+    if let Some(path) = std::env::var_os("FERROX_TRACE").filter(|p| !p.is_empty()) {
+        let (layer, flush) = tracing_chrome::ChromeLayerBuilder::new()
+            .file(path)
+            .include_args(true)
+            .build();
+        // Every span of ferrox's own, at every level; nothing from libraries.
+        let ours = tracing_subscriber::filter::Targets::new()
+            .with_target("ferrox", tracing::Level::TRACE)
+            .with_target("ferrox_shell", tracing::Level::TRACE)
+            .with_target("ferrox_ai", tracing::Level::TRACE)
+            .with_target("ferrox_store", tracing::Level::TRACE)
+            .with_target("ferrox_net", tracing::Level::TRACE);
+        layers.push(layer.with_filter(ours).boxed());
+        guard = Some(Box::new(flush));
+    }
+    tracing_subscriber::registry().with(layers).init();
+    guard
 }
 
 /// The arguments the installed MCP server is started with.

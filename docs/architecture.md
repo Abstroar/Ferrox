@@ -168,7 +168,7 @@ main thread, about_to_wait lib.rs — rx.try_recv() in a loop
         │                            callback back to it by that id
         └─ Screenshot            ─► capture_viewport() does the same through
                                      mcp_pending_capture; the bytes come from
-                                     WebView2's CapturePreview (capture.rs)
+                                     the DevTools protocol (capture.rs)
 ```
 
 Both deferred paths share one implementation, `PendingMap<M>`, because they share
@@ -211,6 +211,6 @@ Worth knowing before changing anything:
   GPU path was tied to the deleted render pipeline. See
   [roadmap.md](roadmap.md).
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 178 tests it does have cover only
+  and needs a window and an event loop, so the 180 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (39), `ferrox-ai` (28),
   `ferrox-config` (17), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (22).

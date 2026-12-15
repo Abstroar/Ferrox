@@ -306,7 +306,7 @@ the whole document — as an MCP `image` content block. The path is `crates/ferr
 BrowserCommand::Screenshot { options }
   → capture_viewport()          registers in PendingMap<CaptureOptions>, gets an id
   → capture::capture_png()      wry's WebViewExtWindows::controller()
-                                  → ICoreWebView2::CapturePreview(PNG, IStream)
+                                  → CallDevToolsProtocolMethod(Page.captureScreenshot)
   → completion handler          fires on the main thread, sends (id, bytes)
   → poll()                      routes by id, then capture::fit() sizes and
                                   encodes → BrowserResponse::Image

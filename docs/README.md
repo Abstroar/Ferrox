@@ -22,6 +22,7 @@ page: profiles, tabs, storage, and the command surface a model talks to.
 | [architecture.md](architecture.md) | How the pieces fit, what runs on which thread, how data flows |
 | [llm-integration.md](llm-integration.md) | The MCP tool surface, the AI sidebar, how a model drives the browser |
 | [development.md](development.md) | Build, run, test, and the conventions the code follows |
+| [performance.md](performance.md) | How to profile, the last measurements, what to speed up next |
 | [roadmap.md](roadmap.md) | Where this is going and in what order |
 
 ## Module documentation

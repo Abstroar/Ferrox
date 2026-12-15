@@ -47,8 +47,8 @@ direction — every catalogued tool must parse into a command.
 
 `Screenshot` is the one that used to be missing. An earlier `TakeScreenshot` had
 no catalogue entry and answered `"Screenshot not yet implemented"`; it was
-deleted rather than left as a lie, and returned only once WebView2's
-`CapturePreview` was actually wired up. See
+deleted rather than left as a lie, and returned only once a real WebView2 capture
+was wired up. See
 [ferrox-shell.md](ferrox-shell.md#screenshot-capture).
 
 ### Capture types

@@ -788,7 +788,7 @@ pub enum BrowserCommand {
 /// Return value sent back over the oneshot channel after a `BrowserCommand`.
 ///
 /// Every variant here is one the browser can actually produce. `Image` arrived
-/// with `ICoreWebView2::CapturePreview` — reached through `wry`'s
+/// with page capture through WebView2 — reached through `wry`'s
 /// `WebViewExtWindows::controller()`, since `wry 0.40` has no capture API of its
 /// own. It was absent until then rather than stubbed, because an enum that
 /// promises more than the browser delivers is worse than one that is honestly

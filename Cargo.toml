@@ -35,6 +35,18 @@ anyhow       = { workspace = true }
 serde_json   = { workspace = true }
 tracing      = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Chrome-format trace files for profiling, only in a `--features profiling`
+# build: see docs/performance.md.
+tracing-chrome = { version = "0.7", optional = true }
+
+[features]
+profiling = ["dep:tracing-chrome"]
+
+# `cargo build --profile profiling`: release speed with symbols, so samply and
+# the trace name functions.
+[profile.profiling]
+inherits = "release"
+debug = true
 
 # Screenshot sizing (`capture::fit`) decodes, Lanczos-resamples and re-encodes on
 # the main thread. Unoptimised, a full-page capture spends ~4 s there and the

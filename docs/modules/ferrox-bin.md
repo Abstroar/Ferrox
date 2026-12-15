@@ -90,6 +90,15 @@ logged in both directions (in `mcp.rs`).
 **Logs go to stderr, deliberately.** Under `--mcp`, stdout *is* the JSON-RPC
 transport — `tracing_subscriber::fmt()` defaults to stdout, and a single log line
 written there lands between two messages and corrupts the stream. The
-subscriber is pinned to stderr so this cannot happen in any mode. Keep it that
+log layer is pinned to stderr so this cannot happen in any mode. Keep it that
 way, and keep `println!` out of everything except `--mcp-install`, which runs
 before any server starts.
+
+### The profiling trace
+
+`init_logging` builds the subscriber from layers: the stderr log, filtered by
+`RUST_LOG`, and, in a build with the `profiling` feature and `FERROX_TRACE`
+set to a file, a `tracing-chrome` layer that records every span of ferrox's
+own crates at every level, whatever `RUST_LOG` says. The trace is written as
+the guard `main` holds drops, when the browser exits. Without the feature the
+dependency is not compiled at all. See [performance.md](../performance.md).
