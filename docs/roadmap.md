@@ -169,6 +169,23 @@ and confirmation now sit inside it.
   made by what it lets ferrox do about that. The engine already sits behind
   `Engine` / `PageView` (`engine.rs`), so trying one is an addition, and
   `tools/perf` can weigh it the same way.
+- **Which platforms, and in what order.** ferrox runs only on Windows today,
+  but most of the stack is cross-platform (winit, egui, softbuffer; `wry`
+  also drives WKWebView on macOS, WebKitGTK on Linux and the system WebView
+  on Android and iOS). The Windows-only code is mostly confined to
+  `engine.rs` (WebView2 calls: downloads, DevTools-protocol screenshots),
+  `capture.rs` and `secret.rs` (DPAPI), each with a non-Windows stub.
+  - *macOS and Linux* are a port: replace those pieces (screenshots without
+    the DevTools protocol, the Keychain or Secret Service for the key,
+    downloads) and run the tests and `tools/perf` there. A Chromium engine
+    (above) would make page behaviour the same everywhere; WebKit would not.
+  - *Phones* are a different product. iOS requires WebKit, does not let an
+    app run a local MCP server that Claude Desktop starts, and limits
+    background work; a phone would more likely be a companion that a model
+    drives remotely, with a touch-first chrome. Android is more open but has
+    the same shape.
+  Keep new platform code behind `Engine` / `PageView` and `cfg` in the same
+  few files, so the ports stay possible.
 - **Is a Chromium base what makes a browser bloated?** Chromium-based
   browsers have a name for bloat, and it is not yet clear how much of that
   comes from Chromium and how much from what each vendor adds on top
