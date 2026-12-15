@@ -206,11 +206,10 @@ Worth knowing before changing anything:
   (`activate_idx`, `close_idx`, `toggle_group`) remain where egui's borrow of
   `state` conflicts with mutating it mid-render. `draw_tab_strip` is the
   largest, at about 145 lines.
-- **The software rasteriser** draws egui by walking
-  triangles in scalar Rust. It is correct and slow, and it exists because the
-  GPU path was tied to the deleted render pipeline. See
-  [roadmap.md](roadmap.md).
+- **The chrome is drawn on the CPU, on purpose.** `egui_software_backend`
+  rasterises it into a softbuffer. A GPU renderer would cost 80–280 MB to
+  draw a toolbar; see [performance.md](performance.md).
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 180 tests it does have cover only
-  what is reachable without one. Elsewhere: `ferrox-api` (39), `ferrox-ai` (28),
+  and needs a window and an event loop, so the 179 tests it does have cover only
+  what is reachable without one. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
   `ferrox-config` (17), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (22).

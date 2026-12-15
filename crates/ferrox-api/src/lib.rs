@@ -824,7 +824,12 @@ pub type CommandRequest = (BrowserCommand, oneshot::Sender<BrowserResponse>);
 pub struct CommandSender {
     tx: mpsc::Sender<CommandRequest>,
     marks: watch::Receiver<EventMark>,
+    wake: Option<Wake>,
 }
+
+/// Wakes the browser's event loop, so a command is picked up at once rather
+/// than at its next timed check.
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Receiving half of the command bus. Held by `ferrox-shell`'s winit event loop.
 pub struct CommandReceiver {
@@ -842,7 +847,16 @@ impl CommandSender {
             .send((cmd, tx))
             .await
             .map_err(|_| "browser closed".to_string())?;
+        if let Some(wake) = &self.wake {
+            wake();
+        }
         rx.await.map_err(|_| "browser did not respond".to_string())
+    }
+
+    /// Call `wake` after queueing each command, to wake the receiving loop.
+    pub fn with_wake(mut self, wake: Wake) -> Self {
+        self.wake = Some(wake);
+        self
     }
 
     /// Follow the event log's progress. `changed()` on the result wakes when
@@ -892,6 +906,7 @@ pub fn command_bus() -> (CommandSender, CommandReceiver) {
         CommandSender {
             tx,
             marks: marks_rx,
+            wake: None,
         },
         CommandReceiver {
             rx,
@@ -1161,6 +1176,26 @@ mod tests {
         drop(rx);
         let result = sender.send(BrowserCommand::GetUrl).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_sent_command_wakes_the_receiver() {
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = woken.clone();
+        let (sender, mut rx) = command_bus();
+        let sender = sender.with_wake(std::sync::Arc::new(move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let handle = tokio::spawn(async move { sender.send(BrowserCommand::GetUrl).await });
+        let (_, tx) = loop {
+            if let Some(req) = rx.try_recv() {
+                break req;
+            }
+            tokio::task::yield_now().await;
+        };
+        tx.send(BrowserResponse::Ok).unwrap();
+        assert!(handle.await.unwrap().is_ok());
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

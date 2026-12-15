@@ -7,12 +7,17 @@ edition = "2021"
 # winit: cross-platform window creation and event loop
 winit      = "0.30"
 # egui: immediate-mode GUI — address bar, tabs, sidebar
-egui       = "0.29"
+egui       = "0.34"
 # egui-winit: connects egui to a winit window
-egui-winit = "0.29"
+egui-winit = "0.34"
 # softbuffer: blits the CPU-rasterised egui chrome to the window.
 # The page content is drawn by the wry child window, not by us.
 softbuffer = "0.4"
+# egui_software_backend: rasterises egui's output on the CPU with SIMD, caching
+# what did not change. A GPU renderer would cost 80-280 MB to draw a toolbar
+# (docs/performance.md); this costs next to nothing. Its version follows egui's.
+egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
+bytemuck   = "1"
 
 tokio      = { workspace = true }
 anyhow     = { workspace = true }

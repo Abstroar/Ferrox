@@ -106,8 +106,8 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 180 | MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, chrome blending, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
-| `ferrox-api` | 39 | Command bus, event marks, event serialisation and filters |
+| `ferrox-shell` | 179 | MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-api` | 40 | Command bus and its waker, event marks, event serialisation and filters |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
 | `ferrox-config` | 17 | Defaults and parsing; session save, backup fallback and legacy import against a temp dir |
 | `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |

@@ -3706,36 +3706,38 @@ fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
 /// The browser chrome around the WebView: one function per panel, in the order
 /// egui must lay them out — top panels, then the overlays, then the side and
 /// bottom panels.
-fn draw_chrome(ctx: &egui::Context, state: &mut BrowserState) {
+fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
+    let ctx = &ui.ctx().clone();
     ctx.set_visuals(build_visuals(&state.profile.theme));
 
-    let addr_has_focus = draw_toolbar(ctx, state);
+    let addr_has_focus = draw_toolbar(ui, state);
     if addr_has_focus {
         draw_address_suggestions(ctx, state);
     }
-    draw_tab_strip(ctx, state);
+    draw_tab_strip(ui, state);
     if state.tab().find_bar_open {
         draw_find_bar(ctx, state);
     }
     if state.tab().show_sidebar {
-        draw_sidebar(ctx, state);
+        draw_sidebar(ui, state);
     }
-    draw_status_bar(ctx, state);
+    draw_status_bar(ui, state);
     if state.shelf_showing() {
-        draw_download_shelf(ctx, state);
+        draw_download_shelf(ui, state);
     }
     if state.approvals.front().is_some() {
-        draw_approval_bar(ctx, state);
+        draw_approval_bar(ui, state);
     }
     // Last: the central panel takes what the other panels leave.
     if let Some(page) = state.tab().internal {
-        egui::CentralPanel::default().show(ctx, |ui| pages::draw(ui, state, page));
+        egui::CentralPanel::default().show_inside(ui, |ui| pages::draw(ui, state, page));
     }
 }
 
 /// The oldest MCP request waiting for the user, above the status bar and the
 /// shelf: what it would do, where, and Allow / Allow for this session / Deny.
-fn draw_approval_bar(ctx: &egui::Context, state: &mut BrowserState) {
+fn draw_approval_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
+    let ctx = &ui.ctx().clone();
     let Some(p) = state.approvals.front() else {
         return;
     };
@@ -3745,10 +3747,13 @@ fn draw_approval_bar(ctx: &egui::Context, state: &mut BrowserState) {
         .saturating_duration_since(Instant::now())
         .as_secs();
     let mut decision = None;
-    egui::TopBottomPanel::bottom("approval")
-        .exact_height(APPROVAL_H as f32)
-        .frame(egui::Frame::side_top_panel(&ctx.style()).fill(ctx.style().visuals.extreme_bg_color))
-        .show(ctx, |ui| {
+    egui::Panel::bottom("approval")
+        .exact_size(APPROVAL_H as f32)
+        .frame(
+            egui::Frame::side_top_panel(&ctx.global_style())
+                .fill(ctx.global_style().visuals.extreme_bg_color),
+        )
+        .show_inside(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.colored_label(ui.visuals().warn_fg_color, "⚠");
                 ui.label(egui::RichText::new(format!("The model wants to {}", p.summary)).strong())
@@ -3788,13 +3793,13 @@ fn draw_approval_bar(ctx: &egui::Context, state: &mut BrowserState) {
 
 /// The downloads, newest first, in a strip above the status bar: progress
 /// and Cancel while running, Show in folder once done.
-fn draw_download_shelf(ctx: &egui::Context, state: &mut BrowserState) {
+fn draw_download_shelf(ui: &mut egui::Ui, state: &mut BrowserState) {
     let mut cancel = None;
     let mut close = false;
     let mut clear = false;
-    egui::TopBottomPanel::bottom("downloads")
-        .exact_height(SHELF_H as f32)
-        .show(ctx, |ui| {
+    egui::Panel::bottom("downloads")
+        .exact_size(SHELF_H as f32)
+        .show_inside(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 egui::ScrollArea::horizontal()
                     .max_width(ui.available_width() - 150.0)
@@ -3885,11 +3890,12 @@ fn draw_download_shelf(ctx: &egui::Context, state: &mut BrowserState) {
 /// Back, forward, the sidebar and bookmark toggles, and the address bar.
 /// Returns whether the address bar has focus, which is when its history
 /// suggestions show.
-fn draw_toolbar(ctx: &egui::Context, state: &mut BrowserState) -> bool {
+fn draw_toolbar(ui: &mut egui::Ui, state: &mut BrowserState) -> bool {
+    let ctx = &ui.ctx().clone();
     let mut addr_has_focus = false;
-    egui::TopBottomPanel::top("toolbar")
-        .exact_height(TOOLBAR_H as f32)
-        .show(ctx, |ui| {
+    egui::Panel::top("toolbar")
+        .exact_size(TOOLBAR_H as f32)
+        .show_inside(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let (back, forward) = (state.tab().can_go_back(), state.tab().can_go_forward());
                 if ui
@@ -4039,10 +4045,11 @@ fn draw_address_suggestions(ctx: &egui::Context, state: &mut BrowserState) {
 }
 
 /// Tabs, grouped and ungrouped, the new-tab button and the group-name input.
-fn draw_tab_strip(ctx: &egui::Context, state: &mut BrowserState) {
-    egui::TopBottomPanel::top("tabstrip")
-        .exact_height(TABSTRIP_H as f32)
-        .show(ctx, |ui| {
+fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
+    let ctx = &ui.ctx().clone();
+    egui::Panel::top("tabstrip")
+        .exact_size(TABSTRIP_H as f32)
+        .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 let mut activate_idx: Option<usize> = None;
                 let mut close_idx: Option<usize> = None;
@@ -4315,14 +4322,15 @@ fn draw_find_bar(ctx: &egui::Context, state: &mut BrowserState) {
 }
 
 /// The right sidebar: the AI and Bookmarks panes.
-fn draw_sidebar(ctx: &egui::Context, state: &mut BrowserState) {
+fn draw_sidebar(ui: &mut egui::Ui, state: &mut BrowserState) {
+    let ctx = &ui.ctx().clone();
     if state.bookmarks_dirty && state.tab().sidebar_tab == SidebarTab::Bookmarks {
         state.refresh_bookmarks();
     }
-    egui::SidePanel::right("sidebar")
-        .min_width(SIDEBAR_W as f32)
-        .max_width(500.0)
-        .show(ctx, |ui| {
+    egui::Panel::right("sidebar")
+        .min_size(SIDEBAR_W as f32)
+        .max_size(500.0)
+        .show_inside(ui, |ui| {
             // Tab selector
             ui.horizontal(|ui| {
                 let current = state.tab().sidebar_tab;
@@ -4592,10 +4600,10 @@ fn unix_now_ms() -> i64 {
 }
 
 /// The URL of the active tab, or a storage failure until it is dismissed.
-fn draw_status_bar(ctx: &egui::Context, state: &mut BrowserState) {
-    egui::TopBottomPanel::bottom("statusbar")
-        .exact_height(STATUSBAR_H as f32)
-        .show(ctx, |ui| {
+fn draw_status_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
+    egui::Panel::bottom("statusbar")
+        .exact_size(STATUSBAR_H as f32)
+        .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 // A storage failure takes the bar until dismissed: nothing else
                 // tells the user their history or bookmarks are not being saved.
@@ -4739,240 +4747,6 @@ fn encode_query(q: &str) -> String {
     out
 }
 
-// ── Software egui painter ─────────────────────────────────────────────────────
-
-struct CpuTexture {
-    pixels: Vec<[u8; 4]>,
-    width: usize,
-    height: usize,
-}
-
-impl CpuTexture {
-    fn empty() -> Self {
-        Self {
-            pixels: vec![[255, 255, 255, 255]],
-            width: 1,
-            height: 1,
-        }
-    }
-
-    #[inline]
-    fn sample(&self, u: f32, v: f32) -> [u8; 4] {
-        let x = (u * self.width as f32).clamp(0.0, self.width as f32 - 1.0) as usize;
-        let y = (v * self.height as f32).clamp(0.0, self.height as f32 - 1.0) as usize;
-        self.pixels[y * self.width + x]
-    }
-}
-
-fn apply_texture_delta(atlas: &mut CpuTexture, delta: &egui::TexturesDelta) {
-    for (id, image_delta) in &delta.set {
-        if *id != egui::TextureId::default() {
-            continue;
-        }
-        let [w, h] = image_delta.image.size();
-        let (ox, oy) = if let Some(pos) = image_delta.pos {
-            (pos[0], pos[1])
-        } else {
-            atlas.pixels = vec![[0, 0, 0, 0]; w * h];
-            atlas.width = w;
-            atlas.height = h;
-            (0, 0)
-        };
-        match &image_delta.image {
-            egui::ImageData::Font(font_img) => {
-                for py in 0..h {
-                    for px in 0..w {
-                        let a = (font_img.pixels[py * w + px] * 255.0) as u8;
-                        let dst = (oy + py) * atlas.width + (ox + px);
-                        if dst < atlas.pixels.len() {
-                            atlas.pixels[dst] = [255, 255, 255, a];
-                        }
-                    }
-                }
-            }
-            egui::ImageData::Color(color_img) => {
-                for py in 0..h {
-                    for px in 0..w {
-                        let c = color_img.pixels[py * w + px];
-                        let dst = (oy + py) * atlas.width + (ox + px);
-                        if dst < atlas.pixels.len() {
-                            atlas.pixels[dst] = [c.r(), c.g(), c.b(), c.a()];
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn paint_egui_software(
-    prims: &[egui::ClippedPrimitive],
-    atlas: &CpuTexture,
-    buf: &mut softbuffer::Buffer<'_, Arc<winit::window::Window>, Arc<winit::window::Window>>,
-    win_w: u32,
-    win_h: u32,
-    pixels_per_pt: f32,
-) {
-    for cp in prims {
-        let clip = &cp.clip_rect;
-        let clip_x0 = (clip.min.x * pixels_per_pt) as i32;
-        let clip_y0 = (clip.min.y * pixels_per_pt) as i32;
-        let clip_x1 = (clip.max.x * pixels_per_pt) as i32;
-        let clip_y1 = (clip.max.y * pixels_per_pt) as i32;
-        if let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive {
-            let use_atlas = mesh.texture_id == egui::TextureId::default();
-            let indices = &mesh.indices;
-            let verts = &mesh.vertices;
-            for tri in 0..indices.len() / 3 {
-                let i0 = indices[tri * 3] as usize;
-                let i1 = indices[tri * 3 + 1] as usize;
-                let i2 = indices[tri * 3 + 2] as usize;
-                if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
-                    continue;
-                }
-                let v0 = &verts[i0];
-                let v1 = &verts[i1];
-                let v2 = &verts[i2];
-                let px = [
-                    v0.pos.x * pixels_per_pt,
-                    v1.pos.x * pixels_per_pt,
-                    v2.pos.x * pixels_per_pt,
-                ];
-                let py = [
-                    v0.pos.y * pixels_per_pt,
-                    v1.pos.y * pixels_per_pt,
-                    v2.pos.y * pixels_per_pt,
-                ];
-                let min_x = px.iter().cloned().fold(f32::INFINITY, f32::min).floor() as i32;
-                let max_x = px.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
-                let min_y = py.iter().cloned().fold(f32::INFINITY, f32::min).floor() as i32;
-                let max_y = py.iter().cloned().fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
-                let x0 = min_x.max(clip_x0).max(0);
-                let x1 = max_x.min(clip_x1).min(win_w as i32 - 1);
-                let y0 = min_y.max(clip_y0).max(0);
-                let y1 = max_y.min(clip_y1).min(win_h as i32 - 1);
-                // Most of the chrome is flat: panel and button backgrounds,
-                // separators, where all three corners have one colour and one
-                // texture point. Their colour is worked out once, not per pixel.
-                let flat = (v0.color == v1.color
-                    && v1.color == v2.color
-                    && v0.uv == v1.uv
-                    && v1.uv == v2.uv)
-                    .then(|| shade(v0.color, use_atlas.then(|| atlas.sample(v0.uv.x, v0.uv.y))));
-                if flat.is_some_and(|c| c[3] == 0) {
-                    continue;
-                }
-                for iy in y0..=y1 {
-                    let row = iy as usize * win_w as usize;
-                    for ix in x0..=x1 {
-                        let fx = ix as f32 + 0.5;
-                        let fy = iy as f32 + 0.5;
-                        if !point_in_triangle(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]) {
-                            continue;
-                        }
-                        let [r, g, b, a] = match flat {
-                            Some(c) => c,
-                            None => {
-                                let (bx, by, bz) =
-                                    barycentric(fx, fy, px[0], py[0], px[1], py[1], px[2], py[2]);
-                                let vr =
-                                    blend_u8(v0.color.r(), v1.color.r(), v2.color.r(), bx, by, bz);
-                                let vg =
-                                    blend_u8(v0.color.g(), v1.color.g(), v2.color.g(), bx, by, bz);
-                                let vb =
-                                    blend_u8(v0.color.b(), v1.color.b(), v2.color.b(), bx, by, bz);
-                                let va =
-                                    blend_u8(v0.color.a(), v1.color.a(), v2.color.a(), bx, by, bz);
-                                let tex = use_atlas.then(|| {
-                                    let u = bx * v0.uv.x + by * v1.uv.x + bz * v2.uv.x;
-                                    let v = bx * v0.uv.y + by * v1.uv.y + bz * v2.uv.y;
-                                    atlas.sample(u, v)
-                                });
-                                shade(egui::Color32::from_rgba_premultiplied(vr, vg, vb, va), tex)
-                            }
-                        };
-                        if a == 0 {
-                            continue;
-                        }
-                        let Some(px_out) = buf.get_mut(row + ix as usize) else {
-                            continue;
-                        };
-                        *px_out = over(*px_out, [r, g, b, a]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// A vertex colour times a texel, as egui means it: each channel scaled.
-#[inline]
-fn shade(c: egui::Color32, tex: Option<[u8; 4]>) -> [u8; 4] {
-    let c = [c.r(), c.g(), c.b(), c.a()];
-    match tex {
-        None => c,
-        Some(t) => std::array::from_fn(|i| (c[i] as u32 * t[i] as u32 / 255) as u8),
-    }
-}
-
-/// `src` drawn over the 0RGB pixel `dst` with `src`'s alpha; opaque result.
-#[inline]
-fn over(dst: u32, [r, g, b, a]: [u8; 4]) -> u32 {
-    if a == 255 {
-        return 0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
-    }
-    let a = a as u32;
-    let mix = |s: u8, d: u32| (s as u32 * a + (d & 0xFF) * (255 - a) + 127) / 255;
-    0xFF00_0000 | mix(r, dst >> 16) << 16 | mix(g, dst >> 8) << 8 | mix(b, dst)
-}
-
-#[inline]
-fn point_in_triangle(
-    px: f32,
-    py: f32,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    cx: f32,
-    cy: f32,
-) -> bool {
-    let d1 = sign(px, py, ax, ay, bx, by);
-    let d2 = sign(px, py, bx, by, cx, cy);
-    let d3 = sign(px, py, cx, cy, ax, ay);
-    !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-}
-
-#[inline]
-fn sign(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    (px - bx) * (ay - by) - (ax - bx) * (py - by)
-}
-
-#[inline]
-fn barycentric(
-    px: f32,
-    py: f32,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    cx: f32,
-    cy: f32,
-) -> (f32, f32, f32) {
-    let denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-    if denom.abs() < 1e-10 {
-        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
-    }
-    let u = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denom;
-    let v = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denom;
-    (u, v, 1.0 - u - v)
-}
-
-#[inline]
-fn blend_u8(a: u8, b: u8, c: u8, wa: f32, wb: f32, wc: f32) -> u8 {
-    (a as f32 * wa + b as f32 * wb + c as f32 * wc).clamp(0.0, 255.0) as u8
-}
-
 // ── Profile picker ────────────────────────────────────────────────────────────
 
 struct ProfilePickerState {
@@ -5043,8 +4817,8 @@ fn handle_escape(state: Option<&mut BrowserState>) -> bool {
     }
 }
 
-fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
-    egui::CentralPanel::default().show(ctx, |ui| {
+fn draw_profile_picker(ui: &mut egui::Ui, picker: &mut ProfilePickerState) {
+    egui::CentralPanel::default().show_inside(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
             ui.heading("Choose a Profile");
@@ -5098,10 +4872,17 @@ fn draw_profile_picker(ctx: &egui::Context, picker: &mut ProfilePickerState) {
 /// (or auto-selects when zero or one profile exists). `mcp` additionally starts
 /// the MCP stdio server on a dedicated thread.
 pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
+    let event_loop = EventLoop::new()?;
     // Create the MCP command bus and launch the server thread if requested.
     // The bus is created here (inside the shell) so MCP is not a separate layer.
+    // Each command wakes the event loop, so it is picked up at once rather
+    // than at the next POLL_INTERVAL tick.
     let cmd_rx: Option<CommandReceiver> = if mcp {
         let (sender, receiver) = ferrox_api::command_bus();
+        let proxy = event_loop.create_proxy();
+        let sender = sender.with_wake(Arc::new(move || {
+            let _ = proxy.send_event(());
+        }));
         std::thread::Builder::new()
             .name("ferrox-mcp".into())
             .spawn(move || {
@@ -5122,7 +4903,6 @@ pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
         None => "ferrox — Choose Profile".to_string(),
     };
 
-    let event_loop = EventLoop::new()?;
     let mut app = App {
         startup: Some(Startup {
             profile: initial_profile,
@@ -5164,10 +4944,17 @@ struct Ui {
     picker: Option<ProfilePickerState>,
     /// Started with `--mcp`, for a profile chosen later in the picker.
     mcp: bool,
-    atlas: CpuTexture,
+    /// Draws egui's output into the window buffer, re-rasterising only what
+    /// changed since the last frame.
+    renderer: egui_software_backend::EguiSoftwareRender,
     /// When egui last asked to be repainted (a spinner, an animation, a
     /// tooltip delay); `None` when it has not.
     repaint_at: Option<Instant>,
+    /// When the last frame was drawn, to keep repaints to one per
+    /// `POLL_INTERVAL`.
+    last_frame: Instant,
+    /// A repaint is owed but waits for `last_frame + POLL_INTERVAL`.
+    redraw_owed: bool,
 }
 
 impl Ui {
@@ -5219,8 +5006,12 @@ impl Ui {
             browser_state,
             picker,
             mcp: startup.mcp,
-            atlas: CpuTexture::empty(),
+            renderer: egui_software_backend::EguiSoftwareRender::new(
+                egui_software_backend::ColorFieldOrder::Bgra,
+            ),
             repaint_at: None,
+            last_frame: Instant::now(),
+            redraw_owed: false,
         })
     }
 }
@@ -5268,8 +5059,10 @@ impl ApplicationHandler for App {
             browser_state,
             picker,
             mcp,
-            atlas,
+            renderer,
             repaint_at,
+            last_frame,
+            redraw_owed,
             ..
         }) = &mut self.ui
         else {
@@ -5278,9 +5071,12 @@ impl ApplicationHandler for App {
         let wev = &event;
         let resp = egui_state.on_window_event(window, wev);
         // egui-winit asks for a repaint on RedrawRequested itself; honouring
-        // that would turn every frame into a request for the next one.
+        // that would turn every frame into a request for the next one. Other
+        // input repaints through `about_to_wait`, which runs right after this
+        // batch of events and holds repaints to one per POLL_INTERVAL: a mouse
+        // sends far more moves than that.
         if resp.repaint && !matches!(wev, WindowEvent::RedrawRequested) {
-            window.request_redraw();
+            *redraw_owed = true;
         }
 
         match wev {
@@ -5379,6 +5175,7 @@ impl ApplicationHandler for App {
 
             WindowEvent::RedrawRequested => {
                 let _frame = tracing::trace_span!("frame").entered();
+                *last_frame = Instant::now();
                 // Only on a change: setting a window's title makes Windows
                 // repaint it, which arrives as another RedrawRequested, so
                 // setting it every frame kept the window painting forever.
@@ -5400,11 +5197,11 @@ impl ApplicationHandler for App {
 
                 let raw_input = egui_state.take_egui_input(window);
                 let egui_span = tracing::trace_span!("frame.egui").entered();
-                let full_output = egui_ctx.run(raw_input, |ctx| {
+                let full_output = egui_ctx.run_ui(raw_input, |ui| {
                     if let Some(p) = picker {
-                        draw_profile_picker(ctx, p);
+                        draw_profile_picker(ui, p);
                     } else if let Some(st) = browser_state {
-                        draw_chrome(ctx, st);
+                        draw_chrome(ui, st);
                     }
                 });
                 drop(egui_span);
@@ -5417,7 +5214,6 @@ impl ApplicationHandler for App {
                     .map(|v| v.repaint_delay)
                     .filter(|d| *d < Duration::from_secs(3600))
                     .map(|d| Instant::now() + d);
-                apply_texture_delta(atlas, &full_output.textures_delta);
 
                 // Profile picker → browser transition
                 if let Some(chosen) = picker.as_mut().and_then(|p| p.pending_selection.take()) {
@@ -5457,12 +5253,16 @@ impl ApplicationHandler for App {
                     let _t = tracing::trace_span!("frame.tessellate").entered();
                     egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point)
                 };
-                paint_egui_software(
+                // softbuffer's pixels are 0RGB `u32`s, which in memory on
+                // little-endian Windows are the bytes B, G, R, 0.
+                renderer.render(
+                    &mut egui_software_backend::BufferMutRef::new(
+                        bytemuck::cast_slice_mut(&mut buf),
+                        win_w as usize,
+                        win_h as usize,
+                    ),
                     &clipped,
-                    atlas,
-                    &mut buf,
-                    win_w,
-                    win_h,
+                    &full_output.textures_delta,
                     full_output.pixels_per_point,
                 );
                 drop(raster_span);
@@ -5488,6 +5288,8 @@ impl ApplicationHandler for App {
             window,
             browser_state,
             repaint_at,
+            last_frame,
+            redraw_owed,
             ..
         }) = &mut self.ui
         else {
@@ -5525,12 +5327,24 @@ impl ApplicationHandler for App {
                 return;
             }
         }
-        if repaint_at.is_some_and(|at| at <= Instant::now()) {
+        let now = Instant::now();
+        if repaint_at.is_some_and(|at| at <= now) {
             *repaint_at = None;
             redraw = true;
         }
-        if redraw {
-            window.request_redraw();
+        // At most one frame per POLL_INTERVAL. Without the cap, anything
+        // animating (the loading spinner) asked for its next frame at once,
+        // the loop came straight back here, and the chrome repainted 250-850
+        // times a second while a page loaded (docs/performance.md).
+        *redraw_owed |= redraw;
+        if *redraw_owed {
+            let due = *last_frame + POLL_INTERVAL;
+            if due <= now {
+                *redraw_owed = false;
+                window.request_redraw();
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+            }
         }
     }
 }
@@ -5545,35 +5359,16 @@ impl ApplicationHandler for App {
 mod tests {
     use super::*;
 
-    #[test]
-    fn blending_covers_opaque_clear_and_half_alpha() {
-        let dst = 0xFF_00_00_00; // black
-        assert_eq!(over(dst, [10, 20, 30, 255]), 0xFF_0A_14_1E);
-        assert_eq!(over(0xFF_10_20_30, [200, 200, 200, 0]), 0xFF_10_20_30);
-        assert_eq!(over(0xFF_FF_FF_FF, [0, 0, 0, 128]) & 0xFF, 127);
-        assert_eq!(
-            shade(
-                egui::Color32::from_rgba_premultiplied(255, 128, 0, 255),
-                Some([255, 255, 255, 255])
-            ),
-            [255, 128, 0, 255]
-        );
-        assert_eq!(
-            shade(egui::Color32::WHITE, Some([0, 0, 0, 128])),
-            [0, 0, 0, 128]
-        );
-    }
-
     /// Every symbol the chrome draws must be in egui's bundled fonts, or it
     /// shows as an empty box — as `▼` on group labels and `✕` once did.
     #[test]
     fn the_chrome_draws_no_missing_glyphs() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |_| {});
+        let _ = ctx.run_ui(Default::default(), |_| {});
         let font = egui::FontId::proportional(12.0);
         let missing: Vec<char> = "◀▶⏵⏷⟳☆★⬇×⊗⊞⏳…“”⚠·—⚙"
             .chars()
-            .filter(|c| !ctx.fonts(|f| f.has_glyph(&font, *c)))
+            .filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&font, *c)))
             .collect();
         assert!(missing.is_empty(), "not in the font: {missing:?}");
     }

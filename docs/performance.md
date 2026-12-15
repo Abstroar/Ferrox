@@ -84,51 +84,73 @@ the script reports every span it finds.
 
 ## Last measured
 
-2026-12-15, commit after `c81cdf1`, AMD Ryzen (16 threads), 15 GB,
-Windows 11. The full report is `tools/perf/baseline.json`.
+2026-12-16, AMD Ryzen (16 threads), 15 GB, Windows 11. The full report is
+`tools/perf/baseline.json`.
 
 | | |
 |---|---:|
-| First frame | 0.43 s |
-| Memory, one tab (all processes) | 82 MB |
-| The shell itself | 9 MB |
+| First frame | 0.36 s |
+| Memory, one tab (all processes) | 84 MB |
+| The shell itself | 13 MB, of which 4 MB is the renderer's cache |
 | Each further tab of a large page | 30–45 MB, nearly all in its renderer |
 | Shell memory per tab | under 0.1 MB |
 | Memory after closing 9 tabs | all returned |
 | Shell growth over 40 navigations | none |
-| Idle CPU, shell | under 1% of one core |
-| Idle CPU, all processes, still page | 1.3% of one core |
-| Chrome repaint (p50 / p95) | 3.1 / 4.1 ms |
-| navigate, large page | 140 ms |
-| get_page_text / snapshot, large page | 50 / 30 ms |
-| screenshot | 0.3 s |
-| Shut-down | 55 ms, no process left |
+| Idle CPU, all processes, still page | 0.5% of one core |
+| Chrome repaint (p50 / p95) | 1.3 / 2.4 ms |
+| Repaints a second, at most | 60 |
+| navigate, large page | 80 ms |
+| get_page_text / snapshot, large page | 54 / 24 ms |
+| get_url (an MCP round trip) | 3 ms |
+| screenshot | 0.22 s |
+| Shut-down | 65 ms, no process left |
 
-What the first profile found, and what changed:
+## What profiling found, and what changed
 
 - **Screenshots took 1.0–1.6 s**, nearly all of it inside WebView2's
   `CapturePreview` waiting for the compositor's next frame. Capturing through
-  the DevTools protocol with `fromSurface: false` takes about 0.3 s every time
-  and gives the same picture (`capture.rs`).
-- **A chrome repaint took 6.6 ms**, 90% of it drawing pixels one at a time with
-  per-pixel colour interpolation. Most chrome triangles are one flat colour;
-  working that out once per triangle halved it.
+  the DevTools protocol with `fromSurface: false` takes about 0.2–0.3 s every
+  time and gives the same picture (`capture.rs`).
+- **A chrome repaint took 6.6 ms** in a hand-written scalar rasteriser. egui
+  went from 0.29 to 0.34 to use `egui_software_backend`, which rasterises
+  with SIMD and redraws only what changed: 1.3 ms.
+- **The chrome repainted 250–850 times a second while a page loaded.** The
+  loading spinner asked for its next frame at once, and nothing held it back.
+  Repaints are now one per 16 ms at most, which also took the CPU cost of an
+  animated page from 13% of a core to about 3%.
+- **An MCP command waited for the next 16 ms tick** to be picked up. The
+  command bus now wakes the event loop (`CommandSender::with_wake`), and a
+  round trip takes 3 ms.
+
+### Why the chrome is not drawn on the GPU
+
+Measured on a 1280×800 window with a row of egui buttons, the same three
+ways (release builds, USS):
+
+| Renderer | Memory |
+|---|---:|
+| softbuffer, CPU (what ferrox uses) | 7 MB |
+| OpenGL (`glow`) | 90–100 MB |
+| wgpu | 265–290 MB |
+
+The GPU drivers' own allocations dwarf what a toolbar needs, so the chrome
+stays on the CPU. A GPU would only earn its memory if ferrox drew something
+large and animated itself, which it does not: the page is WebView2's.
 
 ## What to make faster next
 
 In order of what it would buy:
 
-- **Wake on events, not every 16 ms.** The event loop wakes about 62 times a
-  second while idle. Each wake costs 0.03 ms of work, but the wake-ups
-  themselves keep the shell near 1% of a core. Waking through an
-  `EventLoopProxy` when a channel has something would bring that to zero.
-- **Draw the chrome with a real renderer.** `paint_egui_software` is scalar and
-  repaints the whole window. `egui_software_backend` (a SIMD CPU renderer) needs
-  egui 0.34, so it comes with an egui upgrade; a GPU path through `egui-wgpu` is
-  the larger option. Either would also allow repainting only what changed.
+- **Wake on every channel, not every 16 ms.** MCP commands wake the loop now,
+  but WebView callbacks, the AI stream, downloads and favicons are still
+  polled, so the loop wakes about 62 times a second while idle (about 0.5% of
+  a core). Giving each of those channels the same waker would let the poll go.
 - **Full-page screenshots without resizing the page.** `Page.captureScreenshot`
   with `captureBeyondViewport` could replace the resize-and-wait state machine,
   which takes several frames and makes the page re-lay itself out twice.
 - **Memory per tab** is WebView2's, one renderer process each. The lever ferrox
   has is suspending background tabs (`ICoreWebView2_3::TrySuspend`), which
   WebView2 offers for exactly this.
+- **Repaint only the damaged region.** The renderer knows which tiles changed;
+  presenting only those (`softbuffer`'s `present_with_damage`) would save the
+  copy of the rest of the window.

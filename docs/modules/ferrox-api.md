@@ -137,6 +137,7 @@ queue.
 impl CommandSender {
     pub async fn send(&self, cmd: BrowserCommand) -> Result<BrowserResponse, String>;
     pub fn event_marks(&self) -> watch::Receiver<EventMark>;
+    pub fn with_wake(self, wake: Wake) -> Self;   // Wake = Arc<dyn Fn() + Send + Sync>
 }
 
 // Event loop — never blocks
@@ -153,6 +154,12 @@ browser publishes its event log's `EventMark` and the MCP server watches it to
 notify subscribed clients. It is a value, not a queue — only the latest mark
 matters — and `publish_events` wakes the watcher only when the mark moved, so
 the event loop can call it every tick.
+
+`with_wake` gives the sender a function to call after queueing each command.
+The shell passes one that sends a winit user event, so the event loop wakes
+and picks the command up at once instead of at its next 16 ms tick; that took
+an MCP round trip from up to 16 ms to about 3 ms. The bus itself knows
+nothing of winit.
 
 `try_recv` is what the event loop uses. `is_closed` is true once every
 `CommandSender` is dropped — the MCP server has stopped — and is how the event

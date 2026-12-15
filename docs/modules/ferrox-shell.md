@@ -616,17 +616,26 @@ Measured: 75–110 ms per action including the MCP round trip.
 
 ## Rendering the chrome
 
-egui is rasterised by hand (`paint_egui_software`): walk each clipped
-primitive, scan-convert every triangle, interpolate barycentric colour, sample
-the font atlas, alpha-blend into the softbuffer. Scalar Rust, no SIMD, no GPU.
-A triangle whose three corners share one colour and one atlas point, which is
-most of the chrome, has its colour worked out once rather than per pixel
-(`shade`, then `over` to blend); that halved a repaint, to about 3 ms.
+egui's output is rasterised on the CPU by `egui_software_backend`
+(`Ui::renderer`) into the softbuffer, whose `0RGB` pixels it writes as BGRA
+bytes. It uses SIMD, turns rectangles into rectangle fills, and caches each
+primitive it has drawn, re-rasterising only what changed and blitting only
+the tiles that hold anything. A repaint takes about 1.3 ms; the cache costs
+about 4 MB, one copy of the window. Its version follows egui's, which is why
+egui is on 0.34.
 
-It is correct and it is the frame-time floor. A GPU path existed once but was
-welded to the deleted render pipeline and has been removed; re-adding one via
-`egui-wgpu` is a roadmap item, and would be a clean rewrite rather than a
-restoration.
+No GPU, by choice: measured on a window like ferrox's, OpenGL costs 90–100 MB
+and wgpu 265–290 MB against softbuffer's 7 MB
+([performance.md](../performance.md)).
+
+Since egui 0.34 the UI is built in a root `Ui` (`Context::run_ui`), so
+`draw_chrome` and the panel functions take `&mut egui::Ui` and add their
+panels with `show_inside`.
+
+Repaints are held to one per `POLL_INTERVAL` (`Ui::last_frame`,
+`Ui::redraw_owed`): a request that comes sooner, whether from egui animating
+the loading spinner or from mouse movement, waits for the slot. Before the
+cap, the chrome repainted 250–850 times a second while a page loaded.
 
 It runs only when something changed — see "Event loop" below.
 
@@ -691,7 +700,7 @@ not yet reachable from a test.
 
 ## Dependencies
 
-`winit 0.30`, `egui 0.29`, `egui-winit 0.29`, `softbuffer 0.4`, `wry 0.40`,
+`winit 0.30`, `egui 0.34`, `egui-winit 0.34`, `egui_software_backend 0.0.3`, `softbuffer 0.4`, `wry 0.40`,
 `image 0.25` (ico+png for favicons, plus jpeg for cheap captures — and its
 resize/encode path is what `capture::fit` is built on), `base64 0.22` (the MCP
 image block),
