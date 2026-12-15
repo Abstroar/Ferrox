@@ -27,6 +27,8 @@ That is the entire public API. It returns when the window closes.
 - Keeps a numbered log of tab, load and download events for `browser_events` (`events.rs`)
 - Holds the tools `[mcp] confirm` names until the user allows them (`approval.rs`)
 - Keeps the model to the sites `[mcp] allow_sites`/`deny_sites` allow (`sites.rs`)
+- With the `dev-tools` feature, offers MCP tools that see and drive the chrome
+  itself (`devtools.rs`)
 - Captures the page through WebView2's own API, and sizes the result to fit a
   pixel budget (`capture.rs`)
 
@@ -661,6 +663,42 @@ cap, the chrome repainted 250–850 times a second while a page loaded.
 
 It runs only when something changed — see "Event loop" below.
 
+## Development tools
+
+`devtools.rs`, compiled only with the `dev-tools` feature (the root crate's
+`dev-tools` turns it on). It adds seven `dev_` tools to the catalogue, listed
+in [development.md](../development.md#debugging).
+
+They pass the tool policy, site rules and audit log like any other command:
+`dispatch_command` queues a `BrowserCommand::Dev` in `BrowserState::dev_queue`,
+and `about_to_wait` hands each to `DevTools::handle` with the window, which
+they need and `BrowserState` does not have.
+
+- **Finding widgets.** With the feature on, `Ui::new` calls
+  `egui_ctx.enable_accesskit()`, so every frame's output carries egui's
+  accessibility tree. `DevTools::read_tree` takes it, before
+  `handle_platform_output` consumes it, as a list of `Element`s: id, role,
+  name (label, a label's text, or a field's placeholder), value, rectangle in
+  points, and whether it takes a click or focus.
+- **Acting on them.** A click is an AccessKit `Click` request added to the next
+  frame's input; egui treats it as the widget being pressed, so no pointer is
+  faked. Typing takes three frames, queued in `DevTools::inject`: focus; then
+  Ctrl+A and the text, so it replaces what was there; then Enter, after the
+  text has gone in. A command that changes the chrome is answered once the
+  frame that carried its last input has been drawn (`frame_done`).
+- **The approval bar is out of reach.** `refuse_approval` refuses any widget
+  whose rectangle meets the approval bar's (from
+  `Layout::component_rects`), and no tool sends a key that could move focus to
+  it. `refuse_setting` keeps `dev_set_setting` off `[mcp]`, `name` and
+  `created_at`. Either gap would let a model approve its own requests.
+- **The window capture** is Windows' `PrintWindow` with `PW_RENDERFULLCONTENT`
+  on the client area, which includes the WebView's DirectComposition content,
+  encoded as PNG.
+- **Settings** go through `serde_json`: the profile is serialised, the dotted
+  key set, and the result read back; a key that does not survive the round
+  trip is unknown and refused. Only what is read each frame (the theme) takes
+  effect at once.
+
 ## Keyboard shortcuts
 
 Handled as raw winit events before egui sees them (`run`, event loop):
@@ -729,7 +767,8 @@ image block),
 plus every other ferrox crate.
 
 Windows-only, under `[target.'cfg(windows)'.dependencies]`: `webview2-com 0.30`
-and `windows 0.56`, for `capture.rs`. Both versions deliberately match wry's, so
+and `windows 0.56`, for `capture.rs`. The `dev-tools` feature adds `windows`
+features for the window capture and the process's memory. Both versions deliberately match wry's, so
 the tree holds one copy of each rather than two — check `cargo tree -d` if you
 bump either.
 

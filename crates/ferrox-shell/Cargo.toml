@@ -52,3 +52,14 @@ windows      = { version = "0.56", features = [
     "Win32_System_Com",
     "Win32_System_WinRT",
 ] }
+
+[features]
+# Development tools over MCP (devtools.rs): see and drive the chrome itself.
+# Off by default and never in a release build; `cargo run --features dev-tools`.
+dev-tools = [
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_Storage_Xps",
+    "windows/Win32_UI_WindowsAndMessaging",
+    "windows/Win32_System_ProcessStatus",
+    "windows/Win32_System_Threading",
+]

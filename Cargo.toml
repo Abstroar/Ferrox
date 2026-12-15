@@ -41,6 +41,8 @@ tracing-chrome = { version = "0.7", optional = true }
 
 [features]
 profiling = ["dep:tracing-chrome"]
+# MCP tools for developing ferrox itself; see crates/ferrox-shell/src/devtools.rs.
+dev-tools = ["ferrox-shell/dev-tools"]
 
 # `cargo build --profile profiling`: release speed with symbols, so samply and
 # the trace name functions.

@@ -30,6 +30,21 @@ pub(crate) enum Component {
     Status,
 }
 
+impl Component {
+    /// Its name in settings and in the development tools.
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Component::Toolbar => "toolbar",
+            Component::Tabs => "tabs",
+            Component::Sidebar => "sidebar",
+            Component::Approval => "approval",
+            Component::Shelf => "shelf",
+            Component::Status => "status",
+        }
+    }
+}
+
 /// An edge of the window a component can sit against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Slot {
@@ -40,6 +55,17 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
+    /// Its name in settings and in the development tools.
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Slot::Top => "top",
+            Slot::Left => "left",
+            Slot::Right => "right",
+            Slot::Bottom => "bottom",
+        }
+    }
+
     /// Every slot, in the order egui must lay panels out: a panel takes the
     /// whole of the space left along its edge, so the top bars span the
     /// window, the side panels run between them and the bottom of the window,
@@ -179,6 +205,75 @@ impl Layout {
         }
     }
 
+    /// Where each showing component sits in a `width` × `height` window, in
+    /// the order egui lays them out: each takes the whole of what is left
+    /// along its edge, which is how the side panels come to run between the
+    /// top and the bottom of the window and the bottom bars between them.
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
+    pub(crate) fn component_rects(
+        &self,
+        width: u32,
+        height: u32,
+        showing: impl Fn(Component) -> bool,
+    ) -> Vec<(Component, Slot, Bounds)> {
+        // What is still free: x0..x1, y0..y1.
+        let (mut x0, mut y0, mut x1, mut y1) = (0u32, 0u32, width, height);
+        let mut out = Vec::new();
+        for slot in Slot::DRAW_ORDER {
+            for &c in self.slot(slot) {
+                if !showing(c) {
+                    continue;
+                }
+                let (w, h) = (x1 - x0, y1 - y0);
+                let size = self.size(c);
+                let r = match slot {
+                    Slot::Top => {
+                        let t = size.min(h);
+                        y0 += t;
+                        Bounds {
+                            x: x0,
+                            y: y0 - t,
+                            width: w,
+                            height: t,
+                        }
+                    }
+                    Slot::Bottom => {
+                        let t = size.min(h);
+                        y1 -= t;
+                        Bounds {
+                            x: x0,
+                            y: y1,
+                            width: w,
+                            height: t,
+                        }
+                    }
+                    Slot::Left => {
+                        let t = size.min(w);
+                        x0 += t;
+                        Bounds {
+                            x: x0 - t,
+                            y: y0,
+                            width: t,
+                            height: h,
+                        }
+                    }
+                    Slot::Right => {
+                        let t = size.min(w);
+                        x1 -= t;
+                        Bounds {
+                            x: x1,
+                            y: y0,
+                            width: t,
+                            height: h,
+                        }
+                    }
+                };
+                out.push((c, slot, r));
+            }
+        }
+        out
+    }
+
     /// An egui panel for a component, at its slot's edge and its exact size.
     /// `None` when the layout leaves the component out.
     pub(crate) fn panel(&self, c: Component, id: &'static str) -> Option<egui::Panel> {
@@ -242,6 +337,40 @@ mod tests {
         let r = Layout::default().page_rect(200, 50, all);
         assert_eq!((r.width, r.height), (0, 0));
         assert!(r.y <= 50);
+    }
+
+    #[test]
+    fn the_components_and_the_page_tile_the_window() {
+        let mut layout = Layout::default();
+        layout.top.retain(|&c| c != Component::Tabs);
+        layout.left.push(Component::Tabs);
+        layout.sizes.tabs = 220;
+        let (w, h) = (1280, 800);
+        let rects = layout.component_rects(w, h, all);
+        let page = layout.page_rect(w, h, all);
+        let area = |b: &Bounds| u64::from(b.width) * u64::from(b.height);
+        let total: u64 = rects.iter().map(|(_, _, r)| area(r)).sum::<u64>() + area(&page);
+        assert_eq!(total, u64::from(w) * u64::from(h));
+
+        let at = |c| rects.iter().find(|(x, _, _)| *x == c).unwrap().2;
+        // The toolbar spans the window; the side panels run below it to the
+        // bottom; the bottom bars sit between them, the status bar lowest.
+        let toolbar = at(Component::Toolbar);
+        assert_eq!(
+            (toolbar.x, toolbar.y, toolbar.width, toolbar.height),
+            (0, 0, 1280, 48)
+        );
+        let tabs = at(Component::Tabs);
+        assert_eq!((tabs.x, tabs.y, tabs.width, tabs.height), (0, 48, 220, 752));
+        let sidebar = at(Component::Sidebar);
+        assert_eq!((sidebar.x, sidebar.width), (980, 300));
+        let status = at(Component::Status);
+        assert_eq!(
+            (status.x, status.y, status.width, status.height),
+            (220, 780, 760, 20)
+        );
+        let approval = at(Component::Approval);
+        assert_eq!(approval.y, page.y + page.height);
     }
 
     #[test]

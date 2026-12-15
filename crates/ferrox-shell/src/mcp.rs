@@ -476,6 +476,17 @@ fn obj(props: Value, required: &[&str]) -> Value {
 }
 
 fn catalogue() -> Value {
+    #[cfg_attr(not(feature = "dev-tools"), allow(unused_mut))]
+    let mut tools = browser_catalogue();
+    #[cfg(feature = "dev-tools")]
+    if let Some(all) = tools.as_array_mut() {
+        all.extend(dev_catalogue());
+    }
+    tools
+}
+
+/// The tools every build offers.
+fn browser_catalogue() -> Value {
     json!([
         t(
             "browser_navigate",
@@ -1067,9 +1078,140 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
                 _ => return Err((-32602, "missing required argument: key".into())),
             },
         },
+        #[cfg(feature = "dev-tools")]
+        dev if dev.starts_with("dev_") => dev_command(dev, args)?,
         other => return Err((-32602, format!("unknown tool: {other}"))),
     };
     Ok(cmd)
+}
+
+// ── Development tools ─────────────────────────────────────────────────────────
+
+/// The `dev_` tools, in a build with the `dev-tools` feature: see
+/// `devtools.rs`.
+#[cfg(feature = "dev-tools")]
+fn dev_catalogue() -> Vec<Value> {
+    let target = json!({
+        "id": { "type": "string", "description": "An element's id from dev_chrome_elements." },
+        "name": {
+            "type": "string",
+            "description": "An element's name from dev_chrome_elements (case is ignored)."
+        },
+        "nth": {
+            "type": "integer",
+            "description": "Which of several with the same name, from 0 (default 0)."
+        }
+    });
+    let mut type_props = target.clone();
+    if let Some(p) = type_props.as_object_mut() {
+        p.insert(
+            "text".into(),
+            json!({ "type": "string", "description": "Text to type." }),
+        );
+        p.insert(
+            "submit".into(),
+            json!({ "type": "boolean", "description": "Press Enter afterwards (default false)." }),
+        );
+    }
+    vec![
+        t(
+            "dev_window_screenshot",
+            "Development build only. The whole ferrox window as the user sees it: \
+             the chrome (toolbar, tabs, sidebar, bars) and the page, in physical pixels.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        t(
+            "dev_chrome_layout",
+            "Development build only. Where each part of the chrome sits (component, \
+             the window edge it is against, its rectangle) and the page's rectangle, \
+             in logical pixels.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        t(
+            "dev_chrome_elements",
+            "Development build only. The chrome's widgets from its accessibility tree: \
+             id, role, name, value, rectangle in logical pixels, and whether each can \
+             be clicked or focused. filter keeps those whose name, role or value \
+             contains it.",
+            json!({ "type": "object", "properties": {
+                "filter": { "type": "string", "description": "Text to look for (case is ignored)." }
+            }}),
+        ),
+        t(
+            "dev_chrome_click",
+            "Development build only. Press a widget in the chrome, by id or name. \
+             The approval bar cannot be pressed.",
+            json!({ "type": "object", "properties": target }),
+        ),
+        t(
+            "dev_chrome_type",
+            "Development build only. Focus a text field in the chrome (the address \
+             bar, the find bar, the AI prompt) and replace its text; submit presses Enter.",
+            obj(type_props, &["text"]),
+        ),
+        t(
+            "dev_set_setting",
+            "Development build only. Change one profile setting for this session, \
+             not saved: key is its dotted path in config.toml (theme.background), \
+             value is JSON or plain text. [mcp] settings cannot be changed.",
+            obj(
+                json!({
+                    "key": { "type": "string", "description": "e.g. theme.background" },
+                    "value": { "type": "string", "description": "e.g. #202124, or 7, or true" }
+                }),
+                &["key", "value"],
+            ),
+        ),
+        t(
+            "dev_perf",
+            "Development build only. Recent frame times, and the memory of the ferrox \
+             process itself (not its WebView2 processes).",
+            json!({ "type": "object", "properties": {} }),
+        ),
+    ]
+}
+
+#[cfg(feature = "dev-tools")]
+fn dev_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, String)> {
+    use ferrox_api::{DevCommand as D, DevTarget};
+    let target = || -> Result<DevTarget, (i64, String)> {
+        let id = match args["id"].as_str() {
+            Some(id) => Some(
+                u64::from_str_radix(id.trim_start_matches('#'), 16)
+                    .map_err(|_| (-32602i64, format!("not an element id: {id}")))?,
+            ),
+            None => None,
+        };
+        let name = args["name"].as_str().map(String::from);
+        if id.is_none() && name.is_none() {
+            return Err((-32602, "give the element's id or name".into()));
+        }
+        Ok(DevTarget {
+            id,
+            name,
+            nth: args["nth"].as_u64().unwrap_or(0) as usize,
+        })
+    };
+    let cmd = match name {
+        "dev_window_screenshot" => D::WindowScreenshot,
+        "dev_chrome_layout" => D::Layout,
+        "dev_chrome_elements" => D::Elements {
+            filter: args["filter"].as_str().map(String::from),
+        },
+        "dev_chrome_click" => D::Click { target: target()? },
+        "dev_chrome_type" => D::Type {
+            target: target()?,
+            text: req_str(args, "text")?,
+            submit: args["submit"].as_bool().unwrap_or(false),
+        },
+        "dev_set_setting" => D::Set {
+            key: req_str(args, "key")?,
+            value: req_str(args, "value")?,
+        },
+        "dev_perf" => D::Perf,
+        other => return Err((-32602, format!("unknown tool: {other}"))),
+    };
+    Ok(BrowserCommand::Dev(cmd))
 }
 
 /// Read which element an action is aimed at: a `ref` or a `selector`, not both.
@@ -1395,6 +1537,9 @@ mod tests {
             "browser_select" => json!({ "ref": "e1", "values": ["x"] }),
             "browser_press_key" => json!({ "key": "Enter" }),
             "browser_wait_for" => json!({ "text": "Done" }),
+            "dev_chrome_click" => json!({ "name": "Go" }),
+            "dev_chrome_type" => json!({ "name": "Search", "text": "x" }),
+            "dev_set_setting" => json!({ "key": "theme.background", "value": "#000" }),
             _ => json!({}),
         };
 

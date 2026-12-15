@@ -25,6 +25,8 @@ mod approval;
 mod audit;
 mod capture;
 mod chrome;
+#[cfg(feature = "dev-tools")]
+mod devtools;
 mod engine;
 mod events;
 mod pages;
@@ -1771,6 +1773,10 @@ struct BrowserState {
     window: Arc<winit::window::Window>,
     /// Where each part of the chrome goes; the page gets what is left.
     layout: Layout,
+    /// Development commands that passed the tool policy, for the window to
+    /// answer: they act on the chrome, which only the window can reach.
+    #[cfg(feature = "dev-tools")]
+    dev_queue: Vec<(ferrox_api::DevCommand, oneshot::Sender<BrowserResponse>)>,
 
     tabs: Vec<TabState>,
     active_tab: usize,
@@ -1934,6 +1940,8 @@ impl BrowserState {
             engine,
             window,
             layout,
+            #[cfg(feature = "dev-tools")]
+            dev_queue: Vec::new(),
             tabs: vec![initial_tab],
             active_tab: 0,
             alt_held: false,
@@ -3083,6 +3091,15 @@ impl BrowserState {
                     tx,
                 );
             }
+            // The window answers these: they need the chrome, not a page.
+            #[cfg(feature = "dev-tools")]
+            BrowserCommand::Dev(dev) => self.dev_queue.push((dev, tx)),
+            #[cfg(not(feature = "dev-tools"))]
+            BrowserCommand::Dev(_) => {
+                let _ = tx.send(BrowserResponse::Error(
+                    "development tools are not in this build".into(),
+                ));
+            }
         }
     }
 
@@ -3969,6 +3986,9 @@ struct Ui {
     last_frame: Instant,
     /// A repaint is owed but waits for `last_frame + POLL_INTERVAL`.
     redraw_owed: bool,
+    /// The development tools' view of the chrome, and input for its next frame.
+    #[cfg(feature = "dev-tools")]
+    dev: devtools::DevTools,
 }
 
 impl Ui {
@@ -3987,6 +4007,10 @@ impl Ui {
             .map_err(|e| anyhow::anyhow!("softbuffer surface: {e}"))?;
 
         let egui_ctx = egui::Context::default();
+        // The development tools find the chrome's widgets in the accessibility
+        // tree egui builds each frame once this is on.
+        #[cfg(feature = "dev-tools")]
+        egui_ctx.enable_accesskit();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -4026,6 +4050,8 @@ impl Ui {
             repaint_at: None,
             last_frame: Instant::now(),
             redraw_owed: false,
+            #[cfg(feature = "dev-tools")]
+            dev: devtools::DevTools::default(),
         })
     }
 }
@@ -4077,6 +4103,8 @@ impl ApplicationHandler for App {
             repaint_at,
             last_frame,
             redraw_owed,
+            #[cfg(feature = "dev-tools")]
+            dev,
             ..
         }) = &mut self.ui
         else {
@@ -4209,7 +4237,10 @@ impl ApplicationHandler for App {
                 let win_w = size.width.max(1);
                 let win_h = size.height.max(1);
 
-                let raw_input = egui_state.take_egui_input(window);
+                #[allow(unused_mut)]
+                let mut raw_input = egui_state.take_egui_input(window);
+                #[cfg(feature = "dev-tools")]
+                raw_input.events.extend(dev.take_input());
                 let egui_span = tracing::trace_span!("frame.egui").entered();
                 let full_output = egui_ctx.run_ui(raw_input, |ui| {
                     if let Some(p) = picker {
@@ -4219,6 +4250,8 @@ impl ApplicationHandler for App {
                     }
                 });
                 drop(egui_span);
+                #[cfg(feature = "dev-tools")]
+                dev.read_tree(full_output.platform_output.accesskit_update.as_ref());
                 egui_state.handle_platform_output(window, full_output.platform_output);
                 // egui says when it next wants a frame; "never" is a huge
                 // duration, which must not be added to an Instant.
@@ -4284,6 +4317,10 @@ impl ApplicationHandler for App {
                     let _t = tracing::trace_span!("frame.present").entered();
                     buf.present().expect("softbuffer present");
                 }
+                #[cfg(feature = "dev-tools")]
+                if dev.frame_done(last_frame.elapsed()) {
+                    window.request_redraw();
+                }
                 FIRST_FRAME.call_once(|| tracing::trace!("first frame"));
             }
 
@@ -4304,6 +4341,8 @@ impl ApplicationHandler for App {
             repaint_at,
             last_frame,
             redraw_owed,
+            #[cfg(feature = "dev-tools")]
+            dev,
             ..
         }) = &mut self.ui
         else {
@@ -4324,6 +4363,14 @@ impl ApplicationHandler for App {
                     st.dispatch_audited(cmd, tx);
                 } else {
                     let _ = tx.send(BrowserResponse::Error("browser not ready".into()));
+                }
+            }
+            // Development commands that passed the policy, answered with the
+            // window, which they need.
+            #[cfg(feature = "dev-tools")]
+            if let Some(st) = browser_state.as_mut() {
+                for (cmd, tx) in std::mem::take(&mut st.dev_queue) {
+                    dev.handle(cmd, tx, window, st);
                 }
             }
             if let Some(st) = browser_state.as_ref() {

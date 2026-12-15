@@ -184,6 +184,18 @@ pub(crate) fn tool_name(cmd: &BrowserCommand) -> &'static str {
         C::PressKey { .. } => "browser_press_key",
         C::WaitFor { .. } => "browser_wait_for",
         C::Events { .. } => "browser_events",
+        C::Dev(dev) => {
+            use ferrox_api::DevCommand as D;
+            match dev {
+                D::WindowScreenshot => "dev_window_screenshot",
+                D::Layout => "dev_chrome_layout",
+                D::Elements { .. } => "dev_chrome_elements",
+                D::Click { .. } => "dev_chrome_click",
+                D::Type { .. } => "dev_chrome_type",
+                D::Set { .. } => "dev_set_setting",
+                D::Perf => "dev_perf",
+            }
+        }
     }
 }
 

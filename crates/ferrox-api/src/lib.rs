@@ -680,6 +680,47 @@ pub struct EventMark {
     pub tabs: u64,
 }
 
+// ── Development tools ─────────────────────────────────────────────────────────
+
+/// Tools for developing ferrox itself: seeing and driving its own chrome, not
+/// the page. Only a build with the shell's `dev-tools` feature offers them;
+/// any other build can never make one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevCommand {
+    /// The whole window, chrome and page, as the user sees it.
+    WindowScreenshot,
+    /// Where each part of the chrome is, and the page's rectangle.
+    Layout,
+    /// The chrome's widgets, from its accessibility tree; only those whose
+    /// name, role or value contains `filter`, when given.
+    Elements { filter: Option<String> },
+    /// Press a widget in the chrome.
+    Click { target: DevTarget },
+    /// Focus a text field in the chrome and replace its text, then press
+    /// Enter if `submit`.
+    Type {
+        target: DevTarget,
+        text: String,
+        submit: bool,
+    },
+    /// Change one profile setting for this session, e.g.
+    /// `theme.background` = `"#202124"`. Not saved.
+    Set { key: String, value: String },
+    /// Frame times and the browser process's memory.
+    Perf,
+}
+
+/// Which chrome widget a development tool acts on: by the id
+/// `dev_chrome_elements` gave it, or by its name (its label, or its text for
+/// a label, or its placeholder for an empty text field). `nth` picks among
+/// several with the same name, counting from 0.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DevTarget {
+    pub id: Option<u64>,
+    pub name: Option<String>,
+    pub nth: usize,
+}
+
 // ── Command ───────────────────────────────────────────────────────────────────
 
 /// Every action an MCP tool can ask the browser to perform.
@@ -781,6 +822,8 @@ pub enum BrowserCommand {
     Events {
         query: EventQuery,
     },
+    /// A development tool; see [`DevCommand`].
+    Dev(DevCommand),
 }
 
 // ── Response ──────────────────────────────────────────────────────────────────

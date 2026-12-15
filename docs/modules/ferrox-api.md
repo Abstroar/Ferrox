@@ -40,6 +40,12 @@ Twenty-one variants: `Navigate`, `GetUrl`, `GetPageText { scope }`, `GetPageHtml
 `Screenshot { options }`, `Snapshot { limit }`, `Click { target }`,
 `Hover { target }`.
 
+`Dev(DevCommand)` carries the development tools (`WindowScreenshot`, `Layout`,
+`Elements`, `Click`, `Type`, `Set`, `Perf`; a `DevTarget` names a chrome
+widget by id or name). Only a shell built with its `dev-tools` feature
+catalogues and parses them, so no other build can make one; it answers any
+that arrive with an error.
+
 Every one is wired to an MCP tool, and that is the invariant to keep: this enum
 is the definition of what the model can ask for, so a variant with no catalogue
 entry is a promise nothing keeps. A test in `mcp.rs` now enforces the other

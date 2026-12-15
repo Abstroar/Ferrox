@@ -205,21 +205,11 @@ Not urgent, but it compounds.
   history and bookmark pages, the downloads shelf) are checked only by hand,
   because posted clicks never reach egui. Now that egui is on 0.34,
   `egui_kittest` can drive the UI in tests.
-- **Development tools over MCP.** The MCP server already drives live checks
-  of pages, but not of ferrox itself: it cannot see or click the chrome,
-  open `ferrox://` pages, or read the browser's own state. A `dev-tools`
-  Cargo feature, off in release builds, would add tools that can:
-  - capture the whole window, chrome included;
-  - list the chrome's components and where each sits (the layout above);
-  - click or type into a chrome element by name;
-  - change a setting or theme value live;
-  - report frame times and memory.
-  Two rules: the approval bar is never clickable this way, even in a
-  development build, because a model that can press Allow makes the
-  approval check meaningless; and none of these tools exists in a release
-  build. egui's AccessKit support is the other half: turned on, it exposes
-  the chrome to Windows UI Automation, which gives screen readers the chrome
-  and gives tests a second way to find and press its buttons.
+- **The chrome for screen readers.** The development tools turn on egui's
+  AccessKit tree in their builds only. Turning it on for every build, and
+  connecting it to Windows UI Automation (`egui-winit`'s `accesskit`
+  adapter), would let screen readers use the chrome, and give tests a second
+  way to find and press its buttons.
 - **Split `ferrox-shell/src/lib.rs`.** About 5,700 lines now that the chrome
   is in `chrome/`; the MCP dispatch and the capture jobs would each stand as
   a module.
@@ -388,3 +378,12 @@ For context on how the current shape came about.
   changed; the hand-written rasteriser is gone. A GPU renderer was measured
   and turned down: 80–280 MB more memory to draw a toolbar. Repaints are
   capped at one per 16 ms, and MCP commands wake the event loop.
+- **The chrome as components.** The drawing code moved out of `lib.rs` into
+  `chrome/`; `chrome/layout.rs` names each part of the chrome, places it
+  against an edge of the window, and works out the page's rectangle from the
+  same data, replacing the fixed-size constants.
+- **Development tools over MCP.** The `dev-tools` feature adds seven `dev_`
+  tools: capture the whole window, list the layout and the chrome's widgets
+  (from egui's accessibility tree), press and type into them, change a
+  setting for the session, and read frame times and memory. The approval bar
+  and `[mcp]` settings are out of their reach.

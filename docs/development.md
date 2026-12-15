@@ -20,7 +20,8 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 302 tests, all offline
+cargo test --workspace             # 303 tests, all offline
+cargo test --workspace --features dev-tools   # 308, with the development tools
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -29,6 +30,8 @@ cargo clippy --workspace -- -D warnings
 RUST_LOG=ferrox=debug cargo run    # verbose; logs go to stderr
 
 python tools/perf/run.py --compare tools/perf/baseline.json   # profile
+
+cargo run --features dev-tools -- --mcp   # + the dev_ tools, to see and drive the chrome
 ```
 
 Before and after a change that could cost time or memory, run the profiling
@@ -102,11 +105,11 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-302 offline tests, unevenly distributed:
+303 offline tests, unevenly distributed (308 with `--features dev-tools`):
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 185 | the chrome layout and page rectangle, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-shell` | 186 (+5 with `dev-tools`) | the chrome layout and page rectangle, the development tools' element lookup, approval-bar refusal and settings, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
 | `ferrox-api` | 40 | Command bus and its waker, event marks, event serialisation and filters |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
 | `ferrox-config` | 17 | Defaults and parsing; session save, backup fallback and legacy import against a temp dir |
@@ -139,9 +142,29 @@ Remember stdout is the transport; read the logs on stderr.
 `build_webview` while debugging.
 
 **Chrome layout.** The WebView is a native child window sitting in a hole in the
-egui layout. If the page overlaps the chrome or leaves a gap, the bug is in
-`apply_webview_bounds` / `resize_webviews` and the layout constants at the top of
-`lib.rs` — not in egui.
+egui layout. If the page overlaps the chrome or leaves a gap, the bug is in the
+layout (`chrome/layout.rs`: `page_rect`, and what `BrowserState::showing` says
+is showing) or in a panel that does not use `Layout::panel` — not in egui.
+
+**The chrome, live.** Build with `--features dev-tools` and the MCP server adds
+seven `dev_` tools, so a model (or a script) can check a change to the chrome
+in the running app:
+
+| Tool | What it does |
+|---|---|
+| `dev_window_screenshot` | The whole window, chrome and page, as the user sees it |
+| `dev_chrome_layout` | Each component's slot and rectangle, and the page's |
+| `dev_chrome_elements` | The chrome's widgets (id, role, name, value, rectangle, actions), from egui's accessibility tree |
+| `dev_chrome_click` | Press a widget by id or name |
+| `dev_chrome_type` | Focus a text field, replace its text, optionally press Enter |
+| `dev_set_setting` | Change a profile setting for the session (`theme.background`), not saved |
+| `dev_perf` | Recent frame times, and the ferrox process's own memory |
+
+They go through the same tool policy and audit log as every other tool. Two
+things they will not do, in any build: press anything in the approval bar, and
+change `[mcp]` settings — either would let a model approve its own requests.
+No build without the feature contains them. See
+[modules/ferrox-shell.md](modules/ferrox-shell.md#development-tools).
 
 ## Repository layout
 
