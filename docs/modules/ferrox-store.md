@@ -96,8 +96,10 @@ than adding one. `about:` and `data:` URLs are not recorded.
 with the current user's credentials and a fixed entropy string, stored as
 `dpapi:` and the blob in hex. Only the Windows user who saved it can open it;
 a copy of the database elsewhere cannot. Code running as that same user can,
-as it could read anything else of theirs. `has_api_key` answers without
-unsealing, for the sidebar, which asks every frame.
+as it could read anything else of theirs. `has_api_key` says whether a key that
+opens is stored — a key sealed by another user counts as none, so the sidebar
+offers to enter a new one — and remembers the answer until the key is set,
+because the sidebar asks every frame.
 
 A value without the prefix is a plaintext key from before sealing:
 `get_api_key` returns it and seals it in place, with `secure_delete` on for the

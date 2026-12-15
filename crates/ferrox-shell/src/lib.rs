@@ -2737,12 +2737,24 @@ impl BrowserState {
     /// navigation would go, or the site the active tab is on for a command
     /// that reads or acts on the page.
     fn check_sites(&self, cmd: &BrowserCommand) -> Result<(), String> {
+        match cmd {
+            BrowserCommand::Navigate { url } | BrowserCommand::NewTab { url: Some(url), .. } => {
+                sites::refuse_script_url(url)?
+            }
+            _ => {}
+        }
         let sites = &self.tool_policy.sites;
         if !sites.restricts() {
             return Ok(());
         }
         match cmd {
             BrowserCommand::Navigate { url } => sites.check(url),
+            // A browser page as the home page opens as one, not as an address.
+            BrowserCommand::NewTab { url: None }
+                if InternalPage::from_url(&self.profile.startup.homepage).is_some() =>
+            {
+                Ok(())
+            }
             BrowserCommand::NewTab { url } => match url.clone().or_else(|| self.homepage_url()) {
                 Some(url) => sites.check(&url),
                 None => Ok(()),

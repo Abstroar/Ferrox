@@ -183,7 +183,7 @@ requires (`handle_message`). The server sends one kind of its own,
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `browser_navigate` | `url` | OK once the page has loaded (or after 30 s if it is still loading); an error naming the reason — DNS, unreachable, offline, certificate — if it failed |
+| `browser_navigate` | `url` | OK once the page has loaded (or after 30 s if it is still loading); an error naming the reason — DNS, unreachable, offline, certificate — if it failed. A `javascript:` URL is refused, here and in `browser_new_tab`: it would run a script without `browser_execute_js`'s checks |
 | `browser_get_url` | — | Current URL |
 | `browser_get_page_text` | `scope?` (`page` / `main`) | Readable text: `#` headings, `- ` list items, blank lines between blocks. `main` keeps only the main content — see [Page text](#page-text) |
 | `browser_get_page_html` | — | `documentElement.outerHTML` |
@@ -690,7 +690,7 @@ Stated plainly so it can be reasoned about:
 | Concern | Where it stands |
 |---|---|
 | Model acts as the signed-in user | True, by design. Bounded only by which profile is connected. |
-| Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox — but asks the user first, by default. |
+| Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox — but asks the user first, by default. `javascript:` URLs are refused, so navigation is not a way around that. |
 | Which tools | All 26 unless the profile's `[mcp]` `allow`/`deny` narrows them; enforced in the browser, not only hidden from the list. |
 | Which sites | All, unless `[mcp] allow_sites`/`deny_sites` narrow them; navigation to a closed site and page tools on one are refused. URLs of other sites still appear in tab lists, history and events. |
 | Confirmation | Tools named in `[mcp] confirm` (default `browser_execute_js`) wait for the user to allow them in the window, for the tab and site shown; the rest run on arrival. |

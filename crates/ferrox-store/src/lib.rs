@@ -26,6 +26,9 @@ const API_KEY: &str = "anthropic_api_key";
 
 pub struct Store {
     conn: Connection,
+    /// Whether a usable API key is stored, once asked: `has_api_key` is asked
+    /// every frame and unsealing is not free. Cleared when the key is set.
+    key_usable: std::cell::Cell<Option<bool>>,
 }
 
 /// The schema, as numbered steps. Step *n* takes a database from version
@@ -97,7 +100,10 @@ impl Store {
     }
 
     fn with_connection(conn: Connection) -> Result<Self> {
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            key_usable: Default::default(),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -236,10 +242,26 @@ impl Store {
         Ok(Some(key))
     }
 
-    /// Whether a key is stored, without unsealing it — cheap enough to ask
-    /// every frame.
+    /// Whether a key is stored that can be used. A sealed key that will not
+    /// open — the database came from another Windows user — is no key, so
+    /// the sidebar offers to enter one. Remembered until the key is set, so
+    /// it is cheap enough to ask every frame.
     pub fn has_api_key(&self) -> Result<bool> {
-        Ok(self.get_setting(API_KEY)?.is_some())
+        if let Some(usable) = self.key_usable.get() {
+            return Ok(usable);
+        }
+        let usable = match self.get_setting(API_KEY)? {
+            None => false,
+            Some(stored) => match secret::open(&stored) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!("{e:#}");
+                    false
+                }
+            },
+        };
+        self.key_usable.set(Some(usable));
+        Ok(usable)
     }
 
     /// Store a Claude API key for this profile, sealed, overwriting any
@@ -252,6 +274,7 @@ impl Store {
     /// leaves and checkpoints the log, so a plaintext key being replaced is
     /// not left behind in the file.
     fn store_api_key(&self, key: &str, scrub: bool) -> Result<()> {
+        self.key_usable.set(None);
         let sealed = secret::seal(key)?;
         if scrub {
             self.conn.pragma_update(None, "secure_delete", true)?;
@@ -756,6 +779,25 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn a_key_that_will_not_open_counts_as_none_so_a_new_one_can_be_entered() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings VALUES ('anthropic_api_key', 'dpapi:00ff')",
+                [],
+            )
+            .unwrap();
+        assert!(!store.has_api_key().unwrap());
+        assert!(store.get_api_key().is_err());
+        store.set_api_key("sk-ant-new").unwrap();
+        assert!(
+            store.has_api_key().unwrap(),
+            "setting a key clears the cached answer"
+        );
     }
 
     #[cfg(windows)]

@@ -82,6 +82,30 @@ impl SitePolicy {
     }
 }
 
+/// Refuse a `javascript:` URL as a place to go. Loading one runs its script
+/// in the page that is showing, so a navigation would do what
+/// `browser_execute_js` does without its checks — `[mcp] deny`, `confirm`, or
+/// the site rules for the page it runs on. Checked before anything else, for
+/// every profile.
+pub(crate) fn refuse_script_url(url: &str) -> Result<(), String> {
+    // The URL parser drops leading spaces and control characters, and tabs
+    // and newlines anywhere, so `java\nscript:` is `javascript:` to it.
+    let scheme: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .take(11)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if scheme.starts_with("javascript:") {
+        return Err(
+            "a javascript: URL runs a script in the current page; use browser_execute_js \
+             for that"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Whether the rule `site` covers `host`: the same name, or a subdomain of it.
 fn covers(site: &str, host: &str) -> bool {
     host == site
@@ -225,6 +249,21 @@ mod tests {
             ..Default::default()
         });
         assert!(bad.unwrap_err().contains("bank site"));
+    }
+
+    #[test]
+    fn script_urls_are_refused_however_they_are_spelt() {
+        for url in [
+            "javascript:alert(1)",
+            "  JavaScript:alert(1)",
+            "java\nscript:alert(1)",
+            "\u{1}javascript:void 0",
+            "jav\tascript:x",
+        ] {
+            assert!(refuse_script_url(url).is_err(), "{url:?}");
+        }
+        assert!(refuse_script_url("https://example.com/javascript:").is_ok());
+        assert!(refuse_script_url("about:blank").is_ok());
     }
 
     #[test]
