@@ -18,16 +18,23 @@ model talks to.
 Working, early, Windows-only in practice.
 
 **What works:** multi-tab browsing with per-profile isolation (cookies, cache,
-history, bookmarks, theme), tab groups, find-in-page, session restore, favicons,
-address-bar history suggestions, a streaming Claude sidebar, and a 26-tool MCP
-server.
+history, bookmarks, theme), tab groups, find-in-page, session restore, a
+downloads shelf, search from the address bar, settings, history and bookmark
+pages, a streaming Claude sidebar, and a 26-tool MCP server. A model can
+snapshot the page, screenshot it or one element of it, click, hover, type,
+select and press keys by element ref, wait for an element or text, and be told
+when tabs, loads and downloads change. Each profile can limit which tools and
+sites a model may use and ask you before risky ones (JavaScript by default),
+and every command is recorded in an audit log.
 
-**What doesn't yet:** a model can snapshot the page, screenshot it or one
-element of it, click, hover, type, select and press keys by element ref, and wait for
-an element, text, or the page settling — but it asks to wait; nothing pushes
-page changes to it. No tool
-allowlists or confirmation prompts, which is why you should give a model its own
-profile rather than the one signed into your bank.
+**What doesn't yet:** the sidebar cannot read PDFs, and only Windows has been
+built and tested. Give a model its own profile rather than the one signed into
+your bank: the limits above sit inside that boundary, not instead of it.
+
+**Footprint** (measured with `tools/perf`, see
+[performance.md](docs/performance.md)): about 84 MB for one tab across all
+processes, of which ferrox itself is 13 MB, and 30–45 MB for each further tab,
+almost all of it the tab's Chromium renderer.
 
 See the [roadmap](docs/roadmap.md) for what's next and why, in that order.
 
@@ -75,7 +82,8 @@ ferrox (bin)                     CLI, logging, MCP installer
     └── ferrox-net               HTTP for favicons    (leaf)
 ```
 
-The chrome is egui, rasterised on the CPU; the page is a native WebView2 child
+The chrome is egui, drawn on the CPU by `egui_software_backend` (a GPU
+renderer was measured and costs 80–280 MB more); the page is a native WebView2 child
 window sitting in a hole in that layout. The MCP server runs on its own thread
 and reaches the browser only through `ferrox-api`'s command bus, because a
 WebView may only be touched from the main thread.

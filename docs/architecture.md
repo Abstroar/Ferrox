@@ -104,11 +104,12 @@ main thread            channel              worker
 `BrowserState::poll()` is called from `about_to_wait` on every pass of the event
 loop and drains every channel with `try_recv()` — it never blocks. The loop
 sleeps with `ControlFlow::WaitUntil` for at most `POLL_INTERVAL` (16 ms), so a
-result waits at most one tick in its channel. Waking is cheap; painting is not,
-so the window repaints only on input, when `poll()` reports a change, when an
-MCP command arrives, or when egui asks for a frame (a spinner, a tooltip).
-Idle, the process uses under 1% of a core, against a whole core when it
-repainted every pass.
+result waits at most one tick in its channel. An MCP command does not wait:
+the command bus wakes the loop through a winit user event. Waking is cheap;
+painting is not, so the window repaints only on input, when `poll()` reports a
+change, when an MCP command arrives, or when egui asks for a frame (a spinner,
+a tooltip), and never more than once per `POLL_INTERVAL`. Idle, the process
+uses about 0.5% of a core, against a whole core when it repainted every pass.
 
 ## The four data flows
 

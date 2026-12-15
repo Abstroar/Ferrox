@@ -6,15 +6,15 @@ ferrox's thesis is that the interesting artifact is not a browser with an AI
 feature — it is **a browser built to be operated by a model**, where the model
 gets a real, logged-in, rendered page and a control surface over it.
 
-Measured against that, the current state is: the plumbing works and the surface
-is thin. A model can navigate, read text, open tabs, run JavaScript, and — since
-`browser_screenshot` — see the page. It still cannot click without raw JS, cannot
-be told when something changed, and cannot be constrained. The next year of work
-is closing that gap and making the resulting power safe to hand out.
+Measured against that, the control surface is now real: a model can see the
+page (snapshots, screenshots), act on it by element (click, type, select,
+keys), wait for it, be told when it changes, and be held to the tools and
+sites a profile allows, asking the user first where it should. What is left
+is making ferrox **good enough to use every day**: light and fast enough to
+leave open, and filling the few gaps in what a model can read.
 
-Everything below is ordered by that priority. The cleanup-and-correctness pass
-that used to head this document is finished; it is recorded under
-[Done](#done), and the work below is what comes next.
+Everything below is ordered by that priority. What is finished is recorded
+under [Done](#done).
 
 Delivery is tracked unit by unit in `_internal/tracker.md`, which slices these
 sections into single-session increments and records what shipped when. This
@@ -22,17 +22,40 @@ document stays the statement of intent; the tracker is only its schedule.
 
 ---
 
-## Now — make the model's control surface real
+## Now — fast and light enough to use every day
 
-This is the substance of the project.
+Measured with `tools/perf` ([performance.md](performance.md)): one tab costs
+about 84 MB across all processes, ferrox itself 13 MB, each further tab
+30–45 MB, and an idle window about 0.5% of a core. In order of what each
+would buy:
+
+- **Suspend background tabs.** Nearly all memory is the tabs' Chromium
+  renderers. WebView2 can suspend a hidden tab
+  (`ICoreWebView2_3::TrySuspend`); doing that after a tab has sat unseen for a
+  while is the biggest saving ferrox can make on its own.
+- **Wake on every channel.** MCP commands wake the event loop; WebView
+  callbacks, the AI stream, downloads and favicons are still polled every
+  16 ms. Giving them the same waker would let the poll go, and idle CPU with
+  it.
+- **Full-page screenshots without resizing the page.** `Page.captureScreenshot`
+  with `captureBeyondViewport` could replace the resize-and-wait state machine.
+- **Repaint only what changed on screen.** The renderer knows its dirty
+  tiles; presenting only those (`present_with_damage`) saves copying the rest.
+
+Run `python tools/perf/run.py --compare tools/perf/baseline.json` before and
+after each, and re-save the baseline when one lands.
+
+## Now — the model's control surface
+
+This is the substance of the project, and most of it is done.
 
 ### Vision
 
 **Screenshots — viewport and full page are done, and both are affordable.**
 `browser_screenshot` returns the active tab's visible area, or with `full_page`
-the whole document up to 4096 px, as an image block captured through
-`ICoreWebView2::CapturePreview`, sized to a pixel budget and captioned with what
-was delivered. With a `ref` or selector it captures one element, cropped to
+the whole document up to 4096 px, as an image block captured through the
+DevTools protocol (`Page.captureScreenshot`, about 0.2 s), sized to a pixel
+budget and captioned with what was delivered. With a `ref` or selector it captures one element, cropped to
 its box. See [llm-integration.md](llm-integration.md#screenshots). Vision has
 no open items.
 
@@ -86,16 +109,33 @@ and confirmation now sit inside it.
 - **Move a tab to another profile.** Each profile is its own process, so this
   means handing the URL to another ferrox instance.
 
+## Open questions
+
+- **Which Chromium, and how.** ferrox uses the system WebView2 runtime through
+  `wry`. Embedding Chromium as a library (CEF) or driving a bundled Chrome
+  would give more control: versions, flags, process sharing. The deciding
+  measure is **memory**. CEF keeps Chromium's one-renderer-per-site model, so
+  the per-tab cost is unlikely to fall by itself; the case would have to be
+  made by what it lets ferrox do about that. The engine already sits behind
+  `Engine` / `PageView` (`engine.rs`), so trying one is an addition, and
+  `tools/perf` can weigh it the same way.
+
 ---
 
 ## Engineering debt
 
 Not urgent, but it compounds.
 
-- **Speed.** [performance.md](performance.md) lists what profiling found left
-  to do: waking the event loop on every channel instead of polling every
-  16 ms, full-page screenshots without resizing the page, and suspending
-  background tabs.
+- **Test the chrome.** Buttons in the chrome (the approval bar, the settings,
+  history and bookmark pages, the downloads shelf) are checked only by hand,
+  because posted clicks never reach egui. Now that egui is on 0.34,
+  `egui_kittest` can drive the UI in tests.
+- **Split `ferrox-shell/src/lib.rs`.** About 6,600 lines; the chrome drawing,
+  the MCP dispatch and the capture jobs would each stand as a module.
+- **Dependencies behind.** `wry` 0.40 (current 0.58) and with it
+  `webview2-com` 0.30 and `windows` 0.56. egui is held at 0.34 by
+  `egui_software_backend`.
+- **Seven clippy warnings**, all older than the profiling work.
 
 ---
 

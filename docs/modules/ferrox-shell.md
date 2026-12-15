@@ -55,7 +55,7 @@ the symbol.
 | `build_visuals` | `ThemeConfig` → `egui::Visuals` |
 | `draw_chrome` and `draw_*` | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI, Bookmarks and Activity panes, status bar) |
 | `page_origin`, `records_history`, `address_to_url` | URL helpers |
-| Software rasteriser | egui triangles → pixel buffer |
+| `Ui::renderer` | `egui_software_backend`: egui's output → the softbuffer |
 | Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
 | `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
 
@@ -724,8 +724,11 @@ an `App` to winit's `run_app`. `App` implements `ApplicationHandler`:
 - `window_event` handles input, resizing, closing and drawing.
 - `about_to_wait` calls `BrowserState::poll` (every channel and MCP job) and
   drains the MCP command bus with `try_recv`, then sleeps until the next
-  `POLL_INTERVAL` tick (16 ms). It requests a redraw only when `poll` reports a
-  change, a command arrived, or egui's requested repaint time has passed.
+  `POLL_INTERVAL` tick (16 ms), or until a command wakes it with a user event
+  (`CommandSender::with_wake`). It asks for a redraw only when `poll` reports a
+  change, a command arrived, input asked for one, or egui's requested repaint
+  time has passed, and then no sooner than `POLL_INTERVAL` after the last
+  frame (`redraw_owed`).
 
 Two things kept the window painting forever even with nothing requested, and
 must stay fixed: egui-winit reports `repaint` for `RedrawRequested` itself, so
