@@ -27,6 +27,7 @@ mod capture;
 mod engine;
 mod events;
 mod pages;
+mod sites;
 use pages::PagesState;
 mod mcp;
 
@@ -2722,12 +2723,35 @@ impl BrowserState {
                 None => format!("{tool} is not allowed in this profile ([mcp] in its config.toml)"),
             };
             let _ = tx.send(BrowserResponse::Error(why));
+        } else if let Err(why) = self.check_sites(&cmd) {
+            let _ = tx.send(BrowserResponse::Error(why));
         } else if self.tool_policy.confirms(tool) && self.approvals.must_ask(tool) {
             self.ask_approval(cmd, tx, tool);
         } else {
             self.dispatch_command(cmd, tx);
         }
         self.audit.poll(self.store.as_ref(), &mut self.storage);
+    }
+
+    /// Whether the profile's site rules let the model run `cmd`: where a
+    /// navigation would go, or the site the active tab is on for a command
+    /// that reads or acts on the page.
+    fn check_sites(&self, cmd: &BrowserCommand) -> Result<(), String> {
+        let sites = &self.tool_policy.sites;
+        if !sites.restricts() {
+            return Ok(());
+        }
+        match cmd {
+            BrowserCommand::Navigate { url } => sites.check(url),
+            BrowserCommand::NewTab { url } => match url.clone().or_else(|| self.homepage_url()) {
+                Some(url) => sites.check(&url),
+                None => Ok(()),
+            },
+            cmd if acts_on_page(cmd) => sites
+                .check(&self.tab().live_url())
+                .map_err(|why| format!("the active tab is on a site the model may not use: {why}")),
+            _ => Ok(()),
+        }
     }
 
     /// Hold a command until the user answers the approval bar.

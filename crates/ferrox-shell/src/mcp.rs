@@ -34,6 +34,8 @@ pub(crate) struct ToolPolicy {
     allowed: Vec<String>,
     /// Tools the user is asked about before each use.
     confirm: Vec<String>,
+    /// Which sites the model may use.
+    pub(crate) sites: crate::sites::SitePolicy,
     /// What is wrong with the settings, if anything. Then nothing is allowed.
     pub(crate) error: Option<String>,
 }
@@ -55,6 +57,7 @@ impl ToolPolicy {
             return Self {
                 allowed: Vec::new(),
                 confirm: Vec::new(),
+                sites: Default::default(),
                 error: Some(format!(
                     "config.toml [mcp] names unknown tools ({}), so no MCP tools are \
                      offered until it is fixed",
@@ -67,9 +70,23 @@ impl ToolPolicy {
             .filter(|name| cfg.allow.as_ref().is_none_or(|a| a.contains(name)))
             .filter(|name| !cfg.deny.contains(name))
             .collect();
+        let sites = match crate::sites::SitePolicy::from_config(cfg) {
+            Ok(sites) => sites,
+            Err(e) => {
+                return Self {
+                    allowed: Vec::new(),
+                    confirm: Vec::new(),
+                    sites: Default::default(),
+                    error: Some(format!(
+                        "{e}, so no MCP tools are offered until it is fixed"
+                    )),
+                }
+            }
+        };
         Self {
             allowed,
             confirm: cfg.confirm.clone(),
+            sites,
             error: None,
         }
     }

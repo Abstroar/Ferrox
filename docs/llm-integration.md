@@ -119,6 +119,31 @@ before the answer, the command is refused instead of run somewhere else.
 Names in `confirm` are checked like `allow` and `deny`: a misspelt one makes
 the profile offer no tools.
 
+### Limiting the sites
+
+`allow_sites` and `deny_sites` limit which sites the model may use
+(`sites.rs`). A site is a host name and covers its subdomains: `github.com`
+covers `gist.github.com`, not `evilgithub.com`.
+
+```toml
+[mcp]
+allow_sites = ["example.com", "github.com"]   # leave out for every site
+deny_sites  = ["admin.example.com"]           # wins over allow_sites
+```
+
+`browser_navigate` and `browser_new_tab` are refused when they would go to a
+site the profile does not open to the model. Every tool that reads or acts on
+the page is refused when the active tab is on such a site — however it got
+there: a link the model clicked, a redirect, a tab the user opened. Going back,
+or switching tabs, is still allowed, so the model can leave. With
+`allow_sites`, only `http`/`https` pages on those sites are open, plus
+`about:blank`: not `file:` or `data:`. Entries are read forgivingly — a pasted
+`https://GitHub.com/login` means `github.com` — but one that is not a host name
+makes the profile offer no tools, as a misspelt tool name does.
+
+This limits what the model can do and read on a site, not what it can learn
+exists: tab lists, history and events still show other sites' URLs.
+
 Every command that reaches the browser, allowed or refused, is recorded in the
 profile's audit log and listed in the sidebar's **Activity** pane.
 
@@ -664,6 +689,7 @@ Stated plainly so it can be reasoned about:
 | Model acts as the signed-in user | True, by design. Bounded only by which profile is connected. |
 | Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox — but asks the user first, by default. |
 | Which tools | All 26 unless the profile's `[mcp]` `allow`/`deny` narrows them; enforced in the browser, not only hidden from the list. |
+| Which sites | All, unless `[mcp] allow_sites`/`deny_sites` narrow them; navigation to a closed site and page tools on one are refused. URLs of other sites still appear in tab lists, history and events. |
 | Confirmation | Tools named in `[mcp] confirm` (default `browser_execute_js`) wait for the user to allow them in the window, for the tab and site shown; the rest run on arrival. |
 | Seeing what it did | Every command that reaches the browser is in the profile's audit log — tool, arguments, outcome, time — shown in the sidebar's Activity pane. |
 | API key at rest | Plaintext in SQLite. |
@@ -673,6 +699,6 @@ Stated plainly so it can be reasoned about:
 The practical guidance: **give a model its own profile.** Profile isolation is
 the only real containment boundary ferrox has, and it is a good one. A tool
 allowlist narrows what a model can do there, and the audit log shows what it
-did, and `confirm` puts the user in front of the risky tools. An OS keychain
-for the API key and per-site limits are on [roadmap.md](roadmap.md) and are
-not done.
+did, `confirm` puts the user in front of the risky tools, and `allow_sites`
+keeps the model to the sites it needs. An OS keychain for the API key is on
+[roadmap.md](roadmap.md) and is not done.

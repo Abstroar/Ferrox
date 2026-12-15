@@ -24,6 +24,7 @@ That is the entire public API. It returns when the window closes.
 - Records every MCP command in the profile's audit log and shows it (`audit.rs`)
 - Keeps a numbered log of tab, load and download events for `browser_events` (`events.rs`)
 - Holds the tools `[mcp] confirm` names until the user allows them (`approval.rs`)
+- Keeps the model to the sites `[mcp] allow_sites`/`deny_sites` allow (`sites.rs`)
 - Captures the page through WebView2's own API, and sizes the result to fit a
   pixel budget (`capture.rs`)
 
@@ -324,7 +325,9 @@ JS-injection completion path.
 
 ## Approvals
 
-`dispatch_audited` checks the tool policy, then `ToolPolicy::confirms`: a tool
+`dispatch_audited` checks the tool policy, then the site rules
+(`check_sites`, which reads `ToolPolicy::sites`: a navigation by its target, a
+page tool by the active tab's `live_url`), then `ToolPolicy::confirms`: a tool
 the profile asks about, and that was not allowed for the session, goes to
 `ask_approval` instead of `dispatch_command`. `approval::Approvals` queues it
 with a summary, the active tab's id and site, and a 60 s deadline. While the

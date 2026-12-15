@@ -79,6 +79,8 @@ dir = ""                # empty: the user's Downloads folder
 # allow = ["browser_navigate", "browser_get_page_text"]
 # deny  = ["browser_execute_js"]
 # confirm = ["browser_execute_js"]   # the default; [] asks for nothing
+# allow_sites = ["example.com"]       # unset: every site
+# deny_sites  = ["admin.example.com"]
 ```
 
 Every field is `#[serde(default)]`, so a hand-written file may contain nothing
@@ -105,6 +107,8 @@ worst kind of configuration bug because there is no error to notice.
 | `history.keep_days` | Visits older than this are deleted when the profile opens. Default 90; `0` keeps everything. |
 | `mcp.allow` | The only MCP tools this profile offers. Unset means all. |
 | `mcp.confirm` | MCP tools that ask the user in the window before each use; default `["browser_execute_js"]`, written to the file only when changed, so `[]` is kept — see [llm-integration.md](../llm-integration.md#asking-the-user-first). |
+| `mcp.allow_sites` | The only sites (host names, covering subdomains) the model may navigate to or use the page on. Unset means all — see [llm-integration.md](../llm-integration.md#limiting-the-sites). |
+| `mcp.deny_sites` | Sites the model may never use, even when `allow_sites` covers them. An entry that is not a host name makes the profile offer no tools. |
 | `mcp.deny` | MCP tools never offered, even when `allow` names them. A name the shell does not know, in either list, makes the profile offer no tools at all and says so in the status bar — see [llm-integration.md](../llm-integration.md#limiting-the-tools). |
 | `created_at` | Recorded, never displayed. |
 

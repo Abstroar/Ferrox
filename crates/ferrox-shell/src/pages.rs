@@ -238,6 +238,18 @@ fn settings(ui: &mut egui::Ui, state: &mut BrowserState) {
         saved.mcp.confirm.join(", ")
     };
     hint(ui, &format!("Asks you first: {confirm}"));
+    let sites = match &saved.mcp.allow_sites {
+        None => "every site".to_string(),
+        Some(list) if list.is_empty() => "no sites".to_string(),
+        Some(list) => list.join(", "),
+    };
+    hint(ui, &format!("Sites: {sites}"));
+    if !saved.mcp.deny_sites.is_empty() {
+        hint(
+            ui,
+            &format!("Closed sites: {}", saved.mcp.deny_sites.join(", ")),
+        );
+    }
     hint(
         ui,
         "Change these in the [mcp] section of config.toml; they take effect at the next launch.",

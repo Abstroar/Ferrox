@@ -221,6 +221,13 @@ pub struct McpConfig {
         skip_serializing_if = "is_default_confirm"
     )]
     pub confirm: Vec<String>,
+    /// The only sites the model may use, by host name; each covers its
+    /// subdomains. Unset means every site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_sites: Option<Vec<String>>,
+    /// Sites the model may never use, even when `allow_sites` covers them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_sites: Vec<String>,
 }
 
 impl Default for McpConfig {
@@ -229,6 +236,8 @@ impl Default for McpConfig {
             allow: None,
             deny: Vec::new(),
             confirm: default_confirm(),
+            allow_sites: None,
+            deny_sites: Vec::new(),
         }
     }
 }

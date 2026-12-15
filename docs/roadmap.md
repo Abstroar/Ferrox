@@ -77,10 +77,9 @@ this section would be irresponsible.
   any action on a site the profile is signed in to.
 - **API key out of plaintext SQLite** and into Windows Credential Manager /
   DPAPI.
-- **Origin policy** — let a profile restrict which sites MCP tools may touch.
 
-Profile isolation is currently ferrox's only containment boundary. It is a good
-one, and it should not be the only one.
+Profile isolation is ferrox's main containment boundary. Tool and site limits
+and confirmation now sit inside it.
 
 ---
 
@@ -185,6 +184,8 @@ For context on how the current shape came about.
   navigation (WebView2's `HistoryChanged` and `SourceChanged`).
 - **Page engine behind a trait.** `engine.rs`: `Engine` and `PageView`, with
   WebView2 the one implementation, so a future engine is an addition.
+- **Site limits.** `[mcp] allow_sites` and `deny_sites` keep a model's
+  navigation and page tools to the sites a profile names.
 - **Asking before risky tools.** `[mcp] confirm` holds a request until the
   user allows it in a bar above the status bar, for the tab and site shown;
   JavaScript asks by default.
