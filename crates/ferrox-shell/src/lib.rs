@@ -24,10 +24,12 @@
 mod approval;
 mod audit;
 mod capture;
+mod chrome;
 mod engine;
 mod events;
 mod pages;
 mod sites;
+use chrome::{draw_chrome, Component, Layout};
 use pages::PagesState;
 mod mcp;
 
@@ -53,23 +55,9 @@ use winit::{
 
 const VIEWPORT_W: u32 = 1280;
 const VIEWPORT_H: u32 = 800;
-/// Height of the address-bar / toolbar egui panel.
-const TOOLBAR_H: u32 = 48;
-/// Height of the tab-strip egui panel.
-const TABSTRIP_H: u32 = 28;
-/// Height of the status-bar egui panel at the bottom.
-const STATUSBAR_H: u32 = 20;
-/// The download shelf, above the status bar while it is showing.
-const SHELF_H: u32 = 34;
-/// Height of the bar that asks the user to approve a model's request.
-const APPROVAL_H: u32 = 34;
-/// Y-coordinate where the wry content area begins (below top chrome panels).
-const TOP_CHROME: u32 = TOOLBAR_H + TABSTRIP_H;
 /// How often the open tabs are compared with the saved session, and written
 /// if they changed. A crash loses at most this much.
 const SESSION_SAVE_INTERVAL: Duration = Duration::from_secs(2);
-/// Minimum AI sidebar width — WebView is narrowed by this when the sidebar is open.
-const SIDEBAR_W: u32 = 300;
 
 // ── Sidebar tabs ──────────────────────────────────────────────────────────────
 
@@ -1759,21 +1747,14 @@ impl TabState {
 
 // ── Page views ────────────────────────────────────────────────────────────────
 
-/// A new page view sized to the content area, and the receiver its page
+/// A new page view at `bounds`, and the receiver its page
 /// events arrive on, on the main thread.
 fn new_view(
     engine: &mut dyn Engine,
     window: &winit::window::Window,
-    bottom: u32,
+    bounds: Bounds,
 ) -> Result<(Box<dyn PageView>, mpsc::UnboundedReceiver<PageEvent>)> {
     let (event_tx, event_rx) = mpsc::unbounded_channel::<PageEvent>();
-    let size = window.inner_size().to_logical::<u32>(window.scale_factor());
-    let bounds = Bounds {
-        x: 0,
-        y: TOP_CHROME,
-        width: size.width,
-        height: size.height.saturating_sub(TOP_CHROME + bottom),
-    };
     let view = engine.new_view(window, bounds, event_tx)?;
     Ok((view, event_rx))
 }
@@ -1788,6 +1769,8 @@ struct BrowserState {
     engine: Box<dyn Engine>,
     /// Kept so new_tab() can create WebView children.
     window: Arc<winit::window::Window>,
+    /// Where each part of the chrome goes; the page gets what is left.
+    layout: Layout,
 
     tabs: Vec<TabState>,
     active_tab: usize,
@@ -1930,7 +1913,13 @@ impl BrowserState {
         let mut engine: Box<dyn Engine> =
             Box::new(engine::WebView2::new(data_dir, download_dir, download_tx));
 
-        let (view, event_rx) = new_view(engine.as_mut(), &window, STATUSBAR_H)?;
+        let layout = Layout::default();
+        let size = window.inner_size().to_logical::<u32>(window.scale_factor());
+        // The first tab, with nothing open beside or below it yet.
+        let bounds = layout.page_rect(size.width, size.height, |c| {
+            matches!(c, Component::Toolbar | Component::Tabs | Component::Status)
+        });
+        let (view, event_rx) = new_view(engine.as_mut(), &window, bounds)?;
         let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
         let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
@@ -1944,6 +1933,7 @@ impl BrowserState {
             profile,
             engine,
             window,
+            layout,
             tabs: vec![initial_tab],
             active_tab: 0,
             alt_held: false,
@@ -2011,8 +2001,9 @@ impl BrowserState {
     /// `url` navigates the new tab there. `None` falls back to the profile's
     /// `startup.homepage`, and leaves the tab blank when none is configured.
     fn new_tab(&mut self, url: Option<String>) {
-        let bottom = self.bottom_chrome();
-        let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bottom) {
+        // The new tab becomes the active one, and opens without its sidebar.
+        let bounds = self.page_bounds_with(false);
+        let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bounds) {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::error!("new tab: WebView creation failed: {e:#}");
@@ -2095,7 +2086,7 @@ impl BrowserState {
             if let Some(url) = self.tabs[active].pending_url.take() {
                 self.tabs[active].navigate(url);
             }
-            self.apply_webview_bounds(active, self.sidebar_width_for(active));
+            self.apply_webview_bounds(active);
             self.tabs[active]
                 .view
                 .set_visible(self.tabs[active].internal.is_none());
@@ -2113,35 +2104,53 @@ impl BrowserState {
         if let Some(url) = self.tabs[new_idx].pending_url.take() {
             self.tabs[new_idx].navigate(url);
         }
-        self.apply_webview_bounds(new_idx, self.sidebar_width_for(new_idx));
+        self.apply_webview_bounds(new_idx);
         let tab = &self.tabs[self.active_tab];
         tab.view.set_visible(tab.internal.is_none());
         self.tabs[self.active_tab].view.focus();
     }
 
-    /// Logical size of the content area a WebView fills: the window, less the
-    /// chrome above and below it, less the sidebar when that is showing.
-    fn content_size(&self, sidebar_w: u32) -> (u32, u32) {
+    /// Whether a component of the chrome is showing for the tab at `tab_idx`.
+    /// The sidebar belongs to a tab and shows only beside the active one;
+    /// everything else belongs to the window.
+    fn showing(&self, tab_idx: usize, c: Component) -> bool {
+        match c {
+            Component::Sidebar => tab_idx == self.active_tab && self.tabs[tab_idx].show_sidebar,
+            _ => self.bar_showing(c),
+        }
+    }
+
+    /// Whether a component that belongs to the window is showing.
+    fn bar_showing(&self, c: Component) -> bool {
+        match c {
+            Component::Toolbar | Component::Tabs | Component::Status => true,
+            Component::Shelf => self.shelf_showing(),
+            Component::Approval => self.approvals.front().is_some(),
+            Component::Sidebar => self.tab().show_sidebar,
+        }
+    }
+
+    /// The rectangle a tab's page view fills: the window, less the chrome
+    /// showing for that tab.
+    fn page_bounds(&self, tab_idx: usize) -> Bounds {
+        self.page_rect(|c| self.showing(tab_idx, c))
+    }
+
+    /// The page rectangle for the active tab with the sidebar `open` or not,
+    /// whatever it is now: what a tab about to open or toggle it will get.
+    fn page_bounds_with(&self, sidebar: bool) -> Bounds {
+        self.page_rect(|c| match c {
+            Component::Sidebar => sidebar,
+            _ => self.bar_showing(c),
+        })
+    }
+
+    fn page_rect(&self, showing: impl Fn(Component) -> bool) -> Bounds {
         let size = self
             .window
             .inner_size()
             .to_logical::<u32>(self.window.scale_factor());
-        (
-            size.width.saturating_sub(sidebar_w),
-            size.height
-                .saturating_sub(TOP_CHROME + self.bottom_chrome()),
-        )
-    }
-
-    /// The chrome below the page: the status bar, and the shelf when showing.
-    fn bottom_chrome(&self) -> u32 {
-        STATUSBAR_H
-            + if self.shelf_showing() { SHELF_H } else { 0 }
-            + if self.approvals.front().is_some() {
-                APPROVAL_H
-            } else {
-                0
-            }
+        self.layout.page_rect(size.width, size.height, showing)
     }
 
     fn shelf_showing(&self) -> bool {
@@ -2297,40 +2306,31 @@ impl BrowserState {
         changed
     }
 
-    /// How wide the sidebar makes a given tab's WebView - which is only ever
-    /// the active tab, since the sidebar is drawn over the content area.
-    fn sidebar_width_for(&self, tab_idx: usize) -> u32 {
-        if tab_idx == self.active_tab && self.tabs[tab_idx].show_sidebar {
-            SIDEBAR_W
-        } else {
-            0
-        }
-    }
-
-    /// Place a WebView in the content area at a given height.
+    /// Place a tab's page view at its usual left and top, at a given size.
     ///
-    /// Taking the height as a parameter is what lets a full-page capture reuse
+    /// Taking the size as a parameter is what lets a full-page capture reuse
     /// this: the capture wants the same rectangle, temporarily grown to the
-    /// document's height. Everything else passes the content height.
+    /// document's height. Everything else uses [`Self::apply_webview_bounds`].
     fn set_webview_bounds(&self, tab_idx: usize, width: u32, height: u32) {
+        let at = self.page_bounds(tab_idx);
         self.tabs[tab_idx].view.set_bounds(Bounds {
-            x: 0,
-            y: TOP_CHROME,
             width,
             height,
+            ..at
         });
     }
 
     /// Recompute and apply bounds to one tab's WebView.
-    fn apply_webview_bounds(&self, tab_idx: usize, sidebar_w: u32) {
-        let (w, h) = self.content_size(sidebar_w);
-        self.set_webview_bounds(tab_idx, w, h);
+    fn apply_webview_bounds(&self, tab_idx: usize) {
+        self.tabs[tab_idx]
+            .view
+            .set_bounds(self.page_bounds(tab_idx));
     }
 
     /// Resize all tabs' WebViews on window resize (only active tab is visible).
     fn resize_webviews(&self) {
         for i in 0..self.tabs.len() {
-            self.apply_webview_bounds(i, self.sidebar_width_for(i));
+            self.apply_webview_bounds(i);
         }
     }
 
@@ -2465,8 +2465,8 @@ impl BrowserState {
         let active = session.active.min(session.tabs.len() - 1);
         for (i, saved) in session.tabs.iter().enumerate() {
             if i > 0 {
-                let bottom = self.bottom_chrome();
-                let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bottom) {
+                let bounds = self.page_bounds_with(false);
+                let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bounds) {
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::error!("session: a tab could not be reopened: {e:#}");
@@ -3203,7 +3203,11 @@ impl BrowserState {
             return self.finish_full_page(Err("the tab was closed mid-capture".to_string()));
         };
 
-        let (w, viewport_h) = self.content_size(self.sidebar_width_for(idx));
+        let Bounds {
+            width: w,
+            height: viewport_h,
+            ..
+        } = self.page_bounds(idx);
         let (target_h, scope) = capture::full_page_target(document_h, viewport_h);
 
         if let Some(job) = self.full_page.as_mut() {
@@ -3335,7 +3339,7 @@ impl BrowserState {
             // the sidebar toggled while the capture is in flight, and putting a
             // stale rectangle back would leave the page the wrong size until
             // something else happened to resize it.
-            self.apply_webview_bounds(idx, self.sidebar_width_for(idx));
+            self.apply_webview_bounds(idx);
             // Unconditionally, including back to zero. Shrinking the WebView
             // makes the page re-anchor its scroll to whatever was mid-view, so a
             // capture that started at the top ends up halfway down the document
@@ -3662,997 +3666,7 @@ fn open_store_for_profile(profile_name: &str) -> anyhow::Result<ferrox_store::St
     Ok(store)
 }
 
-// ── Theme engine ──────────────────────────────────────────────────────────────
-
-/// Minimum luminance gap between `theme.text_color` and `theme.background`
-/// before the configured text colour is used at all.
-const MIN_TEXT_CONTRAST: f32 = 64.0;
-
-/// Perceptual luminance of an `[r, g, b]` triple, 0–255.
-fn luminance(rgb: [u8; 3]) -> f32 {
-    0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32
-}
-
-fn build_visuals(theme: &ferrox_config::ThemeConfig) -> egui::Visuals {
-    let bg = theme.background_rgb();
-    let pri = theme.primary_rgb();
-    let txt = theme.text_rgb();
-    let lum = luminance(bg);
-    let mut vis = if lum > 128.0 {
-        egui::Visuals::light()
-    } else {
-        egui::Visuals::dark()
-    };
-    let bg_c = egui::Color32::from_rgb(bg[0], bg[1], bg[2]);
-    let pri_c = egui::Color32::from_rgb(pri[0], pri[1], pri[2]);
-    vis.panel_fill = bg_c;
-    vis.window_fill = bg_c;
-    vis.selection.bg_fill = pri_c.linear_multiply(0.5);
-    vis.widgets.active.bg_fill = pri_c;
-    vis.widgets.hovered.bg_fill = pri_c.linear_multiply(0.7);
-
-    // Apply `text_color` only when it is legible on this background. Someone
-    // who darkens `background` and leaves `text_color` at its near-black
-    // default would otherwise get an unreadable chrome with no way to fix it
-    // from inside the app; egui's own light/dark text is the safe fallback.
-    if (luminance(txt) - lum).abs() >= MIN_TEXT_CONTRAST {
-        vis.override_text_color = Some(egui::Color32::from_rgb(txt[0], txt[1], txt[2]));
-    }
-    vis
-}
-
-// ── egui chrome ───────────────────────────────────────────────────────────────
-
-/// The browser chrome around the WebView: one function per panel, in the order
-/// egui must lay them out — top panels, then the overlays, then the side and
-/// bottom panels.
-fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
-    let ctx = &ui.ctx().clone();
-    ctx.set_visuals(build_visuals(&state.profile.theme));
-
-    let addr_has_focus = draw_toolbar(ui, state);
-    if addr_has_focus {
-        draw_address_suggestions(ctx, state);
-    }
-    draw_tab_strip(ui, state);
-    if state.tab().find_bar_open {
-        draw_find_bar(ctx, state);
-    }
-    if state.tab().show_sidebar {
-        draw_sidebar(ui, state);
-    }
-    draw_status_bar(ui, state);
-    if state.shelf_showing() {
-        draw_download_shelf(ui, state);
-    }
-    if state.approvals.front().is_some() {
-        draw_approval_bar(ui, state);
-    }
-    // Last: the central panel takes what the other panels leave.
-    if let Some(page) = state.tab().internal {
-        egui::CentralPanel::default().show_inside(ui, |ui| pages::draw(ui, state, page));
-    }
-}
-
-/// The oldest MCP request waiting for the user, above the status bar and the
-/// shelf: what it would do, where, and Allow / Allow for this session / Deny.
-fn draw_approval_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
-    let ctx = &ui.ctx().clone();
-    let Some(p) = state.approvals.front() else {
-        return;
-    };
-    let more = state.approvals.len() - 1;
-    let left = p
-        .deadline
-        .saturating_duration_since(Instant::now())
-        .as_secs();
-    let mut decision = None;
-    egui::Panel::bottom("approval")
-        .exact_size(APPROVAL_H as f32)
-        .frame(
-            egui::Frame::side_top_panel(&ctx.global_style())
-                .fill(ctx.global_style().visuals.extreme_bg_color),
-        )
-        .show_inside(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.colored_label(ui.visuals().warn_fg_color, "⚠");
-                ui.label(egui::RichText::new(format!("The model wants to {}", p.summary)).strong())
-                    .on_hover_text(format!("{} on {} ({})", p.tool, p.site, p.tab_id));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Deny").clicked() {
-                        decision = Some(approval::Decision::Deny);
-                    }
-                    if ui
-                        .button("Allow for this session")
-                        .on_hover_text(format!(
-                            "Allow {} without asking until the browser closes",
-                            p.tool
-                        ))
-                        .clicked()
-                    {
-                        decision = Some(approval::Decision::Session);
-                    }
-                    if ui.button("Allow").clicked() {
-                        decision = Some(approval::Decision::Once);
-                    }
-                    let queued = if more > 0 {
-                        format!(" · {more} more waiting")
-                    } else {
-                        String::new()
-                    };
-                    ui.label(
-                        egui::RichText::new(format!("on {} · {left} s{queued}", p.site)).small(),
-                    );
-                });
-            });
-        });
-    if let Some(d) = decision {
-        state.decide_approval(d);
-    }
-}
-
-/// The downloads, newest first, in a strip above the status bar: progress
-/// and Cancel while running, Show in folder once done.
-fn draw_download_shelf(ui: &mut egui::Ui, state: &mut BrowserState) {
-    let mut cancel = None;
-    let mut close = false;
-    let mut clear = false;
-    egui::Panel::bottom("downloads")
-        .exact_size(SHELF_H as f32)
-        .show_inside(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                egui::ScrollArea::horizontal()
-                    .max_width(ui.available_width() - 150.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for d in &state.downloads {
-                                ui.group(|ui| {
-                                    let mut name = d.name();
-                                    if name.chars().count() > 28 {
-                                        name = name.chars().take(26).collect::<String>() + "…";
-                                    }
-                                    ui.label(egui::RichText::new(name).strong())
-                                        .on_hover_text(d.path.display().to_string());
-                                    let status = egui::RichText::new(d.status()).small();
-                                    match &d.state {
-                                        DownloadState::Failed(_) => {
-                                            ui.colored_label(ui.visuals().warn_fg_color, status);
-                                        }
-                                        _ => {
-                                            ui.label(status);
-                                        }
-                                    }
-                                    match d.state {
-                                        DownloadState::Running => {
-                                            if ui
-                                                .small_button("×")
-                                                .on_hover_text("Cancel")
-                                                .clicked()
-                                            {
-                                                cancel = Some(d.id);
-                                            }
-                                        }
-                                        DownloadState::Done => {
-                                            if ui
-                                                .small_button("Show")
-                                                .on_hover_text("Show in folder")
-                                                .clicked()
-                                            {
-                                                show_in_folder(&d.path);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                });
-                            }
-                        });
-                    });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Hide downloads")
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                    if state
-                        .downloads
-                        .iter()
-                        .any(|d| d.state != DownloadState::Running)
-                        && ui
-                            .small_button("Clear")
-                            .on_hover_text("Remove finished downloads")
-                            .clicked()
-                    {
-                        clear = true;
-                    }
-                });
-            });
-        });
-    if let Some(id) = cancel {
-        if !state.engine.cancel_download(id) {
-            tracing::warn!("download {id} could not be cancelled");
-        }
-    }
-    if clear {
-        state
-            .downloads
-            .retain(|d| d.state == DownloadState::Running);
-        if state.downloads.is_empty() {
-            state.resize_webviews();
-        }
-    }
-    if close {
-        state.set_shelf_open(false);
-    }
-}
-
-/// Back, forward, the sidebar and bookmark toggles, and the address bar.
-/// Returns whether the address bar has focus, which is when its history
-/// suggestions show.
-fn draw_toolbar(ui: &mut egui::Ui, state: &mut BrowserState) -> bool {
-    let ctx = &ui.ctx().clone();
-    let mut addr_has_focus = false;
-    egui::Panel::top("toolbar")
-        .exact_size(TOOLBAR_H as f32)
-        .show_inside(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                let (back, forward) = (state.tab().can_go_back(), state.tab().can_go_forward());
-                if ui
-                    .add_enabled(back, egui::Button::new("◀"))
-                    .on_hover_text("Back (Alt+←)")
-                    .clicked()
-                {
-                    state.go_back();
-                }
-                if ui
-                    .add_enabled(forward, egui::Button::new("▶"))
-                    .on_hover_text("Forward (Alt+→)")
-                    .clicked()
-                {
-                    state.go_forward();
-                }
-                if ui.button("⟳").on_hover_text("Reload (Ctrl+R)").clicked() {
-                    state.reload();
-                }
-                ui.separator();
-
-                let was_open = state.tab().show_sidebar;
-                let label = if was_open { "AI ▶" } else { "AI ◀" };
-                if ui.button(label).clicked() {
-                    state.tab_mut().show_sidebar = !was_open;
-                    let new_sidebar_w = if !was_open { SIDEBAR_W } else { 0 };
-                    state.apply_webview_bounds(state.active_tab, new_sidebar_w);
-                }
-
-                let star = if state.tab().is_bookmarked {
-                    "★"
-                } else {
-                    "☆"
-                };
-                if ui
-                    .button("⚙")
-                    .on_hover_text("Settings, history and bookmarks  (Ctrl+,)")
-                    .clicked()
-                {
-                    state.open_internal(InternalPage::Settings);
-                }
-                if !state.downloads.is_empty() {
-                    let running = state
-                        .downloads
-                        .iter()
-                        .filter(|d| d.state == DownloadState::Running)
-                        .count();
-                    let label = if running > 0 {
-                        format!("⬇ {running}")
-                    } else {
-                        "⬇".to_string()
-                    };
-                    if ui.button(label).on_hover_text("Downloads").clicked() {
-                        let open = !state.shelf_open;
-                        state.set_shelf_open(open);
-                    }
-                }
-                if ui
-                    .button(star)
-                    .on_hover_text(if state.tab().is_bookmarked {
-                        "Remove bookmark  (Ctrl+D)"
-                    } else {
-                        "Bookmark this page  (Ctrl+D)"
-                    })
-                    .clicked()
-                    && !state.tab().current_url.is_empty()
-                {
-                    state.toggle_bookmark();
-                }
-                ui.separator();
-
-                let tab = state.tab_mut();
-                let mut addr_edit = egui::TextEdit::singleline(&mut tab.url_input)
-                    .hint_text("Enter URL…")
-                    .desired_width(ui.available_width() - 70.0);
-                if tab.focus_address_bar {
-                    addr_edit = addr_edit.cursor_at_end(true);
-                }
-                let resp = ui.add(addr_edit);
-                if tab.focus_address_bar {
-                    resp.request_focus();
-                    tab.focus_address_bar = false;
-                }
-                addr_has_focus = resp.has_focus();
-
-                if tab.nav_loading {
-                    ui.spinner();
-                    ctx.request_repaint();
-                } else {
-                    let go = ui.button("Go").clicked();
-                    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    if go || enter {
-                        let raw = state.tab().url_input.clone();
-                        if let Some(page) = InternalPage::from_url(&raw) {
-                            state.show_internal(page);
-                        } else if !raw.is_empty() {
-                            let url = address_to_url(&raw, state.profile.search.template());
-                            state.tab_mut().url_input = url.clone();
-                            state.navigate_push(url);
-                        }
-                    }
-                }
-            });
-        });
-    addr_has_focus
-}
-
-/// History matches for what is typed in the address bar, under it.
-fn draw_address_suggestions(ctx: &egui::Context, state: &mut BrowserState) {
-    let query = state.tab().url_input.clone();
-    let suggestions: Vec<ferrox_store::HistoryEntry> = if query.is_empty() {
-        Vec::new()
-    } else {
-        // Best effort, and run every frame while typing: a failure here
-        // only means no suggestions, and recording it would log each frame.
-        state
-            .store
-            .as_ref()
-            .and_then(|s| s.search_history(&query, 8).ok())
-            .unwrap_or_default()
-    };
-    if !suggestions.is_empty() {
-        egui::Area::new(egui::Id::new("addr_suggestions"))
-            .fixed_pos(egui::pos2(70.0, TOOLBAR_H as f32))
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(320.0);
-                    let mut chosen: Option<String> = None;
-                    for entry in &suggestions {
-                        let label = entry
-                            .title
-                            .as_deref()
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or(&entry.url);
-                        let text = format!("{label}  —  {}", entry.url);
-                        if ui.selectable_label(false, text).clicked() {
-                            chosen = Some(entry.url.clone());
-                        }
-                    }
-                    if let Some(url) = chosen {
-                        state.tab_mut().url_input = url.clone();
-                        state.navigate_push(url);
-                    }
-                });
-            });
-    }
-}
-
-/// Tabs, grouped and ungrouped, the new-tab button and the group-name input.
-fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
-    let ctx = &ui.ctx().clone();
-    egui::Panel::top("tabstrip")
-        .exact_size(TABSTRIP_H as f32)
-        .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut activate_idx: Option<usize> = None;
-                let mut close_idx: Option<usize> = None;
-                let mut toggle_group: Option<usize> = None;
-                let mut open_menu: Option<StripMenu> = None;
-
-                let group_snap: Vec<(usize, String, [u8; 3], bool)> = state
-                    .groups
-                    .iter()
-                    .map(|g| (g.id, g.name.clone(), g.color, g.collapsed))
-                    .collect();
-                let n = state.tabs.len();
-
-                // Grouped tabs
-                for (gid, gname, gcolor, gcollapsed) in &group_snap {
-                    let [r, gc, b] = *gcolor;
-                    let col = egui::Color32::from_rgb(r, gc, b);
-                    let arrow = if *gcollapsed { "⏵" } else { "⏷" };
-                    let lbl = egui::RichText::new(format!("{arrow} {gname}"))
-                        .color(col)
-                        .small();
-                    let resp = ui
-                        .small_button(lbl)
-                        .on_hover_text("Click to collapse or expand; right-click for more");
-                    if resp.clicked() {
-                        toggle_group = Some(*gid);
-                    }
-                    if resp.secondary_clicked() {
-                        open_menu = Some(StripMenu::Group(*gid));
-                    }
-                    if !gcollapsed {
-                        let indices: Vec<usize> = state
-                            .tabs
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, t)| t.group_id == Some(*gid))
-                            .map(|(i, _)| i)
-                            .collect();
-                        for i in indices {
-                            ensure_favicon_texture(ctx, &mut state.tabs[i]);
-                            if let Some(tex) = &state.tabs[i].favicon_texture {
-                                ui.image((tex.id(), egui::vec2(14.0, 14.0)));
-                            }
-                            let title = state.tabs[i]
-                                .title_short()
-                                .chars()
-                                .take(16)
-                                .collect::<String>();
-                            let label = if state.tabs[i].nav_loading {
-                                format!("⏳ {title}")
-                            } else {
-                                title
-                            };
-                            let resp = ui.selectable_label(i == state.active_tab, &label);
-                            if resp.clicked() {
-                                activate_idx = Some(i);
-                            }
-                            if resp.secondary_clicked() {
-                                open_menu = Some(StripMenu::Tab(state.tabs[i].tab_id.clone()));
-                            }
-                            if n > 1 && ui.small_button("⊗").clicked() {
-                                close_idx = Some(i);
-                                break;
-                            }
-                        }
-                    }
-                    ui.separator();
-                }
-
-                // Ungrouped tabs
-                let ungrouped: Vec<usize> = state
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.group_id.is_none())
-                    .map(|(i, _)| i)
-                    .collect();
-                for i in ungrouped {
-                    ensure_favicon_texture(ctx, &mut state.tabs[i]);
-                    if let Some(tex) = &state.tabs[i].favicon_texture {
-                        ui.image((tex.id(), egui::vec2(14.0, 14.0)));
-                    }
-                    let title = state.tabs[i]
-                        .title_short()
-                        .chars()
-                        .take(20)
-                        .collect::<String>();
-                    let label = if state.tabs[i].nav_loading {
-                        format!("⏳ {title}")
-                    } else {
-                        title
-                    };
-                    let resp = ui
-                        .selectable_label(i == state.active_tab, &label)
-                        .on_hover_text("Right-click to move to a group");
-                    if resp.clicked() {
-                        activate_idx = Some(i);
-                    }
-                    if resp.secondary_clicked() {
-                        open_menu = Some(StripMenu::Tab(state.tabs[i].tab_id.clone()));
-                    }
-                    if n > 1 && ui.small_button("⊗").clicked() {
-                        close_idx = Some(i);
-                        break;
-                    }
-                }
-
-                if ui.small_button("+").clicked() {
-                    state.new_tab(None);
-                }
-
-                if let Some(menu) = state.strip_menu.clone() {
-                    ui.separator();
-                    draw_strip_menu(ui, state, menu);
-                }
-
-                // Inline group-name input. Escape cancels it, but that is handled
-                // once for the whole window in `run` — see `handle_escape`.
-                if let Some(ref mut name) = state.group_input {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(name)
-                            .hint_text("Group name…")
-                            .desired_width(100.0),
-                    );
-                    resp.request_focus();
-                    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter {
-                        let n = name.trim().to_string();
-                        if !n.is_empty() {
-                            let gid = state.create_group(&n);
-                            let target = state
-                                .group_input_tab
-                                .take()
-                                .and_then(|id| state.tab_index(&id))
-                                .unwrap_or(state.active_tab);
-                            state.assign_tab_to_group(target, Some(gid));
-                        }
-                        state.group_input = None;
-                        state.group_input_tab = None;
-                    }
-                } else if ui
-                    .small_button("⊞")
-                    .on_hover_text("Add current tab to a new group  (Ctrl+Shift+G)")
-                    .clicked()
-                {
-                    state.group_input = Some(String::new());
-                }
-
-                // Apply deferred mutations (avoids mid-render borrow conflicts)
-                if let Some(i) = activate_idx {
-                    state.switch_tab(i);
-                }
-                if let Some(id) = toggle_group {
-                    if let Some(g) = state.groups.iter_mut().find(|g| g.id == id) {
-                        g.collapsed = !g.collapsed;
-                    }
-                }
-                if let Some(i) = close_idx {
-                    state.close_tab_at(i);
-                }
-                if let Some(menu) = open_menu {
-                    state.group_input = None;
-                    state.strip_menu = Some(menu);
-                }
-            });
-        });
-}
-
-/// The inline menu a right-click opened, at the end of the strip.
-fn draw_strip_menu(ui: &mut egui::Ui, state: &mut BrowserState, menu: StripMenu) {
-    let mut done = false;
-    match menu {
-        StripMenu::Tab(tab_id) => {
-            let Some(idx) = state.tab_index(&tab_id) else {
-                state.strip_menu = None;
-                return;
-            };
-            let current = state.tabs[idx].group_id;
-            let title: String = state.tabs[idx].title_short().chars().take(16).collect();
-            ui.label(egui::RichText::new(format!("Move “{title}” to:")).small());
-            let groups: Vec<(usize, String, [u8; 3])> = state
-                .groups
-                .iter()
-                .filter(|g| Some(g.id) != current)
-                .map(|g| (g.id, g.name.clone(), g.color))
-                .collect();
-            for (gid, name, [r, g, b]) in groups {
-                let label = egui::RichText::new(name)
-                    .color(egui::Color32::from_rgb(r, g, b))
-                    .small();
-                if ui.small_button(label).clicked() {
-                    state.assign_tab_to_group(idx, Some(gid));
-                    done = true;
-                }
-            }
-            if ui.small_button("New group…").clicked() {
-                state.group_input = Some(String::new());
-                state.group_input_tab = Some(tab_id.clone());
-                done = true;
-            }
-            if current.is_some() && ui.small_button("No group").clicked() {
-                state.assign_tab_to_group(idx, None);
-                done = true;
-            }
-        }
-        StripMenu::Group(gid) => {
-            let Some(name) = state
-                .groups
-                .iter()
-                .find(|g| g.id == gid)
-                .map(|g| g.name.clone())
-            else {
-                state.strip_menu = None;
-                return;
-            };
-            ui.label(egui::RichText::new(format!("“{name}”:")).small());
-            if ui
-                .small_button("Ungroup")
-                .on_hover_text("Keep the tabs, remove the group")
-                .clicked()
-            {
-                state.ungroup(gid);
-                done = true;
-            }
-            if ui.small_button("Close tabs").clicked() {
-                state.close_group(gid);
-                done = true;
-            }
-        }
-    }
-    if ui.small_button("Cancel").clicked() || done {
-        state.strip_menu = None;
-    }
-}
-
-/// The Ctrl+F find-in-page bar.
-fn draw_find_bar(ctx: &egui::Context, state: &mut BrowserState) {
-    egui::Area::new(egui::Id::new("find_bar"))
-        .anchor(
-            egui::Align2::RIGHT_TOP,
-            egui::vec2(-12.0, TOP_CHROME as f32 + 6.0),
-        )
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let tab = state.tab_mut();
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut tab.find_query)
-                            .hint_text("Find in page…")
-                            .desired_width(160.0),
-                    );
-                    if tab.focus_find_bar {
-                        resp.request_focus();
-                        tab.focus_find_bar = false;
-                    }
-                    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    let find_next = ui.button("Find").clicked() || enter;
-                    let close = ui.button("×").clicked();
-
-                    if find_next {
-                        let query = state.tab().find_query.clone();
-                        state.find_in_page(&query, false);
-                    }
-                    if close {
-                        state.tab_mut().find_bar_open = false;
-                    }
-                });
-            });
-        });
-}
-
-/// The right sidebar: the AI and Bookmarks panes.
-fn draw_sidebar(ui: &mut egui::Ui, state: &mut BrowserState) {
-    let ctx = &ui.ctx().clone();
-    if state.bookmarks_dirty && state.tab().sidebar_tab == SidebarTab::Bookmarks {
-        state.refresh_bookmarks();
-    }
-    egui::Panel::right("sidebar")
-        .min_size(SIDEBAR_W as f32)
-        .max_size(500.0)
-        .show_inside(ui, |ui| {
-            // Tab selector
-            ui.horizontal(|ui| {
-                let current = state.tab().sidebar_tab;
-                for (pane, label) in [
-                    (SidebarTab::Ai, "AI"),
-                    (SidebarTab::Bookmarks, "Bookmarks"),
-                    (SidebarTab::Activity, "Activity"),
-                ] {
-                    if ui.selectable_label(current == pane, label).clicked() {
-                        state.tab_mut().sidebar_tab = pane;
-                        if pane == SidebarTab::Bookmarks && state.bookmarks_dirty {
-                            state.refresh_bookmarks();
-                        }
-                    }
-                }
-            });
-            ui.separator();
-
-            match state.tab().sidebar_tab {
-                SidebarTab::Ai => draw_ai_pane(ctx, ui, state),
-                SidebarTab::Bookmarks => draw_bookmarks_pane(ui, state),
-                SidebarTab::Activity => draw_activity_pane(ctx, ui, state),
-            }
-        });
-}
-
-/// The AI pane: API key entry, model picker, the question box and the
-/// conversation.
-fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut BrowserState) {
-    ui.heading("Claude AI");
-    ui.separator();
-
-    let has_key = state
-        .store
-        .as_ref()
-        .and_then(|s| s.has_api_key().ok())
-        .unwrap_or(false)
-        || std::env::var("ANTHROPIC_API_KEY").is_ok();
-
-    if !has_key {
-        ui.label("No Claude API key configured for this profile.");
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.tab_mut().api_key_input)
-                    .password(true)
-                    .hint_text("sk-ant-…")
-                    .desired_width(ui.available_width() - 60.0),
-            );
-            if ui.button("Save").clicked() {
-                let key = state.tab().api_key_input.trim().to_string();
-                if !key.is_empty() {
-                    if let Some(store) = &state.store {
-                        state
-                            .storage
-                            .check("save the API key", store.set_api_key(&key));
-                    }
-                    state.tab_mut().api_key_input.clear();
-                }
-            }
-        });
-        ui.separator();
-    }
-
-    // Model picker and "New chat". Changes are collected and
-    // applied after the row, outside the borrow of `state`.
-    let current_model = state.ai_model().to_string();
-    let mut chosen_model: Option<&str> = None;
-    let mut new_chat = false;
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("ai_model")
-            .selected_text(ferrox_ai::model_name(&current_model))
-            .show_ui(ui, |ui| {
-                for (id, name) in ferrox_ai::MODELS {
-                    if ui.selectable_label(current_model == *id, *name).clicked() {
-                        chosen_model = Some(id);
-                    }
-                }
-            });
-        let t = state.tab();
-        new_chat = ui
-            .add_enabled(
-                !t.ai_loading && !t.ai_chat.is_empty(),
-                egui::Button::new("New chat"),
-            )
-            .on_hover_text("Forget this tab's conversation")
-            .clicked();
-    });
-    if let Some(model) = chosen_model.filter(|m| *m != current_model) {
-        state.set_ai_model(model);
-    }
-    if new_chat {
-        state.tab_mut().ai_chat.clear();
-    }
-
-    let page_title = state.tab().page_title.clone();
-    if !page_title.is_empty() {
-        ui.label(format!("Page: {page_title}"));
-        ui.separator();
-    }
-    let ir = ui.add(
-        egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
-            .hint_text("Ask about this page…")
-            .desired_width(ui.available_width()),
-    );
-    let ask = ui.button("Ask").clicked();
-    let enter = ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-    let (ai_ready, q) = {
-        let t = state.tab();
-        (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
-    };
-    if (ask || enter) && ai_ready {
-        state.tab_mut().ai_input.clear();
-        state.ask_ai(q);
-    }
-    ui.separator();
-    let tab = state.tab();
-    if tab.ai_chat.is_empty() {
-        ui.label("Ask a question about this page. Follow-ups remember the conversation.");
-    } else {
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for entry in &tab.ai_chat {
-                    ui.label(egui::RichText::new(&entry.question).strong());
-                    match entry.status {
-                        ChatStatus::Streaming if entry.answer.is_empty() => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Asking Claude…");
-                            });
-                        }
-                        ChatStatus::Streaming => {
-                            ui.label(&entry.answer);
-                            ui.spinner();
-                        }
-                        ChatStatus::Answered => {
-                            ui.label(&entry.answer);
-                        }
-                        ChatStatus::Failed => {
-                            ui.colored_label(ui.visuals().warn_fg_color, &entry.answer);
-                        }
-                    }
-                    ui.add_space(8.0);
-                }
-            });
-    }
-}
-
-/// The Bookmarks pane: each bookmark as a link, with a remove button.
-fn draw_bookmarks_pane(ui: &mut egui::Ui, state: &mut BrowserState) {
-    ui.heading("Bookmarks");
-    ui.separator();
-    let bookmarks = state.bookmarks_cache.clone();
-    if bookmarks.is_empty() {
-        ui.label("No bookmarks yet.  Press ★ or Ctrl+D to add one.");
-    } else {
-        let mut navigate_url: Option<String> = None;
-        let mut remove_url: Option<String> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for bm in &bookmarks {
-                let label = bm.title.as_deref().unwrap_or(&bm.url);
-                ui.horizontal(|ui| {
-                    if ui.link(label).on_hover_text(&bm.url).clicked() {
-                        navigate_url = Some(bm.url.clone());
-                    }
-                    if ui.small_button("×").clicked() {
-                        remove_url = Some(bm.url.clone());
-                    }
-                });
-            }
-        });
-        if let Some(url) = navigate_url {
-            state.tab_mut().url_input = url.clone();
-            state.navigate_push(url);
-        }
-        if let Some(url) = remove_url {
-            if let Some(store) = &state.store {
-                state
-                    .storage
-                    .check("remove the bookmark", store.remove_bookmark(&url));
-            }
-            if state.tab().current_url == url {
-                state.tab_mut().is_bookmarked = false;
-            }
-            state.bookmarks_dirty = true;
-            state.refresh_bookmarks();
-        }
-    }
-}
-
-/// The audit log: every MCP command this profile has run, newest first, with
-/// its arguments and how it ended.
-fn draw_activity_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut BrowserState) {
-    ui.heading("Activity");
-    ui.label("What models did in this profile over MCP, newest first.");
-    ui.separator();
-    if state.audit.recent.is_empty() {
-        ui.weak("Nothing yet. Commands a model sends over MCP are listed here.");
-        return;
-    }
-    // The ages below are relative; keep them current while the pane is open.
-    ctx.request_repaint_after(Duration::from_secs(1));
-    let now_ms = unix_now_ms();
-    let visuals = ui.visuals().clone();
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for entry in &state.audit.recent {
-            let (word, colour) = match entry.outcome {
-                ferrox_store::AuditOutcome::Ok => ("ok", egui::Color32::from_rgb(90, 170, 100)),
-                ferrox_store::AuditOutcome::Error => ("error", visuals.error_fg_color),
-                ferrox_store::AuditOutcome::Pending => ("running", visuals.weak_text_color()),
-                ferrox_store::AuditOutcome::Interrupted => ("interrupted", visuals.warn_fg_color),
-            };
-            ui.horizontal(|ui| {
-                let tool = entry.tool.strip_prefix("browser_").unwrap_or(&entry.tool);
-                ui.monospace(egui::RichText::new(tool).strong());
-                ui.colored_label(colour, word);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let took = entry
-                        .duration_ms
-                        .map(|ms| format!(", took {ms} ms"))
-                        .unwrap_or_default();
-                    ui.weak(age(now_ms - entry.started_at_ms))
-                        .on_hover_text(format!("#{}{took}", entry.id));
-                });
-            });
-            if !entry.args.is_empty() {
-                let short = clip_chars(&entry.args, 160);
-                let shown = ui.small(&short);
-                if short != entry.args {
-                    shown.on_hover_text(&entry.args);
-                }
-            }
-            if let Some(detail) = entry.detail.as_deref().filter(|d| !d.is_empty()) {
-                ui.small(egui::RichText::new(detail).color(colour));
-            }
-            ui.separator();
-        }
-    });
-}
-
-/// "12 s ago", "4 min ago", "3 h ago", "2 d ago".
-fn age(ms: i64) -> String {
-    let s = (ms / 1000).max(0);
-    match s {
-        0..=59 => format!("{s} s ago"),
-        60..=3599 => format!("{} min ago", s / 60),
-        3600..=86_399 => format!("{} h ago", s / 3600),
-        _ => format!("{} d ago", s / 86_400),
-    }
-}
-
-/// `s` cut to `max` characters, with an ellipsis if anything was cut.
-fn clip_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
-}
-
-fn unix_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
-}
-
-/// The URL of the active tab, or a storage failure until it is dismissed.
-fn draw_status_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
-    egui::Panel::bottom("statusbar")
-        .exact_size(STATUSBAR_H as f32)
-        .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                // A storage failure takes the bar until dismissed: nothing else
-                // tells the user their history or bookmarks are not being saved.
-                if let Some(error) = state.storage.error.clone() {
-                    ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {error}"));
-                    if ui.small_button("Dismiss").clicked() {
-                        state.storage.error = None;
-                    }
-                    return;
-                }
-                // Likewise a tool policy that could not be read: the model has
-                // no tools, and nothing else would say why.
-                if let Some(notice) = state.policy_notice.clone() {
-                    ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {notice}"));
-                    if ui.small_button("Dismiss").clicked() {
-                        state.policy_notice = None;
-                    }
-                    return;
-                }
-                let tab = state.tab();
-                let url = match tab.internal {
-                    Some(page) => page.url(),
-                    None => tab.current_url.as_str(),
-                };
-                if url.is_empty() {
-                    ui.label("Ready");
-                } else {
-                    ui.label(url);
-                }
-            });
-        });
-}
-
-/// Upload the tab's decoded favicon pixels to a GPU texture, if not done already.
-fn ensure_favicon_texture(ctx: &egui::Context, tab: &mut TabState) {
-    if tab.favicon_texture.is_some() {
-        return;
-    }
-    let Some((rgba, w, h)) = &tab.favicon_pixels else {
-        return;
-    };
-    let image = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
-    let tex = ctx.load_texture(
-        format!("favicon-{}", tab.tab_id),
-        image,
-        egui::TextureOptions::default(),
-    );
-    tab.favicon_texture = Some(tex);
-}
+// ── URL helpers ───────────────────────────────────────────────────────────────
 
 /// Extract `scheme://host[:port]` from a page URL, for building a
 /// `/favicon.ico` request. Returns `None` for non-http(s) schemes.
@@ -5521,61 +4535,6 @@ mod tests {
     #[test]
     fn page_origin_rejects_a_url_with_no_host() {
         assert_eq!(page_origin("https:///nohost"), None);
-    }
-
-    // ── build_visuals ─────────────────────────────────────────────────────────
-
-    fn theme(primary: &str, background: &str, text: &str) -> ferrox_config::ThemeConfig {
-        ferrox_config::ThemeConfig {
-            primary_color: primary.into(),
-            background: background.into(),
-            text_color: text.into(),
-        }
-    }
-
-    #[test]
-    fn build_visuals_picks_light_or_dark_from_background_luminance() {
-        assert!(!build_visuals(&theme("#1a73e8", "#f1f3f4", "#202124")).dark_mode);
-        assert!(build_visuals(&theme("#1a73e8", "#202124", "#f1f3f4")).dark_mode);
-    }
-
-    #[test]
-    fn build_visuals_applies_the_configured_colours() {
-        let vis = build_visuals(&theme("#ff0000", "#00ff00", "#0000ff"));
-        assert_eq!(vis.panel_fill, egui::Color32::from_rgb(0, 255, 0));
-        assert_eq!(vis.window_fill, egui::Color32::from_rgb(0, 255, 0));
-        assert_eq!(
-            vis.widgets.active.bg_fill,
-            egui::Color32::from_rgb(255, 0, 0)
-        );
-    }
-
-    #[test]
-    fn build_visuals_uses_text_colour_when_it_is_readable() {
-        let vis = build_visuals(&theme("#1a73e8", "#f1f3f4", "#202124"));
-        assert_eq!(
-            vis.override_text_color,
-            Some(egui::Color32::from_rgb(0x20, 0x21, 0x24))
-        );
-    }
-
-    #[test]
-    fn build_visuals_ignores_text_colour_that_would_be_invisible() {
-        // Dark background left with the default near-black text: egui's own
-        // dark-mode text wins instead of rendering black on black.
-        let vis = build_visuals(&theme("#1a73e8", "#202124", "#202124"));
-        assert_eq!(vis.override_text_color, None);
-        assert!(vis.dark_mode);
-    }
-
-    #[test]
-    fn build_visuals_falls_back_on_unparseable_colours() {
-        let vis = build_visuals(&theme("nonsense", "nonsense", "nonsense"));
-        assert_eq!(vis.panel_fill, egui::Color32::from_rgb(0xf1, 0xf3, 0xf4));
-        assert_eq!(
-            vis.widgets.active.bg_fill,
-            egui::Color32::from_rgb(0x1a, 0x73, 0xe8)
-        );
     }
 
     // ── JsTransformer ─────────────────────────────────────────────────────────

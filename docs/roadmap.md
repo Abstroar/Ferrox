@@ -70,20 +70,15 @@ standard of Zen or Firefox. In order:
 - **Keep the look from slipping.** Screenshot tests with `egui_kittest`
   (see Engineering debt).
 
-**Principle: layout is configuration, not constants.** Today the chrome's
-sizes are constants in `lib.rs` (`TOOLBAR_H`, `TABSTRIP_H`, `SIDEBAR_W`,
-`STATUSBAR_H`, …), used in about 25 places, and they also decide where the
-WebView sits. Build this section on a structure that will not need undoing:
+**Principle: layout is configuration, not constants.** Build this section on
+a structure that will not need undoing:
 
 - **Theme values come from the profile.** Spacing, radii, colours, type and
   bar sizes live in `config.toml` (with defaults), not in Rust constants.
-- **The chrome is made of components placed in slots.** Each part (tabs,
-  toolbar, address bar, sidebar, status, shelf, approval bar) is a component
-  with a name; a layout (data, from the profile) says which slot each goes in
-  (`top`, `side`, `bottom`) or hides it.
-- **The page's rectangle is worked out from the layout.** One function
-  measures what the components take and gives the WebView the rest, in place
-  of `TOP_CHROME` arithmetic scattered through the code.
+- **The chrome is made of components placed in slots** — done
+  (`chrome/layout.rs`): each part is a named component, a `Layout` says which
+  edge each sits against, and the page's rectangle is worked out from the
+  same data. What is left is reading the layout from the profile.
 
 Defaults ship for every choice, and only a few values need to exist at first
 (tabs `side` | `top`). The full set of options belongs under Later, and so do
@@ -225,8 +220,9 @@ Not urgent, but it compounds.
   build. egui's AccessKit support is the other half: turned on, it exposes
   the chrome to Windows UI Automation, which gives screen readers the chrome
   and gives tests a second way to find and press its buttons.
-- **Split `ferrox-shell/src/lib.rs`.** About 6,600 lines; the chrome drawing,
-  the MCP dispatch and the capture jobs would each stand as a module.
+- **Split `ferrox-shell/src/lib.rs`.** About 5,700 lines now that the chrome
+  is in `chrome/`; the MCP dispatch and the capture jobs would each stand as
+  a module.
 - **Dependencies behind.** `wry` 0.40 (current 0.58) and with it
   `webview2-com` 0.30 and `windows` 0.56. egui is held at 0.34 by
   `egui_software_backend`.

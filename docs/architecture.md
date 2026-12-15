@@ -199,10 +199,13 @@ logins to the same site simultaneously.
 
 Worth knowing before changing anything:
 
-- **The chrome is one function per panel**: `draw_chrome` calls
-  `draw_toolbar`, `draw_address_suggestions`, `draw_tab_strip`, `draw_find_bar`,
-  `draw_sidebar` (which calls `draw_ai_pane` or `draw_bookmarks_pane`) and
-  `draw_status_bar`, in the order egui must lay them out. Each still does
+- **The chrome is components placed by a layout**: `chrome/layout.rs` names
+  each part (toolbar, tabs, sidebar, approval bar, shelf, status bar), says
+  which edge of the window it sits against and how thick it is, and works out
+  the rectangle left for the page from the same data, so the panels and the
+  page view cannot disagree. `draw_chrome` (`chrome/mod.rs`) draws each
+  component that is showing, slot by slot, in the order egui must lay them
+  out; the panels live in `chrome/` beside it. Each still does
   layout, input and state mutation together, and deferred-mutation patterns
   (`activate_idx`, `close_idx`, `toggle_group`) remain where egui's borrow of
   `state` conflicts with mutating it mid-render. `draw_tab_strip` is the
@@ -211,6 +214,6 @@ Worth knowing before changing anything:
   rasterises it into a softbuffer. A GPU renderer would cost 80–280 MB to
   draw a toolbar; see [performance.md](performance.md).
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 179 tests it does have cover only
+  and needs a window and an event loop, so the 185 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
   `ferrox-config` (17), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (22).

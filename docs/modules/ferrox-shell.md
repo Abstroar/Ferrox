@@ -40,7 +40,7 @@ the symbol.
 
 | Region | What |
 |---|---|
-| Layout constants, `SidebarTab` | Panel heights, sidebar width, initial viewport |
+| `VIEWPORT_W`/`VIEWPORT_H`, `SidebarTab` | The initial window size; the sidebar's panes |
 | `JsTransformer`, page scripts | Raw JS result → the right `BrowserResponse`; `page_script` and the `content`/`snapshot`/`action` script builders; `PageText` |
 | Waiting | `WaitJob`, its probe script and timing, `browser_wait_for`'s replies |
 | Element capture | `ElementShotJob`, its measurement and stages |
@@ -52,9 +52,8 @@ the symbol.
 | `build_webview` | WebView construction, lifecycle callbacks |
 | `BrowserState` | Session state, tabs, groups, bookmarks, MCP dispatch, `capture_viewport` and `inject_js` (the two paths answered by a WebView2 callback) |
 | `StorageHealth`, `open_store_for_profile` | Storage failures, logged and shown in the status bar |
-| `build_visuals` | `ThemeConfig` → `egui::Visuals` |
-| `draw_chrome` and `draw_*` | The UI: `draw_chrome` calls one function per panel (toolbar, address suggestions, tab strip, find bar, sidebar with its AI, Bookmarks and Activity panes, status bar) |
 | `page_origin`, `records_history`, `address_to_url` | URL helpers |
+| `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` and `page_rect`. `mod.rs`: `draw_chrome` and `build_visuals` (`ThemeConfig` → `egui::Visuals`). `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, shelf, find bar, status bar) |
 | `Ui::renderer` | `egui_software_backend`: egui's output → the softbuffer |
 | Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
 | `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
@@ -63,8 +62,8 @@ the symbol.
 
 `engine.rs` is the only file that names `wry`. `BrowserState` holds a
 `Box<dyn Engine>` (made once per profile with its data directory) and each
-`TabState` a `Box<dyn PageView>`; `new_view` in `lib.rs` sizes a view to the
-content area and hands the engine the tab's `PageEvent` sender. The traits'
+`TabState` a `Box<dyn PageView>`; `new_view` in `lib.rs` places a view at
+the rectangle the layout leaves for the page and hands the engine the tab's `PageEvent` sender. The traits'
 contract — main thread only, callbacks later and on that thread, page events to
 the channel — is written at the top of `engine.rs`. `WebView2` implements it
 with `wry` 0.40, and calls into `capture.rs` for screenshots.
@@ -257,8 +256,8 @@ belong to the profile, not to a tab. Running operations are kept by id so
 
 `BrowserState::poll_downloads` keeps `downloads` (this session only, newest
 first) and opens the shelf on a new one. The shelf is a bottom panel of
-`SHELF_H` above the status bar, and `bottom_chrome` takes it out of every
-page's height, since nothing egui draws can overlap a page. Each item shows
+the layout's `shelf` height above the status bar, and `page_bounds` takes it
+out of every page's height, since nothing egui draws can overlap a page. Each item shows
 progress and × while running, Show (Explorer with the file selected) when
 done; Clear removes finished items, × hides the shelf, and the toolbar's ⬇
 (with the running count) brings it back.
@@ -334,7 +333,7 @@ the profile asks about, and that was not allowed for the session, goes to
 `ask_approval` instead of `dispatch_command`. `approval::Approvals` queues it
 with a summary, the active tab's id and site, and a 60 s deadline. While the
 queue is non-empty, `draw_approval_bar` shows its oldest entry and
-`bottom_chrome` grows by `APPROVAL_H`, so the pages are resized to make room.
+the page loses the approval bar's height, so the pages are resized to make room.
 `decide_approval` applies the answer: a denial is answered with an error; an
 allowed command runs through `dispatch_command` only if the active tab and its
 site are still the ones asked about. `poll_approvals` refuses what timed out
@@ -631,6 +630,29 @@ and wgpu 265–290 MB against softbuffer's 7 MB
 Since egui 0.34 the UI is built in a root `Ui` (`Context::run_ui`), so
 `draw_chrome` and the panel functions take `&mut egui::Ui` and add their
 panels with `show_inside`.
+
+### Layout
+
+The chrome is a set of named components (`chrome::Component`: toolbar, tabs,
+sidebar, approval bar, shelf, status bar), each placed against one edge of the
+window (`Slot`: top, left, right, bottom) by a `Layout`. A layout is data:
+which components each slot holds, from the window's edge inwards, and how
+thick each one is (`Sizes`). Two things read it:
+
+- `draw_chrome` draws each component that is showing, slot by slot in
+  `Slot::DRAW_ORDER` (top, left, right, bottom: the order egui needs), each
+  panel built by `Layout::panel` at its slot's edge and its exact size.
+- `Layout::page_rect` gives the page view the rest of the window.
+  `BrowserState::page_bounds(tab)` calls it with what is showing for that tab
+  (`showing`: the sidebar belongs to the active tab, the bars to the window),
+  and `apply_webview_bounds`, `resize_webviews`, new tabs and full-page
+  capture all go through it.
+
+Every panel has an exact size, because the WebView is a native window above
+egui: a panel that grew past what `page_rect` allowed for would slide under
+the page. (The sidebar used to be resizable to 500 px while the page made room
+for 300, so a wider sidebar went under the page.) Today `BrowserState` holds
+`Layout::default()`, which matches the old fixed sizes.
 
 Repaints are held to one per `POLL_INTERVAL` (`Ui::last_frame`,
 `Ui::redraw_owed`): a request that comes sooner, whether from egui animating
