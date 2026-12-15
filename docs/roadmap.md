@@ -45,6 +45,36 @@ would buy:
 Run `python tools/perf/run.py --compare tools/perf/baseline.json` before and
 after each, and re-save the baseline when one lands.
 
+## Now — presentable
+
+The chrome is egui's default look with the profile's colours applied. It
+should look like a finished browser: not a copy of one, but up to the
+standard of Zen or Firefox. In order:
+
+- **One theme for the whole chrome.** Spacing, corner radii, panel heights,
+  colours and type defined once (a `theme` module), and every panel drawn
+  from it instead of setting its own sizes.
+- **Real icons and a real font.** An icon font (`egui-phosphor`) in place of
+  Unicode symbols, and a bundled UI font such as Inter.
+- **Tabs down the side, by default.** Vertical tabs with favicons, in the
+  side panel. The current strip along the top stays as the other choice, so
+  placement is a setting (`side` | `top`) from the first version, not a
+  rewrite later.
+- **Our own address bar and buttons.** A rounded address field that
+  emphasises the site, and quieter toolbar buttons.
+- **Less fixed chrome.** The link under the pointer shown as a small overlay
+  instead of a status bar that is always there; later, tabs and controls
+  drawn into the title bar.
+- **Show what the model is doing.** Mark the tab a model is working in, and
+  its current step. No other browser has this; it is ferrox's own.
+- **Keep the look from slipping.** Screenshot tests with `egui_kittest`
+  (see Engineering debt).
+
+**Principle: layout is configuration.** Where browsers differ by taste (tab
+placement, density, which bars show), build the choice as a setting with a
+sensible default, even when only one or two values exist at first. The full
+set of layout options belongs under Later.
+
 ## Now — the model's control surface
 
 This is the substance of the project, and most of it is done.
@@ -108,6 +138,9 @@ and confirmation now sit inside it.
 
 - **Move a tab to another profile.** Each profile is its own process, so this
   means handing the URL to another ferrox instance.
+- **A configurable layout.** Building on the settings started under
+  Presentable: compact and roomy densities, hiding or moving each bar,
+  per-profile layouts, and all of it editable from `ferrox://settings`.
 
 ## Open questions
 
