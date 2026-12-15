@@ -47,30 +47,40 @@ after each, and re-save the baseline when one lands.
 
 ## Now — presentable
 
-**Check by eye first (next session).** The theme, icons, font, address field
-and tab strip were built and unit-tested without being looked at: the
-screen was in use. Before building on them, run ferrox with
-`--features dev-tools`, take `dev_window_screenshot`s of the light and a dark
-theme, with several tabs, a group, the sidebar, the shelf and the approval
-bar, and fix what looks wrong. Also re-run `tools/perf` (the system font and
-the icon font add to the shell's memory) and re-save the baseline.
+**Checked by eye** with the development tools: side and top tabs, light and
+dark, a group, the sidebar, typing in the address field and the group name.
+It found that Enter in the group-name input never made the group (it asked
+for focus again before checking for Enter, which hides that Enter gave the
+focus up; fixed, with a test) and that two icons had their font's private
+character as their accessible name (fixed). Still to look at: the shelf and
+the approval bar under the new style. `dev_perf` puts the shell at 19.1 MB
+private against 16.5 MB before the fonts; re-run `tools/perf` and re-save the
+baseline.
+
+Polish the check turned up:
+- The sidebar's panes (AI, bookmarks, activity) still use egui's plain
+  widgets; bring them onto the theme.
+- A group's name in the side list is a bordered, centred button, heavier than
+  the rows around it; make it a flat row, aligned left.
 
 
 The chrome is egui's default look with the profile's colours applied. It
 should look like a finished browser: not a copy of one, but up to the
 standard of Zen or Firefox. In order:
 
-- **One theme for the whole chrome** — built (`chrome/theme.rs`, `[theme]`
-  and `[ui]` in `config.toml`), awaiting the check by eye above.
-- **Real icons and a real font** — built: Phosphor icons, and the system UI
+- **One theme for the whole chrome** — done (`chrome/theme.rs`, `[theme]`
+  and `[ui]` in `config.toml`).
+- **Real icons and a real font** — done: Phosphor icons, and the system UI
   font (Segoe UI) read from Windows rather than a bundled one, which would
-  have meant downloading and shipping a font file. Awaiting the check by eye.
-- **Tabs down the side, by default** — built: `[ui] tabs = "side" | "top"`,
-  side by default, the strip above the toolbar as the other choice. Awaiting
-  the check by eye. Later: a narrow, icons-only list.
+  have meant downloading and shipping a font file.
+- **Tabs down the side, by default** — done: `[ui] tabs = "side" | "top"`,
+  side by default, the strip above the toolbar as the other choice. Later: a
+  narrow, icons-only list.
+- **Where the model is working** — done: a dot on the icon of a tab the model
+  read, acted on or opened in the last 4 seconds.
 - **Our own address bar and buttons** — the rounded field and flat icon
-  buttons are built, awaiting the check by eye. Still to do: emphasise the
-  site's name within the address.
+  buttons are done. Still to do: emphasise the site's name within the
+  address.
 - **Less fixed chrome.** The link under the pointer shown as a small overlay
   instead of a status bar that is always there; later, tabs and controls
   drawn into the title bar.

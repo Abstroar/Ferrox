@@ -348,6 +348,8 @@ pub(crate) struct TabView<'a> {
     pub group: Option<Color32>,
     /// A row in a list down the side rather than a tab in a strip.
     pub in_list: bool,
+    /// The model used this tab a moment ago: a dot on its icon.
+    pub model: bool,
 }
 
 /// What happened to a tab this frame.
@@ -443,6 +445,14 @@ pub(crate) fn tab_item(
             FontId::proportional(14.0),
             theme.weak,
         );
+    }
+
+    if tab.model {
+        // Ringed in the tab's own fill, so it reads over any favicon.
+        let at = icon.right_bottom() - egui::vec2(1.0, 1.0);
+        let under = if active { theme.surface } else { theme.bg };
+        painter.circle_filled(at, 4.5, under);
+        painter.circle_filled(at, 3.0, theme.accent);
     }
 
     let show_close = tab.closable && (active || resp.hovered());

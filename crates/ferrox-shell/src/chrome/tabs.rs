@@ -65,6 +65,7 @@ pub(crate) fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
                     closable: n > 1,
                     group,
                     in_list: false,
+                    model: t.model_working(),
                 };
                 let id = egui::Id::new(("tab", &t.tab_id));
                 tab_item(ui, &theme, &view, tab_size, id)
@@ -84,6 +85,14 @@ pub(crate) fn draw_tab_strip(ui: &mut egui::Ui, state: &mut BrowserState) {
                         egui::RichText::new(format!("{caret} {gname}")).color(col),
                     ))
                     .on_hover_text("Click to collapse or expand; right-click for more");
+                // Named without the caret, which is an icon font character.
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Group {gname}"),
+                    )
+                });
                 if resp.clicked() {
                     toggle_group = Some(*gid);
                 }
@@ -242,6 +251,7 @@ pub(crate) fn draw_tab_list(ui: &mut egui::Ui, state: &mut BrowserState) {
                         closable: n > 1,
                         group,
                         in_list: true,
+                        model: t.model_working(),
                     };
                     let id = egui::Id::new(("tab", &t.tab_id));
                     clicked.push((i, tab_item(ui, &theme, &view, row, id)));
@@ -260,6 +270,14 @@ pub(crate) fn draw_tab_list(ui: &mut egui::Ui, state: &mut BrowserState) {
                     let resp = ui
                         .add_sized(row, egui::Button::new(header))
                         .on_hover_text("Click to collapse or expand; right-click for more");
+                    // Named without the caret, which is an icon font character.
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("Group {gname}"),
+                        )
+                    });
                     if resp.clicked() {
                         toggle_group = Some(*gid);
                     }
@@ -345,8 +363,10 @@ fn group_name_input(ui: &mut egui::Ui, state: &mut BrowserState, width: f32) {
             .hint_text("Group name…")
             .desired_width(width),
     );
+    // Decided before asking for focus again, which would undo the focus
+    // Enter just gave up.
+    let enter = submitted(&resp, &ctx);
     resp.request_focus();
-    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     if enter {
         let n = name.trim().to_string();
         if !n.is_empty() {
@@ -361,6 +381,13 @@ fn group_name_input(ui: &mut egui::Ui, state: &mut BrowserState, width: f32) {
         state.group_input = None;
         state.group_input_tab = None;
     }
+}
+
+/// Whether Enter was pressed in a text field this frame: a single-line field
+/// gives up focus on Enter. Ask before any `request_focus` on the field, which
+/// takes the focus back and hides that it was given up.
+fn submitted(resp: &egui::Response, ctx: &egui::Context) -> bool {
+    resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 /// The inline menu a right-click opened, at the end of the strip or the
@@ -446,4 +473,66 @@ pub(crate) fn ensure_favicon_texture(ctx: &egui::Context, tab: &mut TabState) {
         egui::TextureOptions::default(),
     );
     tab.favicon_texture = Some(tex);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::submitted;
+
+    /// Type "Work" then press Enter in a field that may ask for focus every
+    /// frame; returns whether each frame counted as submitted.
+    fn type_and_enter(refocus: bool, window_focused: bool) -> Vec<bool> {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("field");
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut text = String::new();
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let frames = vec![
+            vec![],
+            vec![egui::Event::Text("Work".into())],
+            vec![enter],
+            vec![],
+        ];
+        frames
+            .into_iter()
+            .map(|events| {
+                let mut hit = false;
+                let input = egui::RawInput {
+                    events,
+                    focused: window_focused,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+                    hit = submitted(&resp, ui.ctx());
+                    if refocus {
+                        resp.request_focus();
+                    }
+                });
+                hit
+            })
+            .collect()
+    }
+
+    /// Also with the window unfocused, as when the development tools type
+    /// into it: egui's `Response::has_focus` is false then.
+    #[test]
+    fn enter_submits_a_field_once_whether_or_not_it_keeps_asking_for_focus() {
+        for window_focused in [true, false] {
+            assert_eq!(
+                type_and_enter(false, window_focused),
+                [false, false, true, false]
+            );
+            assert_eq!(
+                type_and_enter(true, window_focused),
+                [false, false, true, false]
+            );
+        }
+    }
 }

@@ -143,14 +143,27 @@ fn address_field(ui: &mut egui::Ui, state: &mut BrowserState, theme: &Theme, wid
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let url = state.tab().current_url.clone();
-                let lead = if focused || url.is_empty() {
-                    icon::MAGNIFYING_GLASS
+                // Painted rather than a label, so it is named for what it
+                // means, not by the icon font's private character.
+                let (lead, meaning) = if focused || url.is_empty() {
+                    (icon::MAGNIFYING_GLASS, "Search")
                 } else if url.starts_with("https://") {
-                    icon::LOCK_SIMPLE
+                    (icon::LOCK_SIMPLE, "Secure connection")
                 } else {
-                    icon::GLOBE_SIMPLE
+                    (icon::GLOBE_SIMPLE, "Not a secure connection")
                 };
-                ui.label(egui::RichText::new(lead).size(14.0).color(theme.weak));
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, meaning)
+                });
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    lead,
+                    egui::FontId::proportional(14.0),
+                    theme.weak,
+                );
 
                 let tab = state.tab_mut();
                 let mut edit = egui::TextEdit::singleline(&mut tab.url_input)

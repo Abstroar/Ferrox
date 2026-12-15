@@ -918,6 +918,25 @@ impl InternalPage {
 
 /// Whether a command reads or acts on the active tab's web page — which, on
 /// a browser page, is hidden and not what the user sees.
+impl TabState {
+    /// Whether the model used this tab within `MODEL_MARK_FOR`.
+    pub(crate) fn model_working(&self) -> bool {
+        self.model_at
+            .is_some_and(|at| at.elapsed() < MODEL_MARK_FOR)
+    }
+}
+
+/// How long a tab stays marked after the model last used it.
+const MODEL_MARK_FOR: Duration = Duration::from_secs(4);
+
+/// Whether `cmd` is the model working in the active tab, for the tab's
+/// marker: what reads or acts on the page, and navigation. Listing tabs, or
+/// the development tools, are not.
+fn marks_tab(cmd: &BrowserCommand) -> bool {
+    use BrowserCommand as C;
+    acts_on_page(cmd) || matches!(cmd, C::Navigate { .. } | C::NewTab { .. } | C::GoBack)
+}
+
 fn acts_on_page(cmd: &BrowserCommand) -> bool {
     use BrowserCommand as C;
     matches!(
@@ -1226,6 +1245,9 @@ struct TabState {
     show_sidebar: bool,
     sidebar_tab: SidebarTab,
     is_bookmarked: bool,
+    /// When the model last used this tab: shown on the tab for
+    /// `MODEL_MARK_FOR` afterwards, so the user can see where it is working.
+    model_at: Option<Instant>,
 
     nav_loading: bool,
     /// A restored tab's URL, loaded the first time the tab is shown — so a
@@ -1298,6 +1320,7 @@ impl TabState {
             show_sidebar: false,
             sidebar_tab: SidebarTab::Ai,
             is_bookmarked: false,
+            model_at: None,
             nav_loading: false,
             pending_url: None,
             can_go: None,
@@ -2744,7 +2767,12 @@ impl BrowserState {
         } else if self.tool_policy.confirms(tool) && self.approvals.must_ask(tool) {
             self.ask_approval(cmd, tx, tool);
         } else {
+            let mark = marks_tab(&cmd);
             self.dispatch_command(cmd, tx);
+            // After, so a new tab is the one marked.
+            if mark {
+                self.tab_mut().model_at = Some(Instant::now());
+            }
         }
         self.audit.poll(self.store.as_ref(), &mut self.storage);
     }
@@ -4429,6 +4457,18 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_marks_the_tab_it_reads_acts_on_or_opens() {
+        use ferrox_api::DevCommand;
+        assert!(marks_tab(&BrowserCommand::GetPageHtml));
+        assert!(marks_tab(&BrowserCommand::GoBack));
+        assert!(marks_tab(&BrowserCommand::NewTab { url: None }));
+        assert!(!marks_tab(&BrowserCommand::ListTabs));
+        assert!(!marks_tab(&BrowserCommand::Dev(
+            DevCommand::WindowScreenshot
+        )));
+    }
 
     /// Every symbol the chrome draws must be in egui's bundled fonts, or it
     /// shows as an empty box — as `▼` on group labels and `✕` once did.

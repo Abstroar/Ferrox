@@ -686,8 +686,16 @@ the toolbar on `surface`.
   icon, shaded on hover, accent when on; each gives AccessKit a name (Back,
   Reload, Bookmark…), which is what the development tools find it by.
   `tab_item`: icon or spinner, title truncated to fit, close button on the
-  active or hovered tab, middle-click closes; the same widget will make a row
-  in a side list.
+  active or hovered tab, middle-click closes; the same widget makes a tab in
+  the strip and a row in the side list.
+- **Where the model is working.** `dispatch_audited` stamps the active tab's
+  `model_at` after a command that reads or acts on the page, navigates or
+  opens a tab (`marks_tab`; listing tabs and the development tools do not).
+  For `MODEL_MARK_FOR` (4 s) afterwards the tab shows an accent dot on its
+  icon; `draw_chrome` asks for a repaint when the newest mark is due to go.
+- **Text fields that keep focus.** The group-name input asks for focus every
+  frame. That takes back the focus Enter gave up, so it checks for Enter
+  (`submitted`) *before* asking.
 - **The address field** is a rounded frame around a frameless `TextEdit`: a
   padlock (https), globe or magnifier before it; the bookmark star, or a
   spinner while loading, after it. The accent border shows focus.

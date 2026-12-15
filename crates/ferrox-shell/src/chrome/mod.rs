@@ -28,6 +28,12 @@ pub(crate) fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
     // the browser runs shows at once; a layout change moves the pages too.
     state.theme = Theme::from_config(&state.profile.theme);
     ctx.set_global_style(state.theme.style(&ctx.global_style()));
+    // A tab the model used stays marked for a moment; nothing else would
+    // repaint to take the mark off once it is due to go.
+    let latest = state.tabs.iter().filter_map(|t| t.model_at).max();
+    if let Some(left) = latest.and_then(|at| MODEL_MARK_FOR.checked_sub(at.elapsed())) {
+        ctx.request_repaint_after(left + std::time::Duration::from_millis(50));
+    }
     let layout = Layout::from_ui(&state.profile.ui);
     if layout != state.layout {
         state.layout = layout;
