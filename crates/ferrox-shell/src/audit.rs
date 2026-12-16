@@ -110,6 +110,11 @@ impl AuditLog {
 
     /// Finish every command whose answer has arrived and pass the answer on.
     /// Returns whether any did, so the Activity pane repaints.
+    /// Whether a command's answer is still awaited, to be logged.
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     pub(crate) fn poll(&mut self, store: Option<&Store>, storage: &mut StorageHealth) -> bool {
         let mut changed = false;
         let mut i = 0;

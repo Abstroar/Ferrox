@@ -100,6 +100,7 @@ theme, icons and system font. The full report is `tools/perf/baseline.json`.
 | Idle CPU, all processes, animated page | 3–4% of one core, with the screen off or the window hidden; see below |
 | Chrome repaint (p50 / p95) | 1.5 / 2.7 ms |
 | Repaints a second, at most | 60 |
+| Event-loop wake-ups a second, idle | 14.5 (63 before the loop slept between events) |
 | navigate, large page | 80 ms |
 | get_page_text / snapshot, large page | 54 / 24 ms |
 | get_url (an MCP round trip) | 3 ms |

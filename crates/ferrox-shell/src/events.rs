@@ -104,6 +104,11 @@ impl EventLog {
 
     /// Answer the reads that have something now, and those whose time is up —
     /// with nothing, which is an answer, not an error.
+    /// Whether a `browser_events` request is waiting for events.
+    pub(crate) fn has_waiters(&self) -> bool {
+        !self.waiters.is_empty()
+    }
+
     pub(crate) fn poll(&mut self, now: Instant) {
         if self.waiters.is_empty() {
             return;

@@ -507,6 +507,22 @@ enum ElementShotEvent {
 /// MCP command waits to be picked up. Waking costs a few `try_recv`s; only a
 /// change repaints.
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// How long the event loop sleeps when nothing is in flight (`needs_ticks`
+/// is false). Input, WebView2's callbacks and MCP commands wake it at once;
+/// this bounds only what has no wake of its own, such as a client
+/// disconnecting.
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
+/// Wakes the event loop from another thread. Set once, in `run`.
+static LOOP_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Wake the event loop so `poll` runs now: for a result sent from a tokio
+/// task, which no window message announces.
+fn wake_loop() {
+    if let Some(wake) = LOOP_WAKE.get() {
+        wake();
+    }
+}
 
 /// Logs, once, that the window has been drawn: the start-up mark a profiling
 /// trace measures to (`docs/performance.md`).
@@ -552,6 +568,10 @@ impl<M> Default for PendingMap<M> {
 
 impl<M> PendingMap<M> {
     /// Reserve an id for a request that is about to be issued.
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn register(&mut self, meta: M, reply: oneshot::Sender<BrowserResponse>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1794,6 +1814,7 @@ impl TabState {
                                 let rgba = img.to_rgba8();
                                 let (w, h) = rgba.dimensions();
                                 let _ = tx.send((rgba.into_raw(), w, h));
+                                wake_loop();
                             });
                         }
                     }
@@ -2519,6 +2540,28 @@ impl BrowserState {
         for i in 0..self.tabs.len() {
             self.apply_webview_bounds(i);
         }
+    }
+
+    /// Whether anything is in flight that `poll` must look at often: a
+    /// callback or capture outstanding, a job or wait running, a page loading,
+    /// an answer streaming, an approval counting down, the model's marker
+    /// fading. While not, the event loop sleeps up to `IDLE_WAIT`.
+    fn needs_ticks(&self) -> bool {
+        !self.mcp_pending_js.is_empty()
+            || !self.mcp_pending_capture.is_empty()
+            || self.full_page.is_some()
+            || !self.element_shots.is_empty()
+            || !self.waits.is_empty()
+            || self.approvals.front().is_some()
+            || self.events.has_waiters()
+            || self.audit.is_waiting()
+            || self.tabs.iter().any(|t| {
+                t.nav_loading
+                    || t.ai_loading
+                    || t.aborted.is_some()
+                    || !t.nav_waiters.is_empty()
+                    || t.model_working()
+            })
     }
 
     /// Suspend tabs left out of sight for `[tabs] suspend_after_minutes`, and
@@ -4129,16 +4172,19 @@ fn draw_profile_picker(ui: &mut egui::Ui, picker: &mut ProfilePickerState) {
 /// the MCP stdio server on a dedicated thread.
 pub fn run(profile_name: Option<String>, mcp: bool) -> Result<()> {
     let event_loop = EventLoop::new()?;
+    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    let _ = LOOP_WAKE.set(Box::new(move || {
+        if let Ok(proxy) = proxy.lock() {
+            let _ = proxy.send_event(());
+        }
+    }));
     // Create the MCP command bus and launch the server thread if requested.
     // The bus is created here (inside the shell) so MCP is not a separate layer.
     // Each command wakes the event loop, so it is picked up at once rather
     // than at the next POLL_INTERVAL tick.
     let cmd_rx: Option<CommandReceiver> = if mcp {
         let (sender, receiver) = ferrox_api::command_bus();
-        let proxy = event_loop.create_proxy();
-        let sender = sender.with_wake(Arc::new(move || {
-            let _ = proxy.send_event(());
-        }));
+        let sender = sender.with_wake(Arc::new(wake_loop));
         std::thread::Builder::new()
             .name("ferrox-mcp".into())
             .spawn(move || {
@@ -4566,7 +4612,6 @@ impl ApplicationHandler for App {
     /// result from a WebView callback, the AI stream or the MCP bus waits at
     /// most one tick.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + POLL_INTERVAL));
         let Some(Ui {
             window,
             browser_state,
@@ -4625,6 +4670,20 @@ impl ApplicationHandler for App {
             *repaint_at = None;
             redraw = true;
         }
+        // Tick every POLL_INTERVAL while something is in flight; otherwise
+        // sleep until egui's next repaint, the session check, or IDLE_WAIT.
+        let wait = match browser_state.as_ref() {
+            Some(st) if !st.needs_ticks() => IDLE_WAIT,
+            _ => POLL_INTERVAL,
+        };
+        let mut until = now + wait;
+        if let Some(at) = *repaint_at {
+            until = until.min(at);
+        }
+        if let Some(st) = browser_state.as_ref() {
+            until = until.min(st.next_session_check);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(until.max(now)));
         // At most one frame per POLL_INTERVAL. Without the cap, anything
         // animating (the loading spinner) asked for its next frame at once,
         // the loop came straight back here, and the chrome repainted 250-850

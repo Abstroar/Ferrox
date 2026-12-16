@@ -33,10 +33,12 @@ would buy:
   `[tabs] suspend_after_minutes` (default 10) is suspended with
   `TrySuspend` and resumed when shown. Five large tabs hidden: 372 → 149 MB
   in all. See [ferrox-shell.md](modules/ferrox-shell.md#tab-lifecycle).
-- **Wake on every channel.** MCP commands wake the event loop; WebView
-  callbacks, the AI stream, downloads and favicons are still polled every
-  16 ms. Giving them the same waker would let the poll go, and idle CPU with
-  it.
+- ~~**Wake on every channel.**~~ **Done** (2026-12-16): the loop ticks
+  every 16 ms only while something is in flight, and otherwise sleeps up to
+  a second; WebView2's callbacks wake it as window messages, other threads
+  through `wake_loop`. Idle wake-ups 63 → 14.5 a second. Cost seen: a
+  viewport screenshot after idle took about 25 ms longer (333 against 308
+  ms, three alternating runs each); navigate unchanged.
 - **Full-page screenshots without resizing the page.** `Page.captureScreenshot`
   with `captureBeyondViewport` could replace the resize-and-wait state machine.
 - **Repaint only what changed on screen.** The renderer knows its dirty

@@ -879,9 +879,16 @@ an `App` to winit's `run_app`. `App` implements `ApplicationHandler`:
   the loop exits, and `run` returns it.
 - `window_event` handles input, resizing, closing and drawing.
 - `about_to_wait` calls `BrowserState::poll` (every channel and MCP job) and
-  drains the MCP command bus with `try_recv`, then sleeps until the next
-  `POLL_INTERVAL` tick (16 ms), or until a command wakes it with a user event
-  (`CommandSender::with_wake`). It asks for a redraw only when `poll` reports a
+  drains the MCP command bus with `try_recv`, then sleeps. While anything is
+  in flight (`BrowserState::needs_ticks`: a callback or capture outstanding,
+  a job or wait running, a page loading, an answer streaming, an approval
+  counting down, the model's marker fading) it ticks every `POLL_INTERVAL`
+  (16 ms); otherwise it sleeps until egui's next repaint, the session check,
+  or `IDLE_WAIT` (1 s). Input and WebView2's callbacks are window messages
+  and wake it themselves; MCP commands (`CommandSender::with_wake`) and the
+  favicon fetch, which run on other threads, call `wake_loop`, which sends
+  the loop a user event. A new source of results from another thread must
+  call `wake_loop` too, or be covered by `needs_ticks`. It asks for a redraw only when `poll` reports a
   change, a command arrived, input asked for one, or egui's requested repaint
   time has passed, and then no sooner than `POLL_INTERVAL` after the last
   frame (`redraw_owed`).
