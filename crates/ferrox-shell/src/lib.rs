@@ -1338,6 +1338,27 @@ struct TabState {
     favicon_texture: Option<egui::TextureHandle>,
     favicon_tx: mpsc::UnboundedSender<(Vec<u8>, u32, u32)>,
     favicon_rx: mpsc::UnboundedReceiver<(Vec<u8>, u32, u32)>,
+
+    /// Since when the tab has been out of sight; `None` while it is active.
+    hidden_since: Option<Instant>,
+    /// Whether the engine was asked to suspend the page. It may have
+    /// declined; resuming is harmless either way.
+    suspended: bool,
+}
+
+/// Whether to suspend a tab now: it has been hidden for at least `after`
+/// (`None`: never suspend), it is not suspended already, and nothing is
+/// waiting on its page.
+fn should_suspend(
+    hidden_for: Duration,
+    after: Option<Duration>,
+    busy: bool,
+    suspended: bool,
+) -> bool {
+    match after {
+        Some(after) => !suspended && !busy && hidden_for >= after,
+        None => false,
+    }
 }
 
 impl TabState {
@@ -1391,6 +1412,8 @@ impl TabState {
             favicon_texture: None,
             favicon_tx,
             favicon_rx,
+            hidden_since: None,
+            suspended: false,
         }
     }
 
@@ -2187,6 +2210,10 @@ impl BrowserState {
         }
         self.tabs[self.active_tab].view.set_visible(false);
         self.active_tab = new_idx;
+        if std::mem::take(&mut self.tabs[new_idx].suspended) {
+            self.tabs[new_idx].view.resume();
+        }
+        self.tabs[new_idx].hidden_since = None;
         if let Some(url) = self.tabs[new_idx].pending_url.take() {
             self.tabs[new_idx].navigate(url);
         }
@@ -2429,6 +2456,44 @@ impl BrowserState {
         }
     }
 
+    /// Suspend tabs left out of sight for `[tabs] suspend_after_minutes`, and
+    /// resume the active one. Most of a tab's memory is its renderer, and a
+    /// suspended page frees much of it and stops its timers. A tab that is
+    /// loading, answering the sidebar, or that a model job is waiting on is
+    /// left alone.
+    fn suspend_hidden_tabs(&mut self, now: Instant) {
+        let minutes = self.profile.tabs.suspend_after_minutes;
+        let after = (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+        let jobs: Vec<&str> = self
+            .waits
+            .iter()
+            .map(|j| j.tab_id.as_str())
+            .chain(self.element_shots.iter().map(|j| j.tab_id.as_str()))
+            .chain(self.full_page.as_ref().map(|j| j.tab_id.as_str()))
+            .collect();
+        let busy: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|t| t.nav_loading || t.ai_loading || jobs.contains(&t.tab_id.as_str()))
+            .collect();
+        let active = self.active_tab;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i == active {
+                tab.hidden_since = None;
+                if tab.suspended {
+                    tab.view.resume();
+                    tab.suspended = false;
+                }
+                continue;
+            }
+            let since = *tab.hidden_since.get_or_insert(now);
+            if should_suspend(now.duration_since(since), after, busy[i], tab.suspended) {
+                tab.view.suspend();
+                tab.suspended = true;
+            }
+        }
+    }
+
     fn tab_index(&self, tab_id: &str) -> Option<usize> {
         self.tabs.iter().position(|t| t.tab_id == tab_id)
     }
@@ -2455,6 +2520,7 @@ impl BrowserState {
         }
         self.events.poll(Instant::now());
         changed |= self.poll_approvals();
+        self.suspend_hidden_tabs(Instant::now());
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
         while let Ok((id, raw)) = self.mcp_js_result_rx.try_recv() {
@@ -4520,6 +4586,20 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_tab_is_suspended_once_after_its_time_unless_busy_or_never() {
+        let ten = Some(Duration::from_secs(600));
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert!(!should_suspend(min(9), ten, false, false), "too soon");
+        assert!(should_suspend(min(10), ten, false, false));
+        assert!(!should_suspend(min(30), ten, true, false), "busy");
+        assert!(
+            !should_suspend(min(30), ten, false, true),
+            "already suspended"
+        );
+        assert!(!should_suspend(min(600), None, false, false), "never");
+    }
 
     #[test]
     fn the_models_step_is_a_few_plain_words() {

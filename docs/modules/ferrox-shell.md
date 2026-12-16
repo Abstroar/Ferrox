@@ -141,6 +141,19 @@ browsing.
 Every tab is a real WebView2 child window. Only the active one is visible;
 switching flips `set_visible` on both (`switch_tab`).
 
+A tab out of sight for `[tabs] suspend_after_minutes` (default 10) is
+suspended: `suspend_hidden_tabs`, called from `poll`, asks WebView2 to
+suspend it (`PageView::suspend`, `ICoreWebView2_3::TrySuspend`), which stops
+its scripts and frees most of its renderer's memory. WebView2 may decline,
+for a page playing sound for one; it logs that at debug level. A tab that is
+loading, answering the sidebar, or that a `browser_wait_for`, element or
+full-page capture is waiting on is left alone. `switch_tab` resumes a tab as
+it shows it (`PageView::resume`), before anything else touches it, and
+`poll` resumes the active tab if it is still marked. The decision is
+`should_suspend`, tested on its own. Measured with five large tabs hidden:
+all processes went from 372 to 149 MB, and the one shown again came back
+with 33 MB.
+
 Tabs close through `close_tab_at(idx)`. Closing a background tab leaves the
 active one alone; closing the active tab activates its right-hand neighbour
 (or the left one at the end). Closing the **last** tab does not close the

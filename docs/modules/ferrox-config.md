@@ -81,6 +81,9 @@ restore_session = true    # reopen last session's tabs; never under --mcp
 [history]
 keep_days = 90      # 0 keeps history forever
 
+[tabs]
+suspend_after_minutes = 10   # 0 never suspends a hidden tab
+
 [search]
 engine = "duckduckgo"   # "google", "bing", or a URL with %s for the query
 
@@ -122,6 +125,7 @@ worst kind of configuration bug because there is no error to notice.
 | `ai.model` | The Claude model the AI sidebar asks. Unset means the default (`claude-opus-5-5`). Written by the sidebar's model picker; any model id may be set by hand. |
 | `downloads.dir` | Folder downloads are saved in. Empty (default) leaves the choice to WebView2, which uses the user's Downloads folder. A name already taken gets ` (1)`, ` (2)`… |
 | `search.engine` | What the address bar searches with when the input is not a URL: `duckduckgo` (default), `google`, `bing`, or a template like `https://kagi.com/search?q=%s`. An unknown name without `%s` falls back to DuckDuckGo. |
+| `tabs.suspend_after_minutes` | A tab out of sight this long is suspended: its page stops and most of its memory is freed until it is shown. Default 10; `0` never suspends. |
 | `history.keep_days` | Visits older than this are deleted when the profile opens. Default 90; `0` keeps everything. |
 | `mcp.allow` | The only MCP tools this profile offers. Unset means all. |
 | `mcp.confirm` | MCP tools that ask the user in the window before each use; default `["browser_execute_js"]`, written to the file only when changed, so `[]` is kept — see [llm-integration.md](../llm-integration.md#asking-the-user-first). |

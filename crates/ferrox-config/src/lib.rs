@@ -303,6 +303,30 @@ impl SearchConfig {
 
 const DUCKDUCKGO: &str = "https://duckduckgo.com/?q=%s";
 
+// ── Tabs ──────────────────────────────────────────────────────────────────────
+
+/// What happens to tabs out of sight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabsConfig {
+    /// A tab hidden this many minutes is suspended: its page stops running
+    /// and most of its renderer's memory is freed, until it is shown again.
+    /// `0` never suspends.
+    #[serde(default = "default_suspend_after_minutes")]
+    pub suspend_after_minutes: u32,
+}
+
+fn default_suspend_after_minutes() -> u32 {
+    10
+}
+
+impl Default for TabsConfig {
+    fn default() -> Self {
+        Self {
+            suspend_after_minutes: default_suspend_after_minutes(),
+        }
+    }
+}
+
 // ── History ───────────────────────────────────────────────────────────────────
 
 /// How long browsing history is kept.
@@ -459,6 +483,10 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub history: HistoryConfig,
 
+    /// What happens to tabs out of sight.
+    #[serde(default)]
+    pub tabs: TabsConfig,
+
     /// The address bar's search engine.
     #[serde(default)]
     pub search: SearchConfig,
@@ -481,6 +509,7 @@ impl ProfileConfig {
             ai: AiConfig::default(),
             mcp: McpConfig::default(),
             history: HistoryConfig::default(),
+            tabs: TabsConfig::default(),
             search: SearchConfig::default(),
             downloads: DownloadsConfig::default(),
         }
@@ -845,6 +874,15 @@ mod tests {
         let ui = cfg.ui.clamped();
         assert_eq!(ui.toolbar_height, 52);
         assert_eq!(ui.sidebar_width, 200);
+    }
+
+    #[test]
+    fn hidden_tabs_are_suspended_after_ten_minutes_unless_the_profile_says() {
+        let p: ProfileConfig = toml::from_str("name = \"p\"\n").unwrap();
+        assert_eq!(p.tabs.suspend_after_minutes, 10);
+        let never: ProfileConfig =
+            toml::from_str("name = \"p\"\n[tabs]\nsuspend_after_minutes = 0\n").unwrap();
+        assert_eq!(never.tabs.suspend_after_minutes, 0);
     }
 
     #[test]

@@ -25,14 +25,14 @@ document stays the statement of intent; the tracker is only its schedule.
 ## Now — fast and light enough to use every day
 
 Measured with `tools/perf` ([performance.md](performance.md)): one tab costs
-about 84 MB across all processes, ferrox itself 13 MB, each further tab
+about 89 MB across all processes, ferrox itself 16 MB, each further tab
 30–45 MB, and an idle window about 0.5% of a core. In order of what each
 would buy:
 
-- **Suspend background tabs.** Nearly all memory is the tabs' Chromium
-  renderers. WebView2 can suspend a hidden tab
-  (`ICoreWebView2_3::TrySuspend`); doing that after a tab has sat unseen for a
-  while is the biggest saving ferrox can make on its own.
+- ~~**Suspend background tabs.**~~ **Done** (2026-12-16): a tab hidden for
+  `[tabs] suspend_after_minutes` (default 10) is suspended with
+  `TrySuspend` and resumed when shown. Five large tabs hidden: 372 → 149 MB
+  in all. See [ferrox-shell.md](modules/ferrox-shell.md#tab-lifecycle).
 - **Wake on every channel.** MCP commands wake the event loop; WebView
   callbacks, the AI stream, downloads and favicons are still polled every
   16 ms. Giving them the same waker would let the poll go, and idle CPU with
@@ -286,11 +286,13 @@ Not urgent, but it compounds.
 - **Dependencies behind.** `wry` 0.40 (current 0.58) and with it
   `webview2-com` 0.30 and `windows` 0.56. egui is held at 0.34 by
   `egui_software_backend`.
-- **Seven clippy warnings**, all older than the profiling work.
 
 ---
 
 ## Done
+
+- **Clippy is clean** (2026-12-16): the seven warnings older than the
+  profiling work are fixed, none of them a change in behaviour.
 
 For context on how the current shape came about.
 

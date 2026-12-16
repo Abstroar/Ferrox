@@ -130,6 +130,12 @@ pub(crate) trait PageView {
     fn focus(&self);
     /// Capture the viewport as PNG. `done` is called exactly once.
     fn capture_png(&self, done: CaptureDone);
+    /// Ask the engine to suspend a hidden page: its scripts stop and most of
+    /// its memory is freed. The engine may refuse (a page playing sound, for
+    /// one); nothing changes then.
+    fn suspend(&self);
+    /// Undo `suspend`. Harmless on a page that is not suspended.
+    fn resume(&self);
 }
 
 // ── WebView2 ──────────────────────────────────────────────────────────────────
@@ -623,6 +629,50 @@ impl PageView for WebView2View {
 
     fn set_visible(&self, visible: bool) {
         let _ = self.webview.set_visible(visible);
+    }
+
+    fn suspend(&self) {
+        #[cfg(windows)]
+        {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use webview2_com::TrySuspendCompletedHandler;
+            use windows::core::Interface;
+            use wry::WebViewExtWindows;
+            let core: windows::core::Result<ICoreWebView2_3> =
+                unsafe { self.webview.controller().CoreWebView2() }.and_then(|c| c.cast());
+            let started = match core {
+                Ok(core) => unsafe {
+                    core.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
+                        |outcome, suspended| {
+                            match outcome {
+                                Ok(()) if suspended => tracing::debug!("tab suspended"),
+                                Ok(()) => tracing::debug!("tab not suspended: WebView2 declined"),
+                                Err(e) => tracing::debug!("tab not suspended: {e}"),
+                            }
+                            Ok(())
+                        },
+                    )))
+                },
+                Err(e) => Err(e),
+            };
+            if let Err(e) = started {
+                tracing::debug!("could not ask to suspend a tab: {e}");
+            }
+        }
+    }
+
+    fn resume(&self) {
+        #[cfg(windows)]
+        {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use windows::core::Interface;
+            use wry::WebViewExtWindows;
+            let core: windows::core::Result<ICoreWebView2_3> =
+                unsafe { self.webview.controller().CoreWebView2() }.and_then(|c| c.cast());
+            if let Err(e) = core.and_then(|core| unsafe { core.Resume() }) {
+                tracing::debug!("could not resume a tab: {e}");
+            }
+        }
     }
 
     fn focus(&self) {
