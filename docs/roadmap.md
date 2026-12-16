@@ -65,7 +65,7 @@ detail below.
 | Address bar: emphasise the site | Done |
 | Less fixed chrome: link overlay, status bar only when needed | Done; the bubble needs a check by hand |
 | Show the model's current step | Done |
-| Sidebar panes on the theme | To do |
+| Sidebar panes on the theme | Done |
 | Memory re-measured after the fonts | To do |
 | Screenshot tests (`egui_kittest`) | To do |
 
@@ -117,7 +117,11 @@ detail below.
   ends with the model's last step in that tab ("Clicking e12"), for the same
   four seconds. Never what it typed. No other browser has this; it is
   ferrox's own.
-- **Sidebar panes** (AI, bookmarks, activity) still use egui's plain widgets.
+- **Sidebar panes** — a segmented control picks the pane; the AI pane's
+  question box is a rounded field with a send button inside, and each
+  question sits in a card over its answer; bookmarks are flat rows with a
+  remove button; the activity log is spaced, with its detail in the weak
+  colour.
 - **Memory.** `dev_perf` puts the shell at 19.1 MB private against 16.5 MB
   before the fonts; re-run `tools/perf` and re-save the baseline.
 - **Keep the look from slipping.** Screenshot tests with `egui_kittest`

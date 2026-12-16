@@ -336,6 +336,63 @@ pub(crate) fn row_button(
     resp
 }
 
+/// A segmented control: `labels` side by side in one rounded track, the one
+/// at `selected` raised. Returns the one clicked, if another was.
+pub(crate) fn segmented(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    labels: &[&str],
+    selected: usize,
+) -> Option<usize> {
+    let height = (theme.font_size + 15.0).round();
+    let (track, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let radius = CornerRadius::same(theme.radius.saturating_add(2));
+    ui.painter().rect_filled(track, radius, theme.hover);
+    let each = track.width() / labels.len().max(1) as f32;
+    let mut clicked = None;
+    for (i, label) in labels.iter().enumerate() {
+        let rect = egui::Rect::from_min_size(
+            track.min + egui::vec2(each * i as f32, 0.0),
+            egui::vec2(each, height),
+        )
+        .shrink(2.0);
+        let id = ui.id().with(("segment", i));
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        let name = label.to_string();
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, i == selected, &name)
+        });
+        let on = i == selected;
+        if on {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(theme.radius), theme.surface);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(theme.radius),
+                Stroke::new(1.0, theme.border),
+                egui::StrokeKind::Inside,
+            );
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(theme.radius), theme.pressed);
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(theme.font_size),
+            if on { theme.text } else { theme.weak },
+        );
+        if resp.clicked() && !on {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
 /// What a tab shows.
 pub(crate) struct TabView<'a> {
     pub title: &'a str,

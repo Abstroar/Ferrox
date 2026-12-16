@@ -1,5 +1,6 @@
 //! The side panel: the AI pane, bookmarks, and the model's activity.
 
+use super::theme::{icon_button, row_button, segmented};
 use crate::*;
 
 /// The right sidebar: the AI and Bookmarks panes.
@@ -11,24 +12,28 @@ pub(crate) fn draw_sidebar(ui: &mut egui::Ui, state: &mut BrowserState) {
     let Some(panel) = state.layout.panel(Component::Sidebar, "sidebar") else {
         return;
     };
-    panel.show_inside(ui, |ui| {
-        // Tab selector
-        ui.horizontal(|ui| {
-            let current = state.tab().sidebar_tab;
-            for (pane, label) in [
-                (SidebarTab::Ai, "AI"),
-                (SidebarTab::Bookmarks, "Bookmarks"),
-                (SidebarTab::Activity, "Activity"),
-            ] {
-                if ui.selectable_label(current == pane, label).clicked() {
-                    state.tab_mut().sidebar_tab = pane;
-                    if pane == SidebarTab::Bookmarks && state.bookmarks_dirty {
-                        state.refresh_bookmarks();
-                    }
-                }
+    let theme = state.theme.clone();
+    let frame = egui::Frame::new()
+        .fill(theme.bg)
+        .inner_margin(egui::Margin::symmetric(12, 10));
+    panel.frame(frame).show_inside(ui, |ui| {
+        // Which pane: a segmented control across the top.
+        const PANES: [(SidebarTab, &str); 3] = [
+            (SidebarTab::Ai, "AI"),
+            (SidebarTab::Bookmarks, "Bookmarks"),
+            (SidebarTab::Activity, "Activity"),
+        ];
+        let current = state.tab().sidebar_tab;
+        let labels = PANES.map(|(_, label)| label);
+        let at = PANES.iter().position(|(p, _)| *p == current).unwrap_or(0);
+        if let Some(i) = segmented(ui, &theme, &labels, at) {
+            let pane = PANES[i].0;
+            state.tab_mut().sidebar_tab = pane;
+            if pane == SidebarTab::Bookmarks && state.bookmarks_dirty {
+                state.refresh_bookmarks();
             }
-        });
-        ui.separator();
+        }
+        ui.add_space(10.0);
 
         match state.tab().sidebar_tab {
             SidebarTab::Ai => draw_ai_pane(ctx, ui, state),
@@ -41,8 +46,7 @@ pub(crate) fn draw_sidebar(ui: &mut egui::Ui, state: &mut BrowserState) {
 /// The AI pane: API key entry, model picker, the question box and the
 /// conversation.
 pub(crate) fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut BrowserState) {
-    ui.heading("Claude AI");
-    ui.separator();
+    let theme = state.theme.clone();
 
     let has_key = state
         .store
@@ -58,9 +62,9 @@ pub(crate) fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut B
                 egui::TextEdit::singleline(&mut state.tab_mut().api_key_input)
                     .password(true)
                     .hint_text("sk-ant-…")
-                    .desired_width(ui.available_width() - 60.0),
+                    .desired_width(ui.available_width() - 90.0),
             );
-            if ui.button("Save").clicked() {
+            if ui.button("Save key").clicked() {
                 let key = state.tab().api_key_input.trim().to_string();
                 if !key.is_empty() {
                     if let Some(store) = &state.store {
@@ -72,7 +76,7 @@ pub(crate) fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut B
                 }
             }
         });
-        ui.separator();
+        ui.add_space(8.0);
     }
 
     // Model picker and "New chat". Changes are collected and
@@ -106,18 +110,44 @@ pub(crate) fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut B
         state.tab_mut().ai_chat.clear();
     }
 
+    ui.add_space(8.0);
+    // The question box: a rounded field with the send button inside it.
+    let mut ask = false;
+    let mut enter = false;
+    let ready = !state.tab().ai_input.is_empty() && !state.tab().ai_loading;
+    egui::Frame::new()
+        .fill(theme.surface)
+        .stroke(egui::Stroke::new(1.0, theme.border))
+        .corner_radius(egui::CornerRadius::same(theme.radius.saturating_add(4)))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let ir = ui.add(
+                    egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Ask about this page")
+                        .desired_width(ui.available_width() - 44.0),
+                );
+                enter = ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                ask = icon_button(
+                    ui,
+                    &theme,
+                    egui_phosphor::regular::PAPER_PLANE_RIGHT,
+                    "Ask",
+                    "Ask  (Enter)",
+                    ready,
+                )
+                .clicked();
+            });
+        });
     let page_title = state.tab().page_title.clone();
     if !page_title.is_empty() {
-        ui.label(format!("Page: {page_title}"));
-        ui.separator();
+        ui.label(
+            egui::RichText::new(format!("About: {page_title}"))
+                .small()
+                .color(theme.weak),
+        );
     }
-    let ir = ui.add(
-        egui::TextEdit::singleline(&mut state.tab_mut().ai_input)
-            .hint_text("Ask about this page…")
-            .desired_width(ui.available_width()),
-    );
-    let ask = ui.button("Ask").clicked();
-    let enter = ir.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     let (ai_ready, q) = {
         let t = state.tab();
         (!t.ai_input.is_empty() && !t.ai_loading, t.ai_input.clone())
@@ -126,16 +156,30 @@ pub(crate) fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut B
         state.tab_mut().ai_input.clear();
         state.ask_ai(q);
     }
-    ui.separator();
+    ui.add_space(10.0);
     let tab = state.tab();
     if tab.ai_chat.is_empty() {
-        ui.label("Ask a question about this page. Follow-ups remember the conversation.");
+        ui.label(
+            egui::RichText::new(
+                "Ask a question about this page. Follow-ups remember the conversation.",
+            )
+            .color(theme.weak),
+        );
     } else {
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for entry in &tab.ai_chat {
-                    ui.label(egui::RichText::new(&entry.question).strong());
+                    // The question in a card, the answer as plain text under it.
+                    egui::Frame::new()
+                        .fill(theme.surface)
+                        .corner_radius(egui::CornerRadius::same(theme.radius))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(&entry.question).strong());
+                        });
+                    ui.add_space(4.0);
                     match entry.status {
                         ChatStatus::Streaming if entry.answer.is_empty() => {
                             ui.horizontal(|ui| {
@@ -154,7 +198,7 @@ pub(crate) fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut B
                             ui.colored_label(ui.visuals().warn_fg_color, &entry.answer);
                         }
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                 }
             });
     }
@@ -162,22 +206,32 @@ pub(crate) fn draw_ai_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut B
 
 /// The Bookmarks pane: each bookmark as a link, with a remove button.
 pub(crate) fn draw_bookmarks_pane(ui: &mut egui::Ui, state: &mut BrowserState) {
-    ui.heading("Bookmarks");
-    ui.separator();
+    use egui_phosphor::regular as icon;
+    let theme = state.theme.clone();
     let bookmarks = state.bookmarks_cache.clone();
     if bookmarks.is_empty() {
-        ui.label("No bookmarks yet.  Press ★ or Ctrl+D to add one.");
+        ui.label(
+            egui::RichText::new("No bookmarks yet. Press the star, or Ctrl+D, to add one.")
+                .color(theme.weak),
+        );
     } else {
         let mut navigate_url: Option<String> = None;
         let mut remove_url: Option<String> = None;
+        let row_h = (theme.font_size + 17.0).round();
         egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
             for bm in &bookmarks {
-                let label = bm.title.as_deref().unwrap_or(&bm.url);
+                let label = clip_chars(bm.title.as_deref().unwrap_or(&bm.url), 40);
                 ui.horizontal(|ui| {
-                    if ui.link(label).on_hover_text(&bm.url).clicked() {
+                    let size = egui::vec2(ui.available_width() - 30.0, row_h);
+                    if row_button(ui, &theme, icon::BOOKMARK_SIMPLE, &label, theme.text, size)
+                        .on_hover_text(&bm.url)
+                        .clicked()
+                    {
                         navigate_url = Some(bm.url.clone());
                     }
-                    if ui.small_button("×").clicked() {
+                    if icon_button(ui, &theme, icon::X, "Remove bookmark", "Remove", true).clicked()
+                    {
                         remove_url = Some(bm.url.clone());
                     }
                 });
@@ -205,11 +259,17 @@ pub(crate) fn draw_bookmarks_pane(ui: &mut egui::Ui, state: &mut BrowserState) {
 /// The audit log: every MCP command this profile has run, newest first, with
 /// its arguments and how it ended.
 pub(crate) fn draw_activity_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut BrowserState) {
-    ui.heading("Activity");
-    ui.label("What models did in this profile over MCP, newest first.");
-    ui.separator();
+    let theme = state.theme.clone();
+    ui.label(
+        egui::RichText::new("What models did in this profile over MCP, newest first.")
+            .color(theme.weak),
+    );
+    ui.add_space(6.0);
     if state.audit.recent.is_empty() {
-        ui.weak("Nothing yet. Commands a model sends over MCP are listed here.");
+        ui.label(
+            egui::RichText::new("Nothing yet. Commands a model sends over MCP are listed here.")
+                .color(theme.weak),
+        );
         return;
     }
     // The ages below are relative; keep them current while the pane is open.
@@ -239,7 +299,7 @@ pub(crate) fn draw_activity_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: 
             });
             if !entry.args.is_empty() {
                 let short = clip_chars(&entry.args, 160);
-                let shown = ui.small(&short);
+                let shown = ui.label(egui::RichText::new(&short).small().color(theme.weak));
                 if short != entry.args {
                     shown.on_hover_text(&entry.args);
                 }
@@ -247,7 +307,7 @@ pub(crate) fn draw_activity_pane(ctx: &egui::Context, ui: &mut egui::Ui, state: 
             if let Some(detail) = entry.detail.as_deref().filter(|d| !d.is_empty()) {
                 ui.small(egui::RichText::new(detail).color(colour));
             }
-            ui.separator();
+            ui.add_space(10.0);
         }
     });
 }

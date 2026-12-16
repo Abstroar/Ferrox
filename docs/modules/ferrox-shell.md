@@ -690,6 +690,10 @@ the toolbar on `surface`.
 - **Shared widgets.** `icon_button` / `icon_toggle`: a flat square with an
   icon, shaded on hover, accent when on; each gives AccessKit a name (Back,
   Reload, Bookmark…), which is what the development tools find it by.
+  `segmented`: labels side by side in one rounded track, the selected one
+  raised (the sidebar's pane picker); each segment tells AccessKit whether
+  it is selected. `row_button`: a flat full-width row with an icon and a
+  label in a given colour (New tab, a group's name, a bookmark).
   `tab_item`: icon or spinner, title truncated to fit, close button on the
   active or hovered tab, middle-click closes; the same widget makes a tab in
   the strip and a row in the side list.
