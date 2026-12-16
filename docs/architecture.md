@@ -200,7 +200,8 @@ logins to the same site simultaneously.
 Worth knowing before changing anything:
 
 - **The chrome is components placed by a layout**: `chrome/layout.rs` names
-  each part (toolbar, tabs, sidebar, approval bar, shelf, status bar), says
+  each part (toolbar, tabs, sidebar, approval bar, shelf, status bar, find
+  bar), says
   which edge of the window it sits against and how thick it is, and works out
   the rectangle left for the page from the same data, so the panels and the
   page view cannot disagree. `draw_chrome` (`chrome/mod.rs`) draws each
@@ -214,6 +215,6 @@ Worth knowing before changing anything:
   rasterises it into a softbuffer. A GPU renderer would cost 80–280 MB to
   draw a toolbar; see [performance.md](performance.md).
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 195 tests it does have cover only
+  and needs a window and an event loop, so the 196 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
   `ferrox-config` (17), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (22).

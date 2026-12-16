@@ -29,6 +29,8 @@ pub(crate) enum Component {
     Shelf,
     /// The URL of the page, or a warning.
     Status,
+    /// Find in page (Ctrl+F), under the toolbar.
+    Find,
 }
 
 impl Component {
@@ -42,6 +44,7 @@ impl Component {
             Component::Approval => "approval",
             Component::Shelf => "shelf",
             Component::Status => "status",
+            Component::Find => "find",
         }
     }
 }
@@ -84,6 +87,7 @@ pub(crate) struct Sizes {
     pub approval: u32,
     pub shelf: u32,
     pub status: u32,
+    pub find: u32,
 }
 
 impl Sizes {
@@ -102,6 +106,7 @@ impl Sizes {
             approval: 34,
             shelf: 34,
             status: ui.status_height,
+            find: 36,
         }
     }
 }
@@ -134,11 +139,18 @@ impl Default for Layout {
 impl Layout {
     /// The layout a profile's `[ui]` asks for. The tabs go down the left side
     /// below the toolbar, or along the top above it, as in most browsers, so
-    /// the active tab joins the toolbar.
+    /// the active tab joins the toolbar. Find in page sits under the toolbar,
+    /// over the page it searches.
     pub(crate) fn from_ui(ui: &ferrox_config::UiConfig) -> Self {
         let (top, left) = match ui.tabs {
-            TabPlacement::Side => (vec![Component::Toolbar], vec![Component::Tabs]),
-            TabPlacement::Top => (vec![Component::Tabs, Component::Toolbar], vec![]),
+            TabPlacement::Side => (
+                vec![Component::Toolbar, Component::Find],
+                vec![Component::Tabs],
+            ),
+            TabPlacement::Top => (
+                vec![Component::Tabs, Component::Toolbar, Component::Find],
+                vec![],
+            ),
         };
         Self {
             sizes: Sizes::from_ui(ui),
@@ -178,6 +190,7 @@ impl Layout {
             Component::Approval => s.approval,
             Component::Shelf => s.shelf,
             Component::Status => s.status,
+            Component::Find => s.find,
         }
     }
 
@@ -360,8 +373,9 @@ mod tests {
     #[test]
     fn each_showing_component_takes_its_edge() {
         let r = top_tabs().page_rect(1280, 800, all);
-        // Sidebar 320 on the right; status, shelf and approval below.
-        assert_eq!((r.x, r.y, r.width, r.height), (0, 80, 960, 800 - 80 - 90));
+        // Find 36 under the toolbar; sidebar 320 on the right; status, shelf
+        // and approval below.
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 116, 960, 800 - 116 - 90));
     }
 
     #[test]
@@ -380,7 +394,7 @@ mod tests {
         layout.bottom.retain(|&c| c != Component::Status);
         assert_eq!(layout.slot_of(Component::Status), None);
         assert!(layout.panel(Component::Status, "statusbar").is_none());
-        assert_eq!(layout.page_rect(1280, 800, all).height, 800 - 80 - 68);
+        assert_eq!(layout.page_rect(1280, 800, all).height, 800 - 116 - 68);
     }
 
     #[test]
@@ -416,15 +430,18 @@ mod tests {
         assert_eq!(total, u64::from(w) * u64::from(h));
 
         let at = |c| rects.iter().find(|(x, _, _)| *x == c).unwrap().2;
-        // The toolbar spans the window; the side panels run below it to the
-        // bottom; the bottom bars sit between them, the status bar lowest.
+        // The toolbar and the find bar span the window; the side panels run
+        // below them to the bottom; the bottom bars sit between them, the
+        // status bar lowest.
         let toolbar = at(Component::Toolbar);
         assert_eq!(
             (toolbar.x, toolbar.y, toolbar.width, toolbar.height),
             (0, 0, 1280, 44)
         );
         let tabs = at(Component::Tabs);
-        assert_eq!((tabs.x, tabs.y, tabs.width, tabs.height), (0, 44, 220, 756));
+        assert_eq!((tabs.x, tabs.y, tabs.width, tabs.height), (0, 80, 220, 720));
+        let find = at(Component::Find);
+        assert_eq!((find.x, find.y, find.width, find.height), (0, 44, 1280, 36));
         let sidebar = at(Component::Sidebar);
         assert_eq!((sidebar.x, sidebar.width), (960, 320));
         let status = at(Component::Status);
@@ -434,6 +451,23 @@ mod tests {
         );
         let approval = at(Component::Approval);
         assert_eq!(approval.y, page.y + page.height);
+    }
+
+    /// Find in page is a bar of its own, not drawn over the page, which would
+    /// hide it: the page moves down while it is open.
+    #[test]
+    fn the_find_bar_sits_under_the_toolbar_and_moves_the_page_down() {
+        let layout = Layout::default();
+        let with = |c: Component| bars_only(c) || c == Component::Find;
+        let r = layout.page_rect(1280, 800, with);
+        assert_eq!((r.y, r.height), (44 + 36, 800 - 44 - 36 - 22));
+        let find = layout
+            .component_rects(1280, 800, with)
+            .into_iter()
+            .find(|(c, _, _)| *c == Component::Find)
+            .unwrap()
+            .2;
+        assert_eq!((find.y, find.height), (44, 36));
     }
 
     #[test]

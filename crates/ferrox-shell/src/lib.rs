@@ -1844,9 +1844,10 @@ struct BrowserState {
     layout: Layout,
     /// The chrome's look this frame, from the profile's `[theme]`.
     theme: Theme,
-    /// Whether the status bar showed last frame, so the pages can be resized
-    /// when a notice brings it or takes it away.
-    status_shown: bool,
+    /// The active page's rectangle last frame. When a bar comes or goes —
+    /// a notice in the status bar, the find bar — it changes, and the pages
+    /// are resized to match.
+    page_shown: Option<Bounds>,
     /// Development commands that passed the tool policy, for the window to
     /// answer: they act on the chrome, which only the window can reach.
     #[cfg(feature = "dev-tools")]
@@ -2016,7 +2017,7 @@ impl BrowserState {
             window,
             layout,
             theme,
-            status_shown: false,
+            page_shown: None,
             #[cfg(feature = "dev-tools")]
             dev_queue: Vec::new(),
             tabs: vec![initial_tab],
@@ -2201,6 +2202,7 @@ impl BrowserState {
     fn showing(&self, tab_idx: usize, c: Component) -> bool {
         match c {
             Component::Sidebar => tab_idx == self.active_tab && self.tabs[tab_idx].show_sidebar,
+            Component::Find => self.tabs[tab_idx].find_bar_open,
             _ => self.bar_showing(c),
         }
     }
@@ -2213,6 +2215,7 @@ impl BrowserState {
             Component::Shelf => self.shelf_showing(),
             Component::Approval => self.approvals.front().is_some(),
             Component::Sidebar => self.tab().show_sidebar,
+            Component::Find => self.tab().find_bar_open,
         }
     }
 

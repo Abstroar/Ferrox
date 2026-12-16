@@ -34,15 +34,16 @@ pub(crate) fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
     if let Some(left) = latest.and_then(|at| MODEL_MARK_FOR.checked_sub(at.elapsed())) {
         ctx.request_repaint_after(left + std::time::Duration::from_millis(50));
     }
-    // The status bar comes and goes with its notices; the pages move with it.
-    let status = state.bar_showing(Component::Status);
-    if status != state.status_shown {
-        state.status_shown = status;
-        state.resize_webviews();
-    }
     let layout = Layout::from_ui(&state.profile.ui);
     if layout != state.layout {
         state.layout = layout;
+        state.resize_webviews();
+    }
+    // Bars come and go — a notice in the status bar, the find bar — and the
+    // pages move with them, whatever opened or closed them.
+    let page = state.page_bounds(state.active_tab);
+    if state.page_shown != Some(page) {
+        state.page_shown = Some(page);
         state.resize_webviews();
     }
 
@@ -63,15 +64,13 @@ pub(crate) fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
                 Component::Approval => draw_approval_bar(ui, state),
                 Component::Shelf => draw_download_shelf(ui, state),
                 Component::Status => draw_status_bar(ui, state),
+                Component::Find => draw_find_bar(ui, state),
             }
         }
     }
 
     if addr_has_focus {
         draw_address_suggestions(ctx, state);
-    }
-    if state.tab().find_bar_open {
-        draw_find_bar(ctx, state);
     }
     // Last: the central panel takes what the other panels leave.
     if let Some(page) = state.tab().internal {

@@ -57,7 +57,10 @@ detail below.
 | Real icons and a real font | Done |
 | Tabs down the side, by default | Done |
 | Where the model is working (tab marker) | Done |
-| Checked by eye with the development tools | Done; shelf and approval bar pending |
+| Checked by eye with the development tools | Done |
+| Find in page visible (it was hidden behind the page) | Done |
+| Shelf and approval bar on the theme | Done |
+| A second download from a page never starts | **Blocked: needs your decision** |
 | A group's name as a flat row in the side list | Done |
 | Address bar: emphasise the site | Done |
 | Less fixed chrome: link overlay, status bar only when needed | Done; the bubble needs a check by hand |
@@ -79,7 +82,26 @@ detail below.
   dark, a group, the sidebar, typing in the address field and the group
   name. It found that Enter in the group-name input never made the group
   (fixed, with a test) and that two icons had their font's private character
-  as their accessible name (fixed).
+  as their accessible name (fixed). The second pass, of the shelf, the
+  approval bar and find in page, found two more:
+  - **Find in page was invisible.** The find bar was an egui `Area` over the
+    page's corner, and the page is a native window above egui, so Ctrl+F
+    opened a bar no one could see. It is now a component under the toolbar,
+    with previous and next, and the page moves down while it is open.
+  - **A second download from a page never starts.** Clicking a second
+    download link on the same page, without a real user gesture as the
+    model's clicks are, makes WebView2 ask for the
+    `MULTIPLE_AUTOMATIC_DOWNLOADS` permission. ferrox does not answer
+    permission requests, nothing shows on screen, and the download never
+    begins, so the model can download one file per page. *Needs a
+    decision* before it is built, since it is about what a site may do: ask
+    the user in a bar like the approval bar (as Chrome does), allow it when
+    the model's own click caused it, or keep refusing and tell the model
+    why. Other permission requests (camera, location, notifications) are
+    unanswered too, and the same decision covers them.
+- **Shelf and approval bar** — on the theme: each download a small card
+  with a file icon, icon buttons for cancel, show in folder, clear and hide;
+  the approval bar on the raised surface with a warning icon.
 - **A group's name in the side list** — a flat row in the group's colour,
   like New tab.
 - **Address bar** — the rounded field and flat icon buttons, and the site

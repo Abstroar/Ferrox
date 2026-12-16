@@ -636,7 +636,7 @@ panels with `show_inside`.
 ### Layout
 
 The chrome is a set of named components (`chrome::Component`: toolbar, tabs,
-sidebar, approval bar, shelf, status bar), each placed against one edge of the
+sidebar, approval bar, shelf, status bar, find bar), each placed against one edge of the
 window (`Slot`: top, left, right, bottom) by a `Layout`. A layout is data:
 which components each slot holds, from the window's edge inwards, and how
 thick each one is (`Sizes`). Two things read it:
@@ -646,14 +646,19 @@ thick each one is (`Sizes`). Two things read it:
   panel built by `Layout::panel` at its slot's edge and its exact size.
 - `Layout::page_rect` gives the page view the rest of the window.
   `BrowserState::page_bounds(tab)` calls it with what is showing for that tab
-  (`showing`: the sidebar belongs to the active tab, the bars to the window),
-  and `apply_webview_bounds`, `resize_webviews`, new tabs and full-page
+  (`showing`: the sidebar and the find bar belong to a tab, the other bars to
+  the window), and `apply_webview_bounds`, `resize_webviews`, new tabs and full-page
   capture all go through it.
 
 Every panel has an exact size, because the WebView is a native window above
 egui: a panel that grew past what `page_rect` allowed for would slide under
 the page. (The sidebar used to be resizable to 500 px while the page made room
-for 300, so a wider sidebar went under the page.) `draw_chrome` rebuilds the layout from the profile's `[ui]` each frame and,
+for 300, so a wider sidebar went under the page; and the find bar was an egui
+`Area` over the page's corner, so Ctrl+F opened a bar no one could see. It is
+now a component under the toolbar, and the page moves down while it is
+open.) Whenever the active page's rectangle changes — a bar opening or
+closing, whatever opened it — `draw_chrome` resizes the pages
+(`page_shown`). `draw_chrome` rebuilds the layout from the profile's `[ui]` each frame and,
 when it changed, resizes the pages, so the sizes can change while the browser
 runs. `ui.tabs` places the tabs: `side` (the default) puts them in the left
 slot, below the toolbar, `top` in the top slot above it, so the active tab,
@@ -707,8 +712,7 @@ the toolbar on `surface`.
   in a few words (`step_words`: "Clicking e12", "Opening example.com"; never
   what it typed).
 - **The status bar** shows only while it has a notice, unless `ui.status_bar`
-  keeps it; `draw_chrome` resizes the pages when it comes or goes
-  (`status_shown`). The link under the pointer is WebView2's own status
+  keeps it. The link under the pointer is WebView2's own status
   bubble, which wry turns off and `show_link_bubble` turns back on.
 
 Repaints are held to one per `POLL_INTERVAL` (`Ui::last_frame`,
