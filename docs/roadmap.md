@@ -66,7 +66,7 @@ detail below.
 | Less fixed chrome: link overlay, status bar only when needed | Done; the bubble needs a check by hand |
 | Show the model's current step | Done |
 | Sidebar panes on the theme | Done |
-| Memory re-measured after the fonts | To do |
+| Memory re-measured after the fonts | Done |
 | Screenshot tests (`egui_kittest`) | To do |
 
 - **One theme for the whole chrome** — `chrome/theme.rs`; `[theme]` and
@@ -122,8 +122,13 @@ detail below.
   question sits in a card over its answer; bookmarks are flat rows with a
   remove button; the activity log is spaced, with its detail in the weak
   colour.
-- **Memory.** `dev_perf` puts the shell at 19.1 MB private against 16.5 MB
-  before the fonts; re-run `tools/perf` and re-save the baseline.
+- **Memory** — re-measured with `tools/perf` and the baseline re-saved: the
+  shell is 16 MB (USS) against 13.5 MB before, the two fonts' cost; one tab
+  in all is 89 MB against 84. A build from before the theme, run the same
+  night, still measured 13.5 MB, so the difference is the change and not the
+  machine. Repaints take 1.5 ms (p50) against 1.3. The run also showed that
+  the animated page's CPU swings with whether the screen is on (see
+  [performance.md](performance.md#last-measured)).
 - **Keep the look from slipping.** Screenshot tests with `egui_kittest`
   (see Engineering debt).
 

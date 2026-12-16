@@ -84,26 +84,36 @@ the script reports every span it finds.
 
 ## Last measured
 
-2026-12-16, AMD Ryzen (16 threads), 15 GB, Windows 11. The full report is
-`tools/perf/baseline.json`.
+2026-12-16, AMD Ryzen (16 threads), 15 GB, Windows 11, after the chrome's
+theme, icons and system font. The full report is `tools/perf/baseline.json`.
 
 | | |
 |---|---:|
 | First frame | 0.36 s |
-| Memory, one tab (all processes) | 84 MB |
-| The shell itself | 13 MB, of which 4 MB is the renderer's cache |
+| Memory, one tab (all processes) | 89 MB |
+| The shell itself | 16 MB, of which 4 MB is the renderer's cache; the theme's two fonts (Segoe UI and the Phosphor icons) added 2.5 MB |
 | Each further tab of a large page | 30–45 MB, nearly all in its renderer |
 | Shell memory per tab | under 0.1 MB |
 | Memory after closing 9 tabs | all returned |
 | Shell growth over 40 navigations | none |
 | Idle CPU, all processes, still page | 0.5% of one core |
-| Chrome repaint (p50 / p95) | 1.3 / 2.4 ms |
+| Idle CPU, all processes, animated page | 3–4% of one core, with the screen off or the window hidden; see below |
+| Chrome repaint (p50 / p95) | 1.5 / 2.7 ms |
 | Repaints a second, at most | 60 |
 | navigate, large page | 80 ms |
 | get_page_text / snapshot, large page | 54 / 24 ms |
 | get_url (an MCP round trip) | 3 ms |
 | screenshot | 0.22 s |
 | Shut-down | 65 ms, no process left |
+
+**Measure the animated page with the window in view.** Chromium throttles a
+page it cannot see, so the animated page's CPU depends on the machine more
+than on ferrox: on one night the same binary measured 2% with the screen
+asleep and 35–48% with the window in view, all of it in WebView2's renderer
+and GPU process (ferrox itself stayed under 1.5%). Compare runs taken one
+after the other, with the screen in the same state, and alternate builds
+when a difference matters — a single run against the baseline once made
+WebView2's status bubble look like a 40% cost; alternating runs showed none.
 
 ## What profiling found, and what changed
 
