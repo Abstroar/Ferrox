@@ -97,7 +97,7 @@ Five edits, in order — see
 1. `ferrox-api` — a `BrowserCommand` variant
 2. `ferrox-shell/src/mcp.rs` — a `catalogue()` entry with its JSON schema
 3. `ferrox-shell/src/mcp.rs` — a `parse_command` arm
-4. `ferrox-shell/src/lib.rs` — a `dispatch_command` arm
+4. `ferrox-shell/src/dispatch.rs` — a `dispatch_command` arm
 5. `ferrox-shell/src/audit.rs` — a `tool_name` arm (the compiler insists)
 
 If the tool needs a value out of the page, it must go through the JS-injection

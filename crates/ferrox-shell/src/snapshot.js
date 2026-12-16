@@ -1,6 +1,6 @@
 // browser_snapshot — runs in the page, returns what the model can act on.
 //
-// A function body, not a script: `snapshot_script` in `ferrox-shell/src/lib.rs`
+// A function body, not a script: `snapshot_script` in `ferrox-shell/src/scripts.rs`
 // wraps it, after `page.js`, in a function of `limit`. The registry, `refFor`,
 // `visible`, `roleOf` and `nameOf` come from there.
 //

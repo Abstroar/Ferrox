@@ -71,7 +71,8 @@ child window's rectangle in sync with the egui layout. This is why opening the
 sidebar physically narrows the WebView rather than drawing on top of it — there
 is no "on top of" available.
 
-Layout constants live at the top of `crates/ferrox-shell/src/lib.rs`.
+The initial window size lives at the top of `crates/ferrox-shell/src/lib.rs`;
+the chrome's sizes are in `chrome/layout.rs`.
 
 ## Threads
 
@@ -117,7 +118,7 @@ uses about 0.5% of a core, against a whole core when it repainted every pass.
 
 ```
 address bar / link click
-  └─► TabState::navigate()            lib.rs
+  └─► TabState::navigate()            tabs.rs
         └─► PageView::load_url()       engine.rs (WebView2 via wry)
               └─► WebView2 fetches and renders — ferrox is not involved
                     └─► with_navigation_handler   ─► PageEvent::NavStarted
@@ -126,9 +127,11 @@ address bar / link click
                                         bookmark, fetch favicon once per origin
 ```
 
-ferrox never sees page bytes. The callbacks registered in `build_webview()`
-(`lib.rs`) are its only window into what the page is doing, which is why
-`PageEvent` has exactly three variants.
+ferrox never sees page bytes. The callbacks registered in
+`WebView2::new_view` (`engine.rs`) are its only window into what the
+page is doing, which is why `PageEvent` (`tabs.rs`) has only a handful of
+variants: title, navigation start and finish, URL, history, and a
+permission request.
 
 ### 2. AI sidebar — browser asks the model
 
@@ -136,11 +139,11 @@ Two stages, because extracting page text is itself asynchronous:
 
 ```
 user types a question
-  └─► TabState::ask_ai()                        lib.rs
+  └─► TabState::ask_ai()                        tabs.rs
         └─► evaluate_script_with_callback(content_script(TextScope::Main))
               └─► callback ─► page_text_tx ─► (PageContext, question)
 
-poll() drains page_text_rx                      lib.rs
+poll() drains page_text_rx                      tabs.rs
   └─► rt.spawn(AiClient::ask_stream(...))
         └─► SSE deltas ─► AiStreamEvent::Chunk ─► ai_reply_tx
 poll() drains ai_reply_rx ─► append to the tab's ChatEntry, redraw
@@ -161,8 +164,8 @@ ferrox-mcp thread          mcp.rs — parse, map tool name to BrowserCommand
 ferrox-api command bus     tokio mpsc, capacity 64
   │
   ▼
-main thread, about_to_wait lib.rs — rx.try_recv() in a loop
-  └─► BrowserState::dispatch_command()          lib.rs
+main thread, about_to_wait app.rs — rx.try_recv() in a loop
+  └─► dispatch_audited() ─► dispatch_command()  gate.rs, dispatch.rs
         ├─ synchronous commands  ─► oneshot reply immediately
         ├─ JS-injection commands ─► inject_js() registers an id in
         │                            mcp_pending_js; poll() routes the

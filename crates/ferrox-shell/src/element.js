@@ -2,7 +2,7 @@
 // crop it out of a viewport capture.
 //
 // A function body, wrapped by `element_capture_script` in
-// `ferrox-shell/src/lib.rs` after `page.js`, as a function of `args`,
+// `ferrox-shell/src/shots.rs` after `page.js`, as a function of `args`,
 // `{ ref?: string, selector?: string }`.
 //
 // An element not wholly on screen is scrolled to first: centred if it fits,

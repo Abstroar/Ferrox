@@ -1,6 +1,6 @@
 // browser_wait_for — one probe: is the awaited condition true right now?
 //
-// A function body, wrapped by `wait_script` in `ferrox-shell/src/lib.rs` after
+// A function body, wrapped by `wait_script` in `ferrox-shell/src/waits.rs` after
 // `page.js`, as a function of `args`:
 //
 //   { kind: "element", ref?: string, selector?: string, visible: bool }
@@ -9,7 +9,7 @@
 //
 // The waiting is not done here. A WebView2 script cannot be awaited, and a
 // navigation would kill a script that tried, so Rust runs this probe every
-// ~100 ms until it says `met` or the timeout passes (`WaitJob` in lib.rs). A
+// ~100 ms until it says `met` or the timeout passes (`WaitJob` in waits.rs). A
 // probe that lands on a new document after a navigation simply answers for
 // that document, which is what a model waiting on "the confirmation page"
 // wants.

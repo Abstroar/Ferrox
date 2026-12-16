@@ -19,7 +19,7 @@ rendered pages itself.
 Exactly one thing today: **favicons**. On `NavFinished`, the shell derives the
 page's origin, and if it differs from the last one fetched for that tab, spawns a
 task that gets `{origin}/favicon.ico`, decodes it with `image`, and sends RGBA
-pixels back over a channel (`ferrox-shell/src/lib.rs`, `TabState::poll`).
+pixels back over a channel (`ferrox-shell/src/tabs.rs`, `TabState::poll`).
 
 The origin check means one fetch per site, not one per navigation.
 

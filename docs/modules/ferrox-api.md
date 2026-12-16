@@ -196,7 +196,7 @@ Adding a capability touches five places, in order:
 2. A `catalogue()` entry in `ferrox-shell/src/mcp.rs` — name, description, JSON
    schema
 3. A `parse_command` arm mapping tool name and arguments to the variant
-4. A `dispatch_command` arm in `ferrox-shell/src/lib.rs` that does the work
+4. A `dispatch_command` arm in `ferrox-shell/src/dispatch.rs` that does the work
 5. A `tool_name` arm in `ferrox-shell/src/audit.rs`, naming the tool for the
    audit log and the tool policy. The match is exhaustive, so the build fails
    without it, and the catalogue test checks the name.

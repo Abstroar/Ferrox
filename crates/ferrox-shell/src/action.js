@@ -1,7 +1,7 @@
 // browser_click / browser_hover / browser_type / browser_select /
 // browser_press_key — runs in the page, acts on one element.
 //
-// A function body, not a script: `action_script` in `ferrox-shell/src/lib.rs`
+// A function body, not a script: `action_script` in `ferrox-shell/src/scripts.rs`
 // wraps it, after `page.js`, in a function of `args`, written out as a JSON
 // literal — page-supplied or model-supplied text never reaches this code as
 // anything but a string value. `args` is

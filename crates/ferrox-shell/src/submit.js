@@ -1,7 +1,7 @@
 // Whether a browser_click or browser_press_key would submit a form, asked
 // before it runs when the profile sets `[mcp] confirm_submits`.
 //
-// A function body: `submit_check_script` in `ferrox-shell/src/lib.rs` wraps
+// A function body: `submit_check_script` in `ferrox-shell/src/gate.rs` wraps
 // it, after `page.js`, in a function of `args`:
 //
 //   { mode: "click" | "enter", ref?: string, selector?: string }

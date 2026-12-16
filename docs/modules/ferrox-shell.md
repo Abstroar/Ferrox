@@ -3,9 +3,10 @@
 **Window, event loop, browser chrome, WebView hosting, and the MCP server.**
 
 The only crate with a real public API surface of one function, and by far the
-largest: ~5,250 lines in `lib.rs`, ~1,620 in `mcp.rs`, ~855 in `capture.rs`
-and ~335 in `audit.rs`, tests included. Everything that is not pure
-data lives here.
+largest: about 9,500 lines in its top-level files and the `chrome/` module
+besides, tests included. The biggest are `mcp.rs` (~2,400), `tabs.rs`
+(~1,200), `capture.rs` (~860) and `lib.rs` (~680). Everything that is not
+pure data lives here.
 
 ```rust
 pub fn run(profile_name: Option<String>, mcp: bool) -> anyhow::Result<()>
@@ -37,40 +38,40 @@ belong to WebView2.
 
 ## Source map
 
-In file order. No line numbers: they drift with every change, so search for
-the symbol.
+By file. No line numbers: they drift with every change, so search for the
+symbol. `BrowserState` is defined in `lib.rs`, and each file below adds its
+own `impl BrowserState` block for its part of the job. The modules reach
+each other through `use crate::*`: `lib.rs` imports what they share.
 
-| Region | What |
+| File | What |
 |---|---|
-| `VIEWPORT_W`/`VIEWPORT_H`, `SidebarTab` | The initial window size; the sidebar's panes |
-| `JsTransformer`, page scripts | Raw JS result → the right `BrowserResponse`; `page_script` and the `content`/`snapshot`/`action` script builders; `PageText` |
-| Waiting | `WaitJob`, its probe script and timing, `browser_wait_for`'s replies |
-| Element capture | `ElementShotJob`, its measurement and stages |
-| `PendingMap<M>` | In-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap`. Also `POLL_INTERVAL`, the event loop's tick |
-| Full-page capture | `FullPageJob`: measure, then one capture beyond the viewport |
-| `TabGroup`, `GROUP_COLORS`, `StripMenu` | Tab grouping and the tab strip's right-click menu |
-| `PageEvent`, `AiStreamEvent`, `ChatEntry` | Callback → main-thread relays; the sidebar conversation; `ai_model`, `chat_history` |
-| `TabState` | Per-tab state, navigation, history recording, the AI request, `poll()` |
-| `build_webview` | WebView construction, lifecycle callbacks |
-| `BrowserState` | Session state, tabs, groups, bookmarks, MCP dispatch, `capture_viewport` and `inject_js` (the two paths answered by a WebView2 callback) |
-| `StorageHealth`, `open_store_for_profile` | Storage failures, logged and shown in the status bar |
-| `page_origin`, `records_history`, `address_to_url` | URL helpers |
+| `lib.rs` | `BrowserState` and its core: `new`, `poll`, `needs_ticks`, the page's rectangle (`page_bounds`, `resize_webviews`), navigation, browser pages, settings, bookmarks. Also `VIEWPORT_W`/`VIEWPORT_H` and `SidebarTab` |
+| `app.rs` | `run`, `Startup`, `Ui` (with `Ui::renderer`: egui's output → the softbuffer), `App`, the winit `ApplicationHandler` — see "Event loop". `POLL_INTERVAL`, `IDLE_WAIT`, `wake_loop`, `handle_escape` |
+| `picker.rs` | The profile picker, `choose_startup`, `resolve_startup_profile` |
+| `tabs.rs` | `TabState` (per-tab state, navigation, history recording, the AI request, its `poll()`), `PageEvent`, `LoadOutcome`, `PermissionAsk`, `InternalPage`, `TabGroup` and `StripMenu`, the model's tab marker (`marks_tab`, `step_words`), `new_view`; opening, closing, switching, suspending and grouping tabs |
+| `downloads.rs` | `Download`, `human_bytes`, the shelf |
+| `chat.rs` | `ChatEntry`, `AiStreamEvent`, `ai_model`, `chat_history`, asking the sidebar's model |
+| `persist.rs` | Saving and restoring the session; `StorageHealth`, `open_store_for_profile` |
+| `urls.rs` | `page_origin`, `records_history`, `address_to_url` |
+| `gate.rs` | `dispatch_audited` and what it checks — tool policy, sites, approvals (`must_confirm`, `ask_approval`), the form-submit check (`submit.js`) |
+| `dispatch.rs` | `dispatch_command`, one arm per command, and `inject_js` |
+| `scripts.rs` | `JsTransformer` (raw JS result → the right `BrowserResponse`), `page_script` and the `content`/`snapshot`/`action` script builders, `PageText` |
+| `pending.rs` | `PendingMap<M>`: in-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap` |
+| `waits.rs` | `WaitJob`, its probe script and timing, `browser_wait_for`'s replies |
+| `shots.rs` | `capture_viewport`; `FullPageJob` (measure, then one capture beyond the viewport) and `ElementShotJob` (measure, paint, capture, crop) |
 | `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` (from `[ui]`) and `page_rect`. `theme.rs`: `Theme` (`[theme]` → colours and egui's style), `fonts`, and the shared widgets `icon_button`, `icon_toggle` and `tab_item`. `mod.rs`: `draw_chrome`. `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, permission bar, shelf, find bar, status bar) |
-| `Ui::renderer` | `egui_software_backend`: egui's output → the softbuffer |
-| Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
-| `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
 
 ## Page engine
 
 `engine.rs` is the only file that names `wry`. `BrowserState` holds a
 `Box<dyn Engine>` (made once per profile with its data directory) and each
-`TabState` a `Box<dyn PageView>`; `new_view` in `lib.rs` places a view at
+`TabState` a `Box<dyn PageView>`; `new_view` in `tabs.rs` places a view at
 the rectangle the layout leaves for the page and hands the engine the tab's `PageEvent` sender. The traits'
 contract — main thread only, callbacks later and on that thread, page events to
 the channel — is written at the top of `engine.rs`. `WebView2` implements it
 with `wry` 0.40, and calls into `capture.rs` for screenshots.
 
-`capture.rs` is separate rather than another region of `lib.rs` because it is the
+`capture.rs` is separate rather than part of `shots.rs` because it is the
 only Windows-COM code in the workspace, and it should stay easy to find and easy
 to `#[cfg]` out. `audit.rs` is separate because it is self-contained and is the
 one place every command passes through.

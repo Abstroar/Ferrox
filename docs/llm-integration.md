@@ -269,10 +269,13 @@ mcp.rs  tools_call()
    │  sender.send(BrowserCommand::…).await     ferrox-api, mpsc capacity 64
    │  ...awaits a oneshot reply...
    ▼
-main thread, App::about_to_wait                lib.rs
+main thread, App::about_to_wait                app.rs
    │  while let Some((cmd, tx)) = rx.try_recv()
    ▼
-BrowserState::dispatch_command(cmd, tx)        lib.rs
+BrowserState::dispatch_audited(cmd, tx)        gate.rs
+   │  policy, sites, the audit log, approvals
+   ▼
+BrowserState::dispatch_command(cmd, tx)        dispatch.rs
 ```
 
 `try_recv()` is deliberate: a blocking receive here would stall the event loop

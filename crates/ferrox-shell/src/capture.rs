@@ -25,7 +25,7 @@
 //! A full-page capture is the same call given a region: the document's width
 //! and height, captured beyond the viewport without resizing anything.
 //! `BrowserState` measures the document first (a script, so a small job in
-//! `lib.rs`); what lives here is the *policy* — [`full_page_target`] decides
+//! `shots.rs`); what lives here is the *policy* — [`full_page_target`] decides
 //! how tall is too tall, and `fit` prices the result.
 //!
 //! # Two halves

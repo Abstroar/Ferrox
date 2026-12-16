@@ -296,9 +296,12 @@ Not urgent, but it compounds.
   connecting it to Windows UI Automation (`egui-winit`'s `accesskit`
   adapter), would let screen readers use the chrome, and give tests a second
   way to find and press its buttons.
-- **Split `ferrox-shell/src/lib.rs`.** About 5,700 lines now that the chrome
-  is in `chrome/`; the MCP dispatch and the capture jobs would each stand as
-  a module.
+- ~~**Split `ferrox-shell/src/lib.rs`.**~~ **Done** (2026-12-16): from
+  ~5,700 lines to ~680. `BrowserState` stays in `lib.rs`; tabs, downloads,
+  the sidebar chat, the session, URLs, the profile picker, the event loop,
+  the page scripts, waits, captures, callback maps, the command gate and
+  dispatch are each a module with their own `impl BrowserState` block and
+  tests. `tabs.rs` (~1,200) is now the largest after `mcp.rs`.
 - **Dependencies behind.** `wry` 0.40 (current 0.58) and with it
   `webview2-com` 0.30 and `windows` 0.56. egui is held at 0.34 by
   `egui_software_backend`.

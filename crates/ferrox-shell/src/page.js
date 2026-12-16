@@ -1,6 +1,6 @@
 // Shared page-side helpers — the ref registry, visibility, role and name.
 //
-// Not a script on its own. `page_script` in `ferrox-shell/src/lib.rs` splices
+// Not a script on its own. `page_script` in `ferrox-shell/src/scripts.rs` splices
 // this file into the function body of every page-side tool script (`snapshot.js`,
 // `action.js`), ahead of that script's own body, so a ref handed out by a
 // snapshot is resolved and described by exactly the same code that issued it.
