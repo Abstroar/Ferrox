@@ -67,7 +67,7 @@ detail below.
 | Show the model's current step | Done |
 | Sidebar panes on the theme | Done |
 | Memory re-measured after the fonts | Done |
-| Screenshot tests (`egui_kittest`) | To do |
+| Screenshot tests of the widgets | Done; the whole chrome is blocked on `BrowserState` |
 
 - **One theme for the whole chrome** — `chrome/theme.rs`; `[theme]` and
   `[ui]` in `config.toml`.
@@ -129,8 +129,15 @@ detail below.
   machine. Repaints take 1.5 ms (p50) against 1.3. The run also showed that
   the animated page's CPU swings with whether the screen is on (see
   [performance.md](performance.md#last-measured)).
-- **Keep the look from slipping.** Screenshot tests with `egui_kittest`
-  (see Engineering debt).
+- **Keep the look from slipping** — screenshot tests of the chrome's
+  widgets, light and dark (`chrome/snapshot.rs`; see
+  [development.md](development.md#screenshot-tests)). They need no GPU and
+  no new crate: the widgets are rasterised by the backend the window uses,
+  rather than by `egui_kittest`'s wgpu renderer. *Blocked for the whole
+  chrome:* every draw function takes `BrowserState`, which owns the winit
+  window and a WebView, and a test can make neither. Unblocking it means
+  drawing from a plain view of the state (a `ChromeView` the bars read)
+  instead — a refactor worth its own session.
 
 **Principle: layout is configuration, not constants.** Build this section on
 a structure that will not need undoing:
@@ -263,10 +270,11 @@ and confirmation now sit inside it.
 
 Not urgent, but it compounds.
 
-- **Test the chrome.** Buttons in the chrome (the approval bar, the settings,
-  history and bookmark pages, the downloads shelf) are checked only by hand,
-  because posted clicks never reach egui. Now that egui is on 0.34,
-  `egui_kittest` can drive the UI in tests.
+- **Test the chrome.** The widgets have screenshot tests, and the
+  development tools press the chrome's buttons in a running window; what is
+  still checked only by hand is the bars' behaviour, since a test cannot
+  build the `BrowserState` they draw from (see *Keep the look from
+  slipping*).
 - **The chrome for screen readers.** The development tools turn on egui's
   AccessKit tree in their builds only. Turning it on for every build, and
   connecting it to Windows UI Automation (`egui-winit`'s `accesskit`

@@ -20,8 +20,8 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 316 tests, all offline
-cargo test --workspace --features dev-tools   # 321, with the development tools
+cargo test --workspace             # 318 tests, all offline
+cargo test --workspace --features dev-tools   # 323, with the development tools
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -105,11 +105,11 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-316 offline tests, unevenly distributed (321 with `--features dev-tools`):
+318 offline tests, unevenly distributed (323 with `--features dev-tools`):
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 196 (+5 with `dev-tools`) | the chrome layout and page rectangle, the theme's colours and ranges, the development tools' element lookup, approval-bar refusal and settings, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-shell` | 198 (+5 with `dev-tools`) | screenshots of the chrome's widgets, the chrome layout and page rectangle, the theme's colours and ranges, the development tools' element lookup, approval-bar refusal and settings, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, full-page timing and regrow rules, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
 | `ferrox-api` | 40 | Command bus and its waker, event marks, event serialisation and filters |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
 | `ferrox-config` | 20 | Defaults and parsing; session save, backup fallback and legacy import against a temp dir |
@@ -120,11 +120,33 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 Most of `ferrox-shell` still cannot be tested — it holds a `wry::WebView` and
 needs a window and an event loop. What is testable is anything reachable without
 one, and that is what they cover: `address_to_url`, `page_origin`,
-`build_visuals`, `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
+the theme, `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
 the MCP catalogue and content blocks, and `capture::fit`. When you add logic
 here, the way to make it testable is to split the decision out of the event
 handler, as `choose_startup` and `handle_escape` are — or out of the platform,
 as `capture::fit` is from the COM call that feeds it.
+
+### Screenshot tests
+
+`chrome/snapshot.rs` draws the chrome's own widgets — icon buttons, tabs in
+a strip and rows in a list, a row button, the segmented control — on a light
+and a dark theme, in a headless egui context, rasterises them with the same
+CPU backend the window uses, and compares them with
+`crates/ferrox-shell/tests/snapshots/*.png`. egui's built-in fonts stand in
+for the system's, so the pictures do not depend on the machine. A channel
+may differ by 24 and 0.01% of pixels may differ, for SIMD rounding on
+another CPU; a one-pixel change to the model's marker fails.
+
+A failing test writes what it drew to `target/snapshots/`. When the change
+is meant, look at it, then keep it:
+
+```bash
+UPDATE_SNAPSHOTS=1 cargo test -p ferrox-shell snapshot
+```
+
+The whole chrome is not covered: every draw function takes `BrowserState`,
+which owns the winit window and a WebView, neither of which a test can
+make. Covering it means drawing from a plain view of the state instead.
 
 Still untested anywhere: everything touching the filesystem in `ferrox-config`
 (`create_profile`, `list_profiles`, the session round trip), which needs a

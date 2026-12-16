@@ -5,6 +5,8 @@
 mod bars;
 mod layout;
 mod sidebar;
+#[cfg(test)]
+mod snapshot;
 mod tabs;
 mod theme;
 mod toolbar;
