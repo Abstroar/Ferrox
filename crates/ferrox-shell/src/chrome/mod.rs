@@ -67,6 +67,7 @@ pub(crate) fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
                 Component::Shelf => draw_download_shelf(ui, state),
                 Component::Status => draw_status_bar(ui, state),
                 Component::Find => draw_find_bar(ui, state),
+                Component::Permission => draw_permission_bar(ui, state),
             }
         }
     }

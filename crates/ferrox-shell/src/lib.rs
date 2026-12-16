@@ -1176,6 +1176,53 @@ enum PageEvent {
         back: bool,
         forward: bool,
     },
+    /// The page asks for a permission (`kind`, WebView2's numbering; see
+    /// `permission_words`). It waits until `PageView::answer_permission`.
+    PermissionAsked {
+        id: u64,
+        kind: i32,
+        uri: String,
+    },
+}
+
+/// A permission a page asked for, waiting in the permission bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PermissionAsk {
+    id: u64,
+    kind: i32,
+    /// The host that asked, as the bar names it.
+    site: String,
+}
+
+/// What a page asks to do, for "example.com wants to …". The numbers are
+/// WebView2's `COREWEBVIEW2_PERMISSION_KIND`.
+fn permission_words(kind: i32) -> &'static str {
+    match kind {
+        1 => "use your microphone",
+        2 => "use your camera",
+        3 => "know your location",
+        4 => "show notifications",
+        5 => "use your device's motion sensors",
+        6 => "read your clipboard",
+        7 => "download several files",
+        8 => "read and change files on your computer",
+        9 => "play sound and video by itself",
+        10 => "use the fonts on your computer",
+        11 => "take full control of your MIDI devices",
+        12 => "place windows on your screens",
+        _ => "use a feature ferrox does not know",
+    }
+}
+
+/// The host a permission request came from: `https://a.example:8080/x`
+/// gives `a.example:8080`. Anything else is shown as it came.
+fn permission_site(uri: &str) -> String {
+    match page_origin(uri) {
+        Some(origin) => origin
+            .split_once("://")
+            .map_or(origin.clone(), |(_, host)| host.to_string()),
+        None => uri.to_string(),
+    }
 }
 
 /// Incremental events from the AI streaming task, relayed to the main thread.
@@ -1339,6 +1386,9 @@ struct TabState {
     favicon_tx: mpsc::UnboundedSender<(Vec<u8>, u32, u32)>,
     favicon_rx: mpsc::UnboundedReceiver<(Vec<u8>, u32, u32)>,
 
+    /// Permissions the page asked for, oldest first, until the user answers.
+    permissions: Vec<PermissionAsk>,
+
     /// Since when the tab has been out of sight; `None` while it is active.
     hidden_since: Option<Instant>,
     /// Whether the engine was asked to suspend the page. It may have
@@ -1412,6 +1462,7 @@ impl TabState {
             favicon_texture: None,
             favicon_tx,
             favicon_rx,
+            permissions: Vec::new(),
             hidden_since: None,
             suspended: false,
         }
@@ -1586,6 +1637,10 @@ impl TabState {
                     self.nav_title = Some(title);
                 }
                 PageEvent::NavStarted(url) => {
+                    // What the old page asked for goes with it.
+                    for ask in self.permissions.drain(..) {
+                        self.view.answer_permission(ask.id, false);
+                    }
                     self.nav_loading = true;
                     self.load_error = None;
                     self.aborted = None;
@@ -1602,6 +1657,14 @@ impl TabState {
                 }
                 PageEvent::HistoryChanged { back, forward } => {
                     self.can_go = Some((back, forward));
+                }
+                PageEvent::PermissionAsked { id, kind, uri } => {
+                    tracing::debug!(kind, %uri, "the page asks for a permission");
+                    self.permissions.push(PermissionAsk {
+                        id,
+                        kind,
+                        site: permission_site(&uri),
+                    });
                 }
                 PageEvent::UrlChanged { url, same_document } => {
                     // WebView2 reports no source for some pages (`data:`);
@@ -2230,6 +2293,7 @@ impl BrowserState {
         match c {
             Component::Sidebar => tab_idx == self.active_tab && self.tabs[tab_idx].show_sidebar,
             Component::Find => self.tabs[tab_idx].find_bar_open,
+            Component::Permission => !self.tabs[tab_idx].permissions.is_empty(),
             _ => self.bar_showing(c),
         }
     }
@@ -2243,6 +2307,7 @@ impl BrowserState {
             Component::Approval => self.approvals.front().is_some(),
             Component::Sidebar => self.tab().show_sidebar,
             Component::Find => self.tab().find_bar_open,
+            Component::Permission => !self.tab().permissions.is_empty(),
         }
     }
 
@@ -4586,6 +4651,19 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permission_request_names_its_site_and_what_it_wants() {
+        assert_eq!(
+            permission_site("https://a.example:8080/x?y"),
+            "a.example:8080"
+        );
+        assert_eq!(permission_site("http://example.com"), "example.com");
+        assert_eq!(permission_site("file:///C:/x.html"), "file:///C:/x.html");
+        assert_eq!(permission_words(7), "download several files");
+        assert_eq!(permission_words(2), "use your camera");
+        assert_eq!(permission_words(99), "use a feature ferrox does not know");
+    }
 
     #[test]
     fn a_hidden_tab_is_suspended_once_after_its_time_unless_busy_or_never() {

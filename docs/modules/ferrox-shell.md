@@ -55,7 +55,7 @@ the symbol.
 | `BrowserState` | Session state, tabs, groups, bookmarks, MCP dispatch, `capture_viewport` and `inject_js` (the two paths answered by a WebView2 callback) |
 | `StorageHealth`, `open_store_for_profile` | Storage failures, logged and shown in the status bar |
 | `page_origin`, `records_history`, `address_to_url` | URL helpers |
-| `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` (from `[ui]`) and `page_rect`. `theme.rs`: `Theme` (`[theme]` → colours and egui's style), `fonts`, and the shared widgets `icon_button`, `icon_toggle` and `tab_item`. `mod.rs`: `draw_chrome`. `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, shelf, find bar, status bar) |
+| `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` (from `[ui]`) and `page_rect`. `theme.rs`: `Theme` (`[theme]` → colours and egui's style), `fonts`, and the shared widgets `icon_button`, `icon_toggle` and `tab_item`. `mod.rs`: `draw_chrome`. `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, permission bar, shelf, find bar, status bar) |
 | `Ui::renderer` | `egui_software_backend`: egui's output → the softbuffer |
 | Profile picker, `choose_startup`, `handle_escape` | Startup resolution, splash, Escape |
 | `run`, `Startup`, `Ui`, `App` | Entry point and the winit `ApplicationHandler` — see "Event loop" |
@@ -283,6 +283,24 @@ navigation, sometimes reported *before* `DownloadStarting`. The view's
 for `ABORT_GRACE` (1.5 s) in `TabState::aborted` and settled by whichever comes
 first, a download starting (the tab stays on its page, `browser_navigate`
 answers OK) or the grace running out (a failure).
+
+## Permissions
+
+A page's permission requests — a second download started without a user
+gesture (as the model's clicks are), the camera, the microphone, location,
+notifications, the clipboard — are asked of the user, as browsers do.
+`engine::watch_permissions` subscribes to WebView2's `PermissionRequested`
+in every view, holds each request open with a deferral (kept per view in
+`PendingPermissions`, main thread only), and sends
+`PageEvent::PermissionAsked { id, kind, uri }`. The tab queues it in
+`TabState::permissions`, and the **permission bar** (`Component::Permission`,
+40 px under the find bar, in this tab only) says "*site* wants to
+*something*" (`permission_site`, `permission_words`) with Allow and Block.
+The answer goes back through `PageView::answer_permission`, which sets the
+request's state and completes the deferral. A navigation answers Block to
+whatever the old page still had waiting. The development tools cannot press
+the bar (see *Development tools*). Answers are not remembered: a page asks
+again next time.
 
 ## Session restore
 
@@ -649,7 +667,7 @@ panels with `show_inside`.
 ### Layout
 
 The chrome is a set of named components (`chrome::Component`: toolbar, tabs,
-sidebar, approval bar, shelf, status bar, find bar), each placed against one edge of the
+sidebar, approval bar, shelf, status bar, find bar, permission bar), each placed against one edge of the
 window (`Slot`: top, left, right, bottom) by a `Layout`. A layout is data:
 which components each slot holds, from the window's edge inwards, and how
 thick each one is (`Sizes`). Two things read it:
@@ -762,11 +780,12 @@ they need and `BrowserState` does not have.
   Ctrl+A and the text, so it replaces what was there; then Enter, after the
   text has gone in. A command that changes the chrome is answered once the
   frame that carried its last input has been drawn (`frame_done`).
-- **The approval bar is out of reach.** `refuse_approval` refuses any widget
-  whose rectangle meets the approval bar's (from
-  `Layout::component_rects`), and no tool sends a key that could move focus to
-  it. `refuse_setting` keeps `dev_set_setting` off `[mcp]`, `name` and
-  `created_at`. Either gap would let a model approve its own requests.
+- **The approval and permission bars are out of reach.** `refuse_approval`
+  refuses any widget whose rectangle meets either bar's (`guarded_rects`,
+  from `Layout::component_rects`), and no tool sends a key that could move
+  focus to them. `refuse_setting` keeps `dev_set_setting` off `[mcp]`,
+  `name` and `created_at`. Any of these gaps would let a model approve its
+  own requests, or give a page what only the user should.
 - **The window capture** is Windows' `PrintWindow` with `PW_RENDERFULLCONTENT`
   on the client area, which includes the WebView's DirectComposition content,
   encoded as PNG.

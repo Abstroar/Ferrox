@@ -136,6 +136,9 @@ pub(crate) trait PageView {
     fn suspend(&self);
     /// Undo `suspend`. Harmless on a page that is not suspended.
     fn resume(&self);
+    /// Answer a `PageEvent::PermissionAsked`. An id already answered, or
+    /// unknown, is ignored.
+    fn answer_permission(&self, id: u64, allow: bool);
 }
 
 // ── WebView2 ──────────────────────────────────────────────────────────────────
@@ -255,6 +258,8 @@ impl Engine for WebView2 {
         // Not fatal: without them the address bar misses same-document
         // changes and back/forward stay enabled, as before.
         #[cfg(windows)]
+        let events_for_permissions = events.clone();
+        #[cfg(windows)]
         if let Err(e) = watch_url_and_history(&webview, events) {
             tracing::warn!("WebView2 URL/history events unavailable: {e}");
         }
@@ -264,7 +269,19 @@ impl Engine for WebView2 {
         if let Err(e) = show_link_bubble(&webview) {
             tracing::warn!("WebView2 status bubble unavailable: {e}");
         }
-        Ok(Box::new(WebView2View { webview }))
+        #[cfg(windows)]
+        let permissions = PendingPermissions::default();
+        // Not fatal: without it WebView2 decides alone, and refuses a second
+        // download from the same page.
+        #[cfg(windows)]
+        if let Err(e) = watch_permissions(&webview, events_for_permissions, permissions.clone()) {
+            tracing::warn!("WebView2 permission requests unavailable: {e}");
+        }
+        Ok(Box::new(WebView2View {
+            webview,
+            #[cfg(windows)]
+            permissions,
+        }))
     }
 
     fn set_download_dir(&mut self, dir: Option<PathBuf>) {
@@ -552,6 +569,71 @@ fn watch_url_and_history(
 
 struct WebView2View {
     webview: wry::WebView,
+    /// Permission requests the user has not answered yet.
+    #[cfg(windows)]
+    permissions: PendingPermissions,
+}
+
+/// A page's permission requests, held open with a deferral until the user
+/// answers in the permission bar. Only the main thread touches them.
+#[cfg(windows)]
+type PendingPermissions = std::rc::Rc<
+    std::cell::RefCell<
+        HashMap<
+            u64,
+            (
+                webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2PermissionRequestedEventArgs,
+                webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+            ),
+        >,
+    >,
+>;
+
+/// Ask the user about every permission a page requests — a second download
+/// from one page, the camera, location, notifications — instead of letting
+/// WebView2 decide alone. The request is held with a deferral and answered
+/// by `answer_permission`.
+#[cfg(windows)]
+fn watch_permissions(
+    webview: &wry::WebView,
+    tx: UnboundedSender<PageEvent>,
+    pending: PendingPermissions,
+) -> windows::core::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_KIND;
+    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+    use windows::core::PWSTR;
+    use windows::Win32::System::WinRT::EventRegistrationToken;
+    use wry::WebViewExtWindows;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let mut token = EventRegistrationToken::default();
+    unsafe {
+        core.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+                args.PermissionKind(&mut kind)?;
+                let deferral = args.GetDeferral()?;
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                pending.borrow_mut().insert(id, (args, deferral));
+                let _ = tx.send(PageEvent::PermissionAsked {
+                    id,
+                    kind: kind.0,
+                    uri,
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
 }
 
 /// A navigation `wry` 0.40 has no call for.
@@ -659,6 +741,28 @@ impl PageView for WebView2View {
                 tracing::debug!("could not ask to suspend a tab: {e}");
             }
         }
+    }
+
+    fn answer_permission(&self, id: u64, allow: bool) {
+        #[cfg(windows)]
+        {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+            };
+            let Some((args, deferral)) = self.permissions.borrow_mut().remove(&id) else {
+                return;
+            };
+            let state = if allow {
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+            } else {
+                COREWEBVIEW2_PERMISSION_STATE_DENY
+            };
+            if let Err(e) = unsafe { args.SetState(state).and_then(|()| deferral.Complete()) } {
+                tracing::debug!("could not answer a permission request: {e}");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (id, allow);
     }
 
     fn resume(&self) {

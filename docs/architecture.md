@@ -215,6 +215,6 @@ Worth knowing before changing anything:
   rasterises it into a softbuffer. A GPU renderer would cost 80–280 MB to
   draw a toolbar; see [performance.md](performance.md).
 - **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 199 tests it does have cover only
+  and needs a window and an event loop, so the 200 tests it does have cover only
   what is reachable without one. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
   `ferrox-config` (17), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (22).

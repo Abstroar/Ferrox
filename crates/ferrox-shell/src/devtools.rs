@@ -7,9 +7,10 @@
 //! rectangle. A click is an AccessKit "click" request fed into the next frame,
 //! which egui treats as the widget being pressed, so no pointer is faked.
 //!
-//! **The approval bar is never pressed this way**, in any build: a model that
-//! can answer its own approval request makes the approval meaningless. Any
-//! widget inside the approval bar's rectangle is refused, and no tool here
+//! **The approval and permission bars are never pressed this way**, in any
+//! build: a model that can answer its own approval request, or allow a page
+//! the camera or a run of downloads, makes asking meaningless. Any widget
+//! inside either bar's rectangle is refused, and no tool here
 //! sends keys that could move focus onto it. Settings under `[mcp]`, which
 //! decide what a model may do, cannot be changed either.
 
@@ -166,16 +167,20 @@ pub(crate) fn find<'a>(elements: &'a [Element], target: &DevTarget) -> Result<&'
     }
 }
 
-/// Refuse anything inside the approval bar: see the module docs.
-pub(crate) fn refuse_approval(el: &Element, approval: Option<egui::Rect>) -> Result<(), String> {
-    match approval {
-        Some(bar) if bar.intersects(el.rect) => Err(
-            "the approval bar answers the model's own requests, so no model may press it, \
-             not even through the development tools"
+/// Refuse anything inside the approval bar or the permission bar: see the
+/// module docs.
+pub(crate) fn refuse_approval(
+    el: &Element,
+    guarded: impl IntoIterator<Item = egui::Rect>,
+) -> Result<(), String> {
+    if guarded.into_iter().any(|bar| bar.intersects(el.rect)) {
+        return Err(
+            "the approval and permission bars are answered by the user, so no model may \
+             press them, not even through the development tools"
                 .into(),
-        ),
-        _ => Ok(()),
+        );
     }
+    Ok(())
 }
 
 /// Settings a development tool may not change: what a model is allowed to do
@@ -387,7 +392,7 @@ impl DevTools {
             return Err("the chrome has not been drawn yet; try again".into());
         }
         let el = find(&self.elements, target)?;
-        refuse_approval(el, approval_rect(window, st))?;
+        refuse_approval(el, guarded_rects(window, st))?;
         if !el.enabled {
             return Err(format!("{} is disabled", el.describe()));
         }
@@ -455,14 +460,15 @@ fn logical_size(window: &winit::window::Window) -> (u32, u32) {
     (size.width, size.height)
 }
 
-/// Where the approval bar is, while it is showing.
-fn approval_rect(window: &winit::window::Window, st: &BrowserState) -> Option<egui::Rect> {
+/// Where the approval and permission bars are, while they are showing.
+fn guarded_rects(window: &winit::window::Window, st: &BrowserState) -> Vec<egui::Rect> {
     let (w, h) = logical_size(window);
     st.layout
         .component_rects(w, h, |c| st.showing(st.active_tab, c))
         .into_iter()
-        .find(|(c, _, _)| *c == Component::Approval)
+        .filter(|(c, _, _)| matches!(c, Component::Approval | Component::Permission))
         .map(|(_, _, b)| to_rect(&b))
+        .collect()
 }
 
 fn to_rect(b: &Bounds) -> egui::Rect {

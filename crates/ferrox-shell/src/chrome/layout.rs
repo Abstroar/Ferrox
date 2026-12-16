@@ -31,6 +31,8 @@ pub(crate) enum Component {
     Status,
     /// Find in page (Ctrl+F), under the toolbar.
     Find,
+    /// A page asking for a permission: a second download, the camera.
+    Permission,
 }
 
 impl Component {
@@ -45,6 +47,7 @@ impl Component {
             Component::Shelf => "shelf",
             Component::Status => "status",
             Component::Find => "find",
+            Component::Permission => "permission",
         }
     }
 }
@@ -88,6 +91,7 @@ pub(crate) struct Sizes {
     pub shelf: u32,
     pub status: u32,
     pub find: u32,
+    pub permission: u32,
 }
 
 impl Sizes {
@@ -107,6 +111,7 @@ impl Sizes {
             shelf: 34,
             status: ui.status_height,
             find: 36,
+            permission: 40,
         }
     }
 }
@@ -144,11 +149,16 @@ impl Layout {
     pub(crate) fn from_ui(ui: &ferrox_config::UiConfig) -> Self {
         let (top, left) = match ui.tabs {
             TabPlacement::Side => (
-                vec![Component::Toolbar, Component::Find],
+                vec![Component::Toolbar, Component::Find, Component::Permission],
                 vec![Component::Tabs],
             ),
             TabPlacement::Top => (
-                vec![Component::Tabs, Component::Toolbar, Component::Find],
+                vec![
+                    Component::Tabs,
+                    Component::Toolbar,
+                    Component::Find,
+                    Component::Permission,
+                ],
                 vec![],
             ),
         };
@@ -191,6 +201,7 @@ impl Layout {
             Component::Shelf => s.shelf,
             Component::Status => s.status,
             Component::Find => s.find,
+            Component::Permission => s.permission,
         }
     }
 
@@ -373,9 +384,9 @@ mod tests {
     #[test]
     fn each_showing_component_takes_its_edge() {
         let r = top_tabs().page_rect(1280, 800, all);
-        // Find 36 under the toolbar; sidebar 320 on the right; status, shelf
-        // and approval below.
-        assert_eq!((r.x, r.y, r.width, r.height), (0, 116, 960, 800 - 116 - 90));
+        // Find 36 and a permission request 40 under the toolbar; sidebar 320
+        // on the right; status, shelf and approval below.
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 156, 960, 800 - 156 - 90));
     }
 
     #[test]
@@ -394,7 +405,7 @@ mod tests {
         layout.bottom.retain(|&c| c != Component::Status);
         assert_eq!(layout.slot_of(Component::Status), None);
         assert!(layout.panel(Component::Status, "statusbar").is_none());
-        assert_eq!(layout.page_rect(1280, 800, all).height, 800 - 116 - 68);
+        assert_eq!(layout.page_rect(1280, 800, all).height, 800 - 156 - 68);
     }
 
     #[test]
@@ -439,9 +450,24 @@ mod tests {
             (0, 0, 1280, 44)
         );
         let tabs = at(Component::Tabs);
-        assert_eq!((tabs.x, tabs.y, tabs.width, tabs.height), (0, 80, 220, 720));
+        assert_eq!(
+            (tabs.x, tabs.y, tabs.width, tabs.height),
+            (0, 120, 220, 680)
+        );
         let find = at(Component::Find);
         assert_eq!((find.x, find.y, find.width, find.height), (0, 44, 1280, 36));
+        // A page's permission request sits under the find bar, across the
+        // window, so it is read before the page.
+        let permission = at(Component::Permission);
+        assert_eq!(
+            (
+                permission.x,
+                permission.y,
+                permission.width,
+                permission.height
+            ),
+            (0, 80, 1280, 40)
+        );
         let sidebar = at(Component::Sidebar);
         assert_eq!((sidebar.x, sidebar.width), (960, 320));
         let status = at(Component::Status);

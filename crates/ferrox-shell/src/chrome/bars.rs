@@ -311,3 +311,59 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
         });
     });
 }
+
+/// The page in this tab asks for a permission: a second download, the
+/// camera, location. Asked here, under the toolbar, as browsers do; the
+/// development tools may not press it, so a model cannot answer for you.
+pub(crate) fn draw_permission_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
+    use egui_phosphor::regular as icon;
+    let Some(ask) = state.tab().permissions.first().cloned() else {
+        return;
+    };
+    let more = state.tab().permissions.len() - 1;
+    let theme = state.theme.clone();
+    let Some(panel) = state.layout.panel(Component::Permission, "permission") else {
+        return;
+    };
+    let mut answer = None;
+    let frame = egui::Frame::new()
+        .fill(theme.surface)
+        .stroke(egui::Stroke::new(1.0, theme.border))
+        .inner_margin(egui::Margin::symmetric(10, 0));
+    panel.frame(frame).show_inside(ui, |ui| {
+        ui.horizontal_centered(|ui| {
+            let glyph = if ask.kind == 7 {
+                icon::DOWNLOAD_SIMPLE
+            } else {
+                icon::SHIELD_WARNING
+            };
+            ui.label(egui::RichText::new(glyph).size(16.0).color(theme.accent));
+            ui.label(egui::RichText::new(&ask.site).strong());
+            ui.label(format!("wants to {}", crate::permission_words(ask.kind)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Block").clicked() {
+                    answer = Some(false);
+                }
+                let allow =
+                    egui::Button::new(egui::RichText::new("Allow").color(egui::Color32::WHITE))
+                        .fill(theme.accent);
+                if ui.add(allow).clicked() {
+                    answer = Some(true);
+                }
+                if more > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{more} more waiting"))
+                            .small()
+                            .color(theme.weak),
+                    );
+                }
+            });
+        });
+    });
+    if let Some(allow) = answer {
+        let tab = state.tab_mut();
+        tab.permissions.retain(|a| a.id != ask.id);
+        tab.view.answer_permission(ask.id, allow);
+        tracing::info!(site = %ask.site, kind = ask.kind, allow, "permission answered");
+    }
+}

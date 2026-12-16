@@ -60,7 +60,7 @@ detail below.
 | Checked by eye with the development tools | Done |
 | Find in page visible (it was hidden behind the page) | Done |
 | Shelf and approval bar on the theme | Done |
-| A second download from a page never starts | **Blocked: needs your decision** |
+| A second download from a page never starts | Done: asked in a permission bar; Allow needs a check by hand |
 | A group's name as a flat row in the side list | Done |
 | Address bar: emphasise the site | Done |
 | Less fixed chrome: link overlay, status bar only when needed | Done; the bubble needs a check by hand |
@@ -93,12 +93,15 @@ detail below.
     model's clicks are, makes WebView2 ask for the
     `MULTIPLE_AUTOMATIC_DOWNLOADS` permission. ferrox does not answer
     permission requests, nothing shows on screen, and the download never
-    begins, so the model can download one file per page. *Needs a
-    decision* before it is built, since it is about what a site may do: ask
-    the user in a bar like the approval bar (as Chrome does), allow it when
-    the model's own click caused it, or keep refusing and tell the model
-    why. Other permission requests (camera, location, notifications) are
-    unanswered too, and the same decision covers them.
+    begins, so the model can download one file per page. **Decided: ask
+    the user**, as Chrome does. Every permission request (downloads, camera,
+    location, notifications …) now waits in a bar under the toolbar with
+    Allow and Block, which the development tools may not press (see
+    [ferrox-shell.md](modules/ferrox-shell.md#permissions)). Checked live: a
+    page starting three downloads shows the bar after the first, the tools
+    are refused, and navigating away clears it. *Not yet seen:* Allow
+    pressed with the real mouse letting the rest through. Later:
+    remembering an answer per site.
 - **Shelf and approval bar** — on the theme: each download a small card
   with a file icon, icon buttons for cancel, show in folder, clear and hide;
   the approval bar on the raised surface with a warning icon.
