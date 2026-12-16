@@ -210,7 +210,7 @@ pub(crate) fn draw_tab_list(ui: &mut egui::Ui, state: &mut BrowserState) {
                     ui.vertical(|ui| draw_strip_menu(ui, state, menu));
                 } else if state.group_input.is_some() {
                     group_name_input(ui, state, ui.available_width());
-                } else if row_button(ui, &theme, icon::STACK, "New group", row)
+                } else if row_button(ui, &theme, icon::STACK, "New group", theme.weak, row)
                     .on_hover_text("Put this tab in a new group  (Ctrl+Shift+G)")
                     .clicked()
                 {
@@ -218,7 +218,7 @@ pub(crate) fn draw_tab_list(ui: &mut egui::Ui, state: &mut BrowserState) {
                 }
             });
 
-        if row_button(ui, &theme, icon::PLUS, "New tab", row)
+        if row_button(ui, &theme, icon::PLUS, "New tab", theme.weak, row)
             .on_hover_text("New tab  (Ctrl+T)")
             .clicked()
         {
@@ -264,11 +264,7 @@ pub(crate) fn draw_tab_list(ui: &mut egui::Ui, state: &mut BrowserState) {
                     } else {
                         icon::CARET_DOWN
                     };
-                    let header = egui::RichText::new(format!("{caret}  {gname}"))
-                        .color(col)
-                        .strong();
-                    let resp = ui
-                        .add_sized(row, egui::Button::new(header))
+                    let resp = row_button(ui, &theme, caret, gname, col, row)
                         .on_hover_text("Click to collapse or expand; right-click for more");
                     // Named without the caret, which is an icon font character.
                     resp.widget_info(|| {

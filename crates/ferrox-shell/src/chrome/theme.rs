@@ -295,13 +295,14 @@ pub(crate) fn icon_toggle(
     }
 }
 
-/// A flat, full-width row with an icon and a label, like a list's
-/// "New tab": shaded on hover and press.
+/// A flat, full-width row with an icon and a label in `color`, like a list's
+/// "New tab" or a group's name: shaded on hover and press.
 pub(crate) fn row_button(
     ui: &mut egui::Ui,
     theme: &Theme,
     icon: &str,
     label: &str,
+    color: Color32,
     size: egui::Vec2,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -322,14 +323,14 @@ pub(crate) fn row_button(
             egui::Align2::CENTER_CENTER,
             icon,
             FontId::proportional(ICON_SIZE - 2.0),
-            theme.weak,
+            color,
         );
         ui.painter().text(
             egui::pos2(x + 24.0, inner.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             FontId::proportional(theme.font_size),
-            theme.weak,
+            color,
         );
     }
     resp

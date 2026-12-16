@@ -252,6 +252,12 @@ impl Engine for WebView2 {
         if let Err(e) = watch_url_and_history(&webview, events) {
             tracing::warn!("WebView2 URL/history events unavailable: {e}");
         }
+        // wry turns WebView2's status bubble off; it is what shows the link
+        // under the pointer, now that the status bar is not always there.
+        #[cfg(windows)]
+        if let Err(e) = show_link_bubble(&webview) {
+            tracing::warn!("WebView2 status bubble unavailable: {e}");
+        }
         Ok(Box::new(WebView2View { webview }))
     }
 
@@ -272,6 +278,17 @@ impl Engine for WebView2 {
             false
         }
     }
+}
+
+/// Turn WebView2's status bubble back on: the link under the pointer, at
+/// the page's bottom corner, as in Edge.
+#[cfg(windows)]
+fn show_link_bubble(webview: &wry::WebView) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::BOOL;
+    use wry::WebViewExtWindows;
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let settings = unsafe { core.Settings()? };
+    unsafe { settings.SetIsStatusBarEnabled(BOOL::from(true)) }
 }
 
 /// Take over WebView2's downloads: save them where the profile says, hide

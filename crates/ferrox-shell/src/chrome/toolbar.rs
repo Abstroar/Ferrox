@@ -165,12 +165,45 @@ fn address_field(ui: &mut egui::Ui, state: &mut BrowserState, theme: &Theme, wid
                     theme.weak,
                 );
 
+                // At rest the site stands out from the rest of its address,
+                // so a look-alike is easier to catch; while typing, it is all
+                // plain text.
+                let (strong, weak) = (theme.text, theme.weak);
+                let font = egui::FontId::proportional(theme.font_size);
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                    let text = buf.as_str();
+                    let mut job = egui::text::LayoutJob::default();
+                    let parts = if focused { None } else { address_parts(text) };
+                    match parts {
+                        Some((before, host, after)) => {
+                            for (part, color) in [(before, weak), (host, strong), (after, weak)] {
+                                job.append(
+                                    part,
+                                    0.0,
+                                    egui::TextFormat::simple(font.clone(), color),
+                                );
+                            }
+                        }
+                        None => {
+                            job.append(text, 0.0, egui::TextFormat::simple(font.clone(), strong))
+                        }
+                    }
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                // While the model works in this tab, what it is doing, at the
+                // field's end: the step to the marker on the tab.
+                let step = state
+                    .tab()
+                    .model_working()
+                    .then(|| model_step_galley(ui, &state.tab().model_step, theme));
+                let step_w = step.as_ref().map_or(0.0, |g| g.size().x + 22.0);
                 let tab = state.tab_mut();
                 let mut edit = egui::TextEdit::singleline(&mut tab.url_input)
                     .id(id)
                     .frame(egui::Frame::NONE)
                     .hint_text("Search or enter an address")
-                    .desired_width(ui.available_width() - 30.0);
+                    .layouter(&mut layouter)
+                    .desired_width(ui.available_width() - 30.0 - step_w);
                 if tab.focus_address_bar {
                     edit = edit.cursor_at_end(true);
                 }
@@ -199,6 +232,9 @@ fn address_field(ui: &mut egui::Ui, state: &mut BrowserState, theme: &Theme, wid
                         if star.clicked() {
                             state.toggle_bookmark();
                         }
+                    }
+                    if let Some(galley) = step {
+                        model_step(ui, galley, &state.tab().model_step, theme);
                     }
                 });
             });
@@ -259,5 +295,83 @@ pub(crate) fn draw_address_suggestions(ctx: &egui::Context, state: &mut BrowserS
                     }
                 });
             });
+    }
+}
+
+/// The model's step, laid out to fit the address field: a short line, cut
+/// with an ellipsis.
+fn model_step_galley(ui: &egui::Ui, step: &str, theme: &Theme) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        step.to_string(),
+        egui::FontId::proportional(theme.font_size - 1.0),
+        theme.accent,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(260.0);
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Draw the model's step: an accent dot, the same as the tab's marker, then
+/// the step. Its accessible name says whose step it is.
+fn model_step(ui: &mut egui::Ui, galley: std::sync::Arc<egui::Galley>, step: &str, theme: &Theme) {
+    let size = egui::vec2(galley.size().x + 14.0, galley.size().y);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let name = format!("The model: {step}");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
+    let _ = resp.on_hover_text(&name);
+    let dot = egui::pos2(rect.left() + 4.0, rect.center().y);
+    ui.painter().circle_filled(dot, 3.0, theme.accent);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        theme.accent,
+    );
+}
+
+/// An address split around its site: what comes before the host (the scheme,
+/// and any `www.`), the host with its port, and the rest. `None` for anything
+/// that is not `scheme://host…`, which is shown plain.
+fn address_parts(address: &str) -> Option<(&str, &str, &str)> {
+    let start = address.find("://")? + 3;
+    let rest = &address[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // Anything before an `@` is a user name, not the site.
+    let host_start = rest[..end].rfind('@').map_or(0, |at| at + 1);
+    let mut from = start + host_start;
+    if address[from..start + end].starts_with("www.") {
+        from += 4;
+    }
+    let to = start + end;
+    if from == to {
+        return None;
+    }
+    Some((&address[..from], &address[from..to], &address[to..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::address_parts;
+
+    #[test]
+    fn the_site_is_picked_out_of_an_address() {
+        assert_eq!(
+            address_parts("https://www.example.com/a?b#c"),
+            Some(("https://www.", "example.com", "/a?b#c"))
+        );
+        assert_eq!(
+            address_parts("http://127.0.0.1:8080"),
+            Some(("http://", "127.0.0.1:8080", ""))
+        );
+        assert_eq!(
+            address_parts("ferrox://settings"),
+            Some(("ferrox://", "settings", ""))
+        );
+        // A look-alike's real site is what stands out, not its user name.
+        assert_eq!(
+            address_parts("https://paypal.com@evil.test/login"),
+            Some(("https://paypal.com@", "evil.test", "/login"))
+        );
+        assert_eq!(address_parts("rust borrow checker"), None);
+        assert_eq!(address_parts("about:blank"), None);
+        assert_eq!(address_parts("https://"), None);
     }
 }

@@ -66,6 +66,7 @@ toolbar_height = 44       # each size clamped to a usable range
 tab_height     = 36       # the tab strip, when tabs = "top"
 sidebar_width  = 320
 status_height  = 22
+status_bar     = false    # true keeps it showing; off, it shows only for a notice
 
 [network]
 # proxy = "http://proxy.corp:8080"
@@ -113,6 +114,7 @@ worst kind of configuration bug because there is no error to notice.
 | `theme.font_size` | The chrome's text size, 9–24. |
 | `theme.font` | `system` (default): the platform's UI font where there is one (Segoe UI on Windows, read from the system, not bundled); `builtin`: egui's own. |
 | `ui.tabs` | `side` (default): a list down the left, below the toolbar; `top`: a strip above the toolbar. Anything else is `side`, with a warning, rather than a profile that will not open. |
+| `ui.status_bar` | `false` (default): the status bar shows only for a notice (a storage failure, a tool policy that could not be read), and the link under the pointer shows in WebView2's bubble over the page. `true`: always there, with the page's address. |
 | `ui.side_width`, `ui.toolbar_height`, `ui.tab_height`, `ui.status_height`, `ui.sidebar_width` | The chrome's sizes, in logical pixels, each clamped to a usable range (`UiConfig::clamped`). |
 | `network.proxy` | Proxy for the HTTP requests ferrox makes itself: favicons (`ferrox-net`) and Claude API calls (`ferrox-ai`). Not page loads — WebView2 fetches those and takes its proxy from Windows. |
 | `startup.homepage` | Opened in the first tab at launch and in every new tab. Bare input is normalised like address-bar input; a browser page such as `ferrox://bookmarks` works too. Empty leaves tabs blank. |

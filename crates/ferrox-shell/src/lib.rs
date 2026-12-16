@@ -937,6 +937,49 @@ fn marks_tab(cmd: &BrowserCommand) -> bool {
     acts_on_page(cmd) || matches!(cmd, C::Navigate { .. } | C::NewTab { .. } | C::GoBack)
 }
 
+/// What the model is doing, in a few words, for the address field while it
+/// works in a tab: "Clicking e12", "Reading the page". Never what it types,
+/// which may be a password, and never more than a short line.
+fn step_words(cmd: &BrowserCommand) -> String {
+    use ferrox_api::ElementTarget;
+    use BrowserCommand as C;
+    fn on(target: &ElementTarget) -> String {
+        let t = match target {
+            ElementTarget::Ref(r) => r.as_str(),
+            ElementTarget::Selector(s) => s.as_str(),
+        };
+        if t.chars().count() > 32 {
+            format!("{}…", t.chars().take(31).collect::<String>())
+        } else {
+            t.to_string()
+        }
+    }
+    match cmd {
+        C::Navigate { url } | C::NewTab { url: Some(url) } => match page_origin(url) {
+            Some(site) => format!("Opening {}", site.split("://").nth(1).unwrap_or(&site)),
+            None => "Opening a page".to_string(),
+        },
+        C::NewTab { url: None } => "Opening a tab".to_string(),
+        C::GoBack => "Going back".to_string(),
+        C::GoForward => "Going forward".to_string(),
+        C::Reload => "Reloading".to_string(),
+        C::GetPageText { .. } | C::GetPageHtml => "Reading the page".to_string(),
+        C::Snapshot { .. } => "Looking at the page".to_string(),
+        C::Screenshot { .. } => "Taking a screenshot".to_string(),
+        C::ScreenshotElement { target, .. } => format!("Taking a screenshot of {}", on(target)),
+        C::ExecuteJs { .. } => "Running a script".to_string(),
+        C::Scroll { .. } => "Scrolling".to_string(),
+        C::FindText { .. } => "Searching the page".to_string(),
+        C::Click { target } => format!("Clicking {}", on(target)),
+        C::Hover { target } => format!("Pointing at {}", on(target)),
+        C::Type { target, .. } => format!("Typing into {}", on(target)),
+        C::Select { target, .. } => format!("Choosing in {}", on(target)),
+        C::PressKey { key, .. } => format!("Pressing {key}"),
+        C::WaitFor { .. } => "Waiting".to_string(),
+        _ => "Working".to_string(),
+    }
+}
+
 fn acts_on_page(cmd: &BrowserCommand) -> bool {
     use BrowserCommand as C;
     matches!(
@@ -1248,6 +1291,9 @@ struct TabState {
     /// When the model last used this tab: shown on the tab for
     /// `MODEL_MARK_FOR` afterwards, so the user can see where it is working.
     model_at: Option<Instant>,
+    /// What the model last did in this tab, in a few words, shown with the
+    /// marker: "click: ref=e12".
+    model_step: String,
 
     nav_loading: bool,
     /// A restored tab's URL, loaded the first time the tab is shown — so a
@@ -1321,6 +1367,7 @@ impl TabState {
             sidebar_tab: SidebarTab::Ai,
             is_bookmarked: false,
             model_at: None,
+            model_step: String::new(),
             nav_loading: false,
             pending_url: None,
             can_go: None,
@@ -1797,6 +1844,9 @@ struct BrowserState {
     layout: Layout,
     /// The chrome's look this frame, from the profile's `[theme]`.
     theme: Theme,
+    /// Whether the status bar showed last frame, so the pages can be resized
+    /// when a notice brings it or takes it away.
+    status_shown: bool,
     /// Development commands that passed the tool policy, for the window to
     /// answer: they act on the chrome, which only the window can reach.
     #[cfg(feature = "dev-tools")]
@@ -1966,6 +2016,7 @@ impl BrowserState {
             window,
             layout,
             theme,
+            status_shown: false,
             #[cfg(feature = "dev-tools")]
             dev_queue: Vec::new(),
             tabs: vec![initial_tab],
@@ -2157,11 +2208,18 @@ impl BrowserState {
     /// Whether a component that belongs to the window is showing.
     fn bar_showing(&self, c: Component) -> bool {
         match c {
-            Component::Toolbar | Component::Tabs | Component::Status => true,
+            Component::Toolbar | Component::Tabs => true,
+            Component::Status => self.status_wanted(),
             Component::Shelf => self.shelf_showing(),
             Component::Approval => self.approvals.front().is_some(),
             Component::Sidebar => self.tab().show_sidebar,
         }
+    }
+
+    /// Whether the status bar shows: always if the profile asks for it,
+    /// otherwise only while it has a notice to give.
+    fn status_wanted(&self) -> bool {
+        self.profile.ui.status_bar || self.storage.error.is_some() || self.policy_notice.is_some()
     }
 
     /// The rectangle a tab's page view fills: the window, less the chrome
@@ -2767,11 +2825,13 @@ impl BrowserState {
         } else if self.tool_policy.confirms(tool) && self.approvals.must_ask(tool) {
             self.ask_approval(cmd, tx, tool);
         } else {
-            let mark = marks_tab(&cmd);
+            let step = marks_tab(&cmd).then(|| step_words(&cmd));
             self.dispatch_command(cmd, tx);
             // After, so a new tab is the one marked.
-            if mark {
-                self.tab_mut().model_at = Some(Instant::now());
+            if let Some(step) = step {
+                let tab = self.tab_mut();
+                tab.model_at = Some(Instant::now());
+                tab.model_step = step;
             }
         }
         self.audit.poll(self.store.as_ref(), &mut self.storage);
@@ -4457,6 +4517,33 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_models_step_is_a_few_plain_words() {
+        use ferrox_api::ElementTarget;
+        let nav = BrowserCommand::Navigate {
+            url: "https://www.example.com/a/b?c".into(),
+        };
+        assert_eq!(step_words(&nav), "Opening www.example.com");
+        let click = BrowserCommand::Click {
+            target: ElementTarget::Ref("e12".into()),
+        };
+        assert_eq!(step_words(&click), "Clicking e12");
+        // What is typed is never shown: it may be a password.
+        let typed = BrowserCommand::Type {
+            target: ElementTarget::Selector("#password".into()),
+            text: "hunter2".into(),
+            clear: true,
+            submit: false,
+        };
+        assert_eq!(step_words(&typed), "Typing into #password");
+        let long = BrowserCommand::Hover {
+            target: ElementTarget::Selector(
+                "main > div.content > ul.items > li:nth-child(4)".into(),
+            ),
+        };
+        assert!(step_words(&long).chars().count() <= "Pointing at ".len() + 32);
+    }
 
     #[test]
     fn the_model_marks_the_tab_it_reads_acts_on_or_opens() {

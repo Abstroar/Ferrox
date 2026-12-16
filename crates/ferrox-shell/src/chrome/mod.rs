@@ -34,6 +34,12 @@ pub(crate) fn draw_chrome(ui: &mut egui::Ui, state: &mut BrowserState) {
     if let Some(left) = latest.and_then(|at| MODEL_MARK_FOR.checked_sub(at.elapsed())) {
         ctx.request_repaint_after(left + std::time::Duration::from_millis(50));
     }
+    // The status bar comes and goes with its notices; the pages move with it.
+    let status = state.bar_showing(Component::Status);
+    if status != state.status_shown {
+        state.status_shown = status;
+        state.resize_webviews();
+    }
     let layout = Layout::from_ui(&state.profile.ui);
     if layout != state.layout {
         state.layout = layout;

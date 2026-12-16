@@ -698,7 +698,18 @@ the toolbar on `surface`.
   (`submitted`) *before* asking.
 - **The address field** is a rounded frame around a frameless `TextEdit`: a
   padlock (https), globe or magnifier before it; the bookmark star, or a
-  spinner while loading, after it. The accent border shows focus.
+  spinner while loading, after it. The accent border shows focus. At rest
+  its layouter draws the site (`address_parts`: the host, less `www.` and any
+  user name) in the text colour and the rest of the address in the weak one,
+  so a look-alike such as `paypal.com@evil.test` shows its real site.
+- **The model's step.** While the active tab has the model's marker, the
+  address field ends with an accent dot and what the model last did there,
+  in a few words (`step_words`: "Clicking e12", "Opening example.com"; never
+  what it typed).
+- **The status bar** shows only while it has a notice, unless `ui.status_bar`
+  keeps it; `draw_chrome` resizes the pages when it comes or goes
+  (`status_shown`). The link under the pointer is WebView2's own status
+  bubble, which wry turns off and `show_link_bubble` turns back on.
 
 Repaints are held to one per `POLL_INTERVAL` (`Ui::last_frame`,
 `Ui::redraw_owed`): a request that comes sooner, whether from egui animating

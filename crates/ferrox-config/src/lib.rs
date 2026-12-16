@@ -161,6 +161,12 @@ pub struct UiConfig {
     /// Height of the status bar.
     #[serde(default = "default_status_height")]
     pub status_height: u32,
+    /// Keep the status bar, with the page's address, at the bottom all the
+    /// time. Off (default), it shows only for a notice — a storage failure,
+    /// a tool policy that could not be read — and the link under the pointer
+    /// shows in a small bubble over the page instead.
+    #[serde(default)]
+    pub status_bar: bool,
 }
 
 fn lenient_tabs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TabPlacement, D::Error> {
@@ -195,6 +201,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             tabs: TabPlacement::default(),
+            status_bar: false,
             side_width: default_side_width(),
             toolbar_height: default_toolbar_height(),
             tab_height: default_tab_height(),
@@ -209,6 +216,7 @@ impl UiConfig {
     pub fn clamped(&self) -> Self {
         Self {
             tabs: self.tabs,
+            status_bar: self.status_bar,
             side_width: self.side_width.clamp(160, 480),
             toolbar_height: self.toolbar_height.clamp(32, 80),
             tab_height: self.tab_height.clamp(24, 60),
@@ -843,6 +851,11 @@ mod tests {
     fn tabs_go_down_the_side_unless_the_profile_says_top() {
         let side: ProfileConfig = toml::from_str("name = \"p\"\n").unwrap();
         assert_eq!(side.ui.tabs, TabPlacement::Side);
+        // The status bar is off unless asked for: notices bring it back.
+        assert!(!side.ui.status_bar);
+        let kept: ProfileConfig =
+            toml::from_str("name = \"p\"\n[ui]\nstatus_bar = true\n").unwrap();
+        assert!(kept.ui.status_bar);
         let top: ProfileConfig = toml::from_str("name = \"p\"\n[ui]\ntabs = \"top\"\n").unwrap();
         assert_eq!(top.ui.tabs, TabPlacement::Top);
         let typo: ProfileConfig = toml::from_str("name = \"p\"\n[ui]\ntabs = \"left\"\n").unwrap();

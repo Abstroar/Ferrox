@@ -47,45 +47,57 @@ after each, and re-save the baseline when one lands.
 
 ## Now — presentable
 
-**Checked by eye** with the development tools: side and top tabs, light and
-dark, a group, the sidebar, typing in the address field and the group name.
-It found that Enter in the group-name input never made the group (it asked
-for focus again before checking for Enter, which hides that Enter gave the
-focus up; fixed, with a test) and that two icons had their font's private
-character as their accessible name (fixed). Still to look at: the shelf and
-the approval bar under the new style. `dev_perf` puts the shell at 19.1 MB
-private against 16.5 MB before the fonts; re-run `tools/perf` and re-save the
-baseline.
+The chrome should look like a finished browser: not a copy of one, but up to
+the standard of Zen or Firefox. Each item's state is kept here, and its
+detail below.
 
-Polish the check turned up:
-- The sidebar's panes (AI, bookmarks, activity) still use egui's plain
-  widgets; bring them onto the theme.
-- A group's name in the side list is a bordered, centred button, heavier than
-  the rows around it; make it a flat row, aligned left.
+| Item | State |
+|---|---|
+| One theme for the whole chrome | Done |
+| Real icons and a real font | Done |
+| Tabs down the side, by default | Done |
+| Where the model is working (tab marker) | Done |
+| Checked by eye with the development tools | Done; shelf and approval bar pending |
+| A group's name as a flat row in the side list | Done |
+| Address bar: emphasise the site | Done |
+| Less fixed chrome: link overlay, status bar only when needed | Done; the bubble needs a check by hand |
+| Show the model's current step | Done |
+| Sidebar panes on the theme | To do |
+| Memory re-measured after the fonts | To do |
+| Screenshot tests (`egui_kittest`) | To do |
 
-
-The chrome is egui's default look with the profile's colours applied. It
-should look like a finished browser: not a copy of one, but up to the
-standard of Zen or Firefox. In order:
-
-- **One theme for the whole chrome** — done (`chrome/theme.rs`, `[theme]`
-  and `[ui]` in `config.toml`).
-- **Real icons and a real font** — done: Phosphor icons, and the system UI
-  font (Segoe UI) read from Windows rather than a bundled one, which would
-  have meant downloading and shipping a font file.
-- **Tabs down the side, by default** — done: `[ui] tabs = "side" | "top"`,
-  side by default, the strip above the toolbar as the other choice. Later: a
+- **One theme for the whole chrome** — `chrome/theme.rs`; `[theme]` and
+  `[ui]` in `config.toml`.
+- **Real icons and a real font** — Phosphor icons, and the system UI font
+  (Segoe UI) read from Windows rather than a bundled one, which would have
+  meant downloading and shipping a font file.
+- **Tabs down the side, by default** — `[ui] tabs = "side" | "top"`. Later: a
   narrow, icons-only list.
-- **Where the model is working** — done: a dot on the icon of a tab the model
-  read, acted on or opened in the last 4 seconds.
-- **Our own address bar and buttons** — the rounded field and flat icon
-  buttons are done. Still to do: emphasise the site's name within the
-  address.
-- **Less fixed chrome.** The link under the pointer shown as a small overlay
-  instead of a status bar that is always there; later, tabs and controls
-  drawn into the title bar.
-- **Show what the model is doing.** Mark the tab a model is working in, and
-  its current step. No other browser has this; it is ferrox's own.
+- **Where the model is working** — a dot on the icon of a tab the model read,
+  acted on or opened in the last 4 seconds.
+- **Checked by eye** with the development tools: side and top tabs, light and
+  dark, a group, the sidebar, typing in the address field and the group
+  name. It found that Enter in the group-name input never made the group
+  (fixed, with a test) and that two icons had their font's private character
+  as their accessible name (fixed).
+- **A group's name in the side list** — a flat row in the group's colour,
+  like New tab.
+- **Address bar** — the rounded field and flat icon buttons, and the site
+  standing out from the rest of its address (the host after any user name,
+  so `paypal.com@evil.test` shows `evil.test`).
+- **Less fixed chrome** — the status bar shows only for a notice
+  (`[ui] status_bar = true` keeps it), and the link under the pointer is
+  WebView2's own bubble over the page, which wry turns off and ferrox turns
+  back on. *Not yet seen:* the bubble shows only for the real mouse
+  pointer, which the development tools do not move; hover a link by hand to
+  check it. Later: tabs and controls drawn into the title bar.
+- **Show what the model is doing** — beyond the marker, the address field
+  ends with the model's last step in that tab ("Clicking e12"), for the same
+  four seconds. Never what it typed. No other browser has this; it is
+  ferrox's own.
+- **Sidebar panes** (AI, bookmarks, activity) still use egui's plain widgets.
+- **Memory.** `dev_perf` puts the shell at 19.1 MB private against 16.5 MB
+  before the fonts; re-run `tools/perf` and re-save the baseline.
 - **Keep the look from slipping.** Screenshot tests with `egui_kittest`
   (see Engineering debt).
 
@@ -97,7 +109,7 @@ a structure that will not need undoing:
 - **The chrome is made of components placed in slots** — done
   (`chrome/layout.rs`): each part is a named component, a `Layout` says which
   edge each sits against, and the page's rectangle is worked out from the
-  same data. What is left is reading the layout from the profile.
+  same data, read from the profile's `[ui]`.
 
 Defaults ship for every choice, and only a few values need to exist at first
 (tabs `side` | `top`). The full set of options belongs under Later, and so do
