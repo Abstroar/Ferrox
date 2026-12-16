@@ -213,10 +213,15 @@ as an event, and DOM changes beyond what `browser_wait_for` covers.
 The capabilities above make ferrox genuinely powerful. Shipping them without
 this section would be irresponsible.
 
-- **Confirmation for more than named tools.** `[mcp] confirm` asks before
-  each use of the tools it names (JavaScript by default). Not yet: asking by
-  what an action does — a click that submits a form — or by origin, such as
-  any action on a site the profile is signed in to.
+- ~~**Confirmation for more than named tools.**~~ **Done** (2026-12-16):
+  `[mcp] confirm_sites` asks before the model changes anything on the sites
+  it names, and `confirm_submits` before any action that submits a form
+  (the page is asked first, by `submit.js`). "Allow for this session" covers
+  the tool on that site only. Both off by default. Checked live: a plain
+  click ran in 15 ms; a submit click and Enter in the form's field waited in
+  the bar and were refused unanswered; reading a `confirm_sites` page ran,
+  clicking on it asked. Not yet: knowing which sites the profile is signed
+  in to, to ask there without a list.
 
 Profile isolation is ferrox's main containment boundary. Tool and site limits
 and confirmation now sit inside it.

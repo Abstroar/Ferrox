@@ -119,6 +119,28 @@ before the answer, the command is refused instead of run somewhere else.
 Names in `confirm` are checked like `allow` and `deny`: a misspelt one makes
 the profile offer no tools.
 
+Two more settings ask by what an action does rather than by its tool:
+
+```toml
+[mcp]
+# Ask before changing anything on these sites (and their subdomains):
+# a click, typing, choosing an option, a key, a script. Reading is not asked.
+confirm_sites = ["bank.example", "mail.google.com"]
+# Ask before any action that submits a form, on any site.
+confirm_submits = true
+```
+
+`confirm_submits` asks the page first: before a click, or Enter, ferrox runs
+`submit.js`, which says whether the target is a form's submit button (or,
+for Enter, a field in a form), and the form's address. Only then does the
+bar appear: *The model wants to click "#go" (this submits a form to
+https://example.com/search)*. `browser_type` with `submit` asks without
+looking. The check errs towards asking: Enter in any form field counts, and
+an answer the page fails to give is refused rather than run.
+
+For these, **Allow for this session** covers that tool on that site only —
+clicks on `bank.example`, not clicks everywhere. Both are off by default.
+
 ### Limiting the sites
 
 `allow_sites` and `deny_sites` limit which sites the model may use
@@ -692,7 +714,7 @@ Stated plainly so it can be reasoned about:
 | Arbitrary JS execution | `browser_execute_js` runs anything, no sandbox — but asks the user first, by default. `javascript:` URLs are refused, so navigation is not a way around that. |
 | Which tools | All 26 unless the profile's `[mcp]` `allow`/`deny` narrows them; enforced in the browser, not only hidden from the list. |
 | Which sites | All, unless `[mcp] allow_sites`/`deny_sites` narrow them; navigation to a closed site and page tools on one are refused. URLs of other sites still appear in tab lists, history and events. |
-| Confirmation | Tools named in `[mcp] confirm` (default `browser_execute_js`) wait for the user to allow them in the window, for the tab and site shown; the rest run on arrival. |
+| Confirmation | Tools named in `[mcp] confirm` (default `browser_execute_js`) wait for the user to allow them in the window, for the tab and site shown; so does changing a page on a `confirm_sites` site, and, with `confirm_submits`, any action that submits a form. The rest run on arrival. |
 | Seeing what it did | Every command that reaches the browser is in the profile's audit log — tool, arguments, outcome, time — shown in the sidebar's Activity pane. |
 | API key at rest | Sealed with DPAPI in SQLite, for the Windows user who saved it. |
 | Page text to Anthropic | Only on explicit sidebar use; the page's main content, up to ~8,000 tokens, with its title and URL. |
@@ -701,5 +723,6 @@ Stated plainly so it can be reasoned about:
 The practical guidance: **give a model its own profile.** Profile isolation is
 the only real containment boundary ferrox has, and it is a good one. A tool
 allowlist narrows what a model can do there, and the audit log shows what it
-did, `confirm` puts the user in front of the risky tools, and `allow_sites`
-keeps the model to the sites it needs.
+did, `confirm`, `confirm_sites` and `confirm_submits` put the user in front
+of the risky actions, and `allow_sites` keeps the model to the sites it
+needs.

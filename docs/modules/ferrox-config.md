@@ -96,6 +96,8 @@ dir = ""                # empty: the user's Downloads folder
 # confirm = ["browser_execute_js"]   # the default; [] asks for nothing
 # allow_sites = ["example.com"]       # unset: every site
 # deny_sites  = ["admin.example.com"]
+# confirm_sites = ["bank.example"]    # ask before changing a page there
+# confirm_submits = true              # ask before submitting any form
 ```
 
 Every field is `#[serde(default)]`, so a hand-written file may contain nothing
@@ -128,6 +130,8 @@ worst kind of configuration bug because there is no error to notice.
 | `tabs.suspend_after_minutes` | A tab out of sight this long is suspended: its page stops and most of its memory is freed until it is shown. Default 10; `0` never suspends. |
 | `history.keep_days` | Visits older than this are deleted when the profile opens. Default 90; `0` keeps everything. |
 | `mcp.allow` | The only MCP tools this profile offers. Unset means all. |
+| `mcp.confirm_sites` | Sites (each with its subdomains) where the model changing a page — click, type, select, key, script — asks the user first. Default none. |
+| `mcp.confirm_submits` | Ask before any action that submits a form, on any site. Default `false`. |
 | `mcp.confirm` | MCP tools that ask the user in the window before each use; default `["browser_execute_js"]`, written to the file only when changed, so `[]` is kept — see [llm-integration.md](../llm-integration.md#asking-the-user-first). |
 | `mcp.allow_sites` | The only sites (host names, covering subdomains) the model may navigate to or use the page on. Unset means all — see [llm-integration.md](../llm-integration.md#limiting-the-sites). |
 | `mcp.deny_sites` | Sites the model may never use, even when `allow_sites` covers them. An entry that is not a host name makes the profile offer no tools. |

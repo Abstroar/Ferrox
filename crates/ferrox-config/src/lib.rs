@@ -382,6 +382,16 @@ pub struct McpConfig {
     /// Sites the model may never use, even when `allow_sites` covers them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_sites: Vec<String>,
+    /// Sites where the user is asked before the model changes anything: a
+    /// click, typing, choosing an option, a key, a script. Each covers its
+    /// subdomains. Reading the page is not asked about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirm_sites: Vec<String>,
+    /// Ask the user before an action that submits a form, on any site: a
+    /// click on a submit button, Enter in a form's field, typing with
+    /// `submit`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_submits: bool,
 }
 
 impl Default for McpConfig {
@@ -392,6 +402,8 @@ impl Default for McpConfig {
             confirm: default_confirm(),
             allow_sites: None,
             deny_sites: Vec::new(),
+            confirm_sites: Vec::new(),
+            confirm_submits: false,
         }
     }
 }
@@ -1065,6 +1077,17 @@ mod tests {
         // Nothing set, nothing written.
         let text = toml::to_string_pretty(&ProfileConfig::new("w")).unwrap();
         assert!(!text.contains("allow") && !text.contains("deny"), "{text}");
+    }
+
+    #[test]
+    fn confirming_by_site_and_by_form_submission_is_off_unless_asked_for() {
+        let cfg = McpConfig::default();
+        assert!(cfg.confirm_sites.is_empty() && !cfg.confirm_submits);
+        assert!(!toml::to_string(&cfg).unwrap().contains("confirm_s"));
+        let on: McpConfig =
+            toml::from_str("confirm_sites = [\"bank.example\"]\nconfirm_submits = true").unwrap();
+        assert_eq!(on.confirm_sites, ["bank.example"]);
+        assert!(on.confirm_submits);
     }
 
     #[test]

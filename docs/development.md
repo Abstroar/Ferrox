@@ -20,8 +20,8 @@ cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 306 tests, all offline
-cargo test --workspace --features dev-tools   # 311, with the development tools
+cargo test --workspace             # 313 tests, all offline
+cargo test --workspace --features dev-tools   # 318, with the development tools
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -105,14 +105,14 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-306 offline tests, unevenly distributed (311 with `--features dev-tools`):
+313 offline tests, unevenly distributed (318 with `--features dev-tools`):
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 185 (+5 with `dev-tools`) | screenshots of the chrome's widgets, the chrome layout and page rectangle, the theme's colours and ranges, the development tools' element lookup, approval-bar refusal and settings, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, the full-page timeout, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-shell` | 191 (+5 with `dev-tools`) | screenshots of the chrome's widgets, the chrome layout and page rectangle, the theme's colours and ranges, the development tools' element lookup, approval-bar refusal and settings, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, capture decoding and sizing, the full-page timeout, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
 | `ferrox-api` | 40 | Command bus and its waker, event marks, event serialisation and filters |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
-| `ferrox-config` | 21 | Defaults and parsing; session save, backup fallback and legacy import against a temp dir |
+| `ferrox-config` | 22 | Defaults and parsing; session save, backup fallback and legacy import against a temp dir |
 | `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |
 | `ferrox-store` | 22 | Round trips, search, settings, schema migrations, audit log, sealing the API key with DPAPI (on Windows) |
 | `ferrox` (binary) | 6 | Command-line parsing, installed server arguments |

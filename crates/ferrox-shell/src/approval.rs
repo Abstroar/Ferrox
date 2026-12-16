@@ -13,8 +13,13 @@
 //! answering, the command is refused rather than run somewhere the user did
 //! not see. A request nobody answers within [`APPROVAL_WAIT`] is refused too.
 //!
-//! "Allow for this session" lasts until the browser closes, for that tool
-//! only, and also lets through the requests for it already waiting.
+//! Three things ask (`Reason`): a tool named in `[mcp] confirm`; changing a
+//! page on a site in `[mcp] confirm_sites`; and, with `confirm_submits`, an
+//! action that submits a form.
+//!
+//! "Allow for this session" lasts until the browser closes, for what was
+//! asked only (`Pending::key`: the tool, or the tool on that site), and also
+//! lets through the requests for it already waiting.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -32,12 +37,48 @@ pub(crate) struct Pending {
     pub(crate) cmd: BrowserCommand,
     pub(crate) reply: oneshot::Sender<BrowserResponse>,
     pub(crate) tool: &'static str,
+    /// What "Allow for this session" allows: `Reason::key`.
+    pub(crate) key: String,
     /// What it will do, in words, with its arguments.
     pub(crate) summary: String,
     /// Where: the active tab's id and site when it was asked.
     pub(crate) tab_id: String,
     pub(crate) site: String,
     pub(crate) deadline: Instant,
+}
+
+/// Why a command asks the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reason {
+    /// The tool is named in `[mcp] confirm`.
+    Tool,
+    /// It changes a page on this `confirm_sites` site.
+    Site(String),
+    /// It submits a form (`confirm_submits`): where to, when known.
+    Submit { site: String, to: Option<String> },
+}
+
+impl Reason {
+    /// What allowing it for the session covers.
+    pub(crate) fn key(&self, tool: &str) -> String {
+        match self {
+            Reason::Tool => tool.to_string(),
+            Reason::Site(site) => format!("{tool} on {site}"),
+            Reason::Submit { site, .. } => format!("{tool} submitting forms on {site}"),
+        }
+    }
+
+    /// Words added to the request's summary, saying why it asks.
+    pub(crate) fn note(&self) -> String {
+        match self {
+            Reason::Tool => String::new(),
+            Reason::Site(site) => format!(" ({site} is a site this profile asks about)"),
+            Reason::Submit { to: Some(to), .. } => {
+                format!(" (this submits a form to {})", one_line(to, 80))
+            }
+            Reason::Submit { to: None, .. } => " (this submits a form)".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,14 +91,15 @@ pub(crate) enum Decision {
 #[derive(Default)]
 pub(crate) struct Approvals {
     queue: VecDeque<Pending>,
-    /// Tools the user allowed for the rest of this session.
-    allowed: HashSet<&'static str>,
+    /// What the user allowed for the rest of this session: `Reason::key`s.
+    allowed: HashSet<String>,
 }
 
 impl Approvals {
-    /// Whether `tool` must be asked about, given the profile asks for it.
-    pub(crate) fn must_ask(&self, tool: &str) -> bool {
-        !self.allowed.contains(tool)
+    /// Whether a request with this `key` must be asked about, given the
+    /// profile asks for it.
+    pub(crate) fn must_ask(&self, key: &str) -> bool {
+        !self.allowed.contains(key)
     }
 
     pub(crate) fn ask(&mut self, pending: Pending) {
@@ -96,11 +138,11 @@ impl Approvals {
             }
             Decision::Once => vec![first],
             Decision::Session => {
-                self.allowed.insert(first.tool);
-                let tool = first.tool;
+                self.allowed.insert(first.key.clone());
+                let key = first.key.clone();
                 let (same, rest) = std::mem::take(&mut self.queue)
                     .into_iter()
-                    .partition::<Vec<_>, _>(|p| p.tool == tool);
+                    .partition::<Vec<_>, _>(|p| p.key == key);
                 self.queue = rest.into();
                 std::iter::once(first).chain(same).collect()
             }
@@ -141,12 +183,35 @@ pub(crate) fn summarise(cmd: &BrowserCommand, tool: &str) -> String {
             return format!("run JavaScript: {}", one_line(code, 160));
         }
         C::Navigate { url } => return format!("open {}", one_line(url, 160)),
-        C::Click { .. } => "click",
-        C::Type { text, .. } => {
-            return format!("type \"{}\" ({})", one_line(text, 80), args(cmd));
+        // The element as the model named it: a ref from its snapshot, or a
+        // selector.
+        C::Click { target } => return format!("click {}", element(target)),
+        C::Type {
+            target,
+            text,
+            submit,
+            ..
+        } => {
+            let and = if *submit { " and submit it" } else { "" };
+            return format!(
+                "type \"{}\" into {}{and}",
+                one_line(text, 80),
+                element(target)
+            );
         }
-        C::Select { .. } => "choose an option",
-        C::PressKey { .. } => "press a key",
+        C::Select { target, values } => {
+            return format!(
+                "choose {} in {}",
+                one_line(&values.join(", "), 80),
+                element(target)
+            );
+        }
+        C::PressKey { target, key } => {
+            return match target {
+                Some(t) => format!("press {} on {}", one_line(key, 40), element(t)),
+                None => format!("press {}", one_line(key, 40)),
+            };
+        }
         C::CloseTab { .. } => "close a tab",
         C::AddBookmark { .. } => "add a bookmark",
         C::GetPageHtml | C::GetPageText { .. } => "read the page",
@@ -164,6 +229,13 @@ pub(crate) fn summarise(cmd: &BrowserCommand, tool: &str) -> String {
         what
     } else {
         format!("{what}: {args}")
+    }
+}
+
+fn element(target: &ferrox_api::ElementTarget) -> String {
+    match target {
+        ferrox_api::ElementTarget::Ref(r) => one_line(r, 40),
+        ferrox_api::ElementTarget::Selector(s) => format!("\"{}\"", one_line(s, 60)),
     }
 }
 
@@ -195,6 +267,7 @@ mod tests {
                 cmd: BrowserCommand::GetUrl,
                 reply,
                 tool,
+                key: tool.to_string(),
                 summary: String::new(),
                 tab_id: "tab-0".into(),
                 site: "example.com".into(),
@@ -206,6 +279,29 @@ mod tests {
 
     fn later() -> Instant {
         Instant::now() + APPROVAL_WAIT
+    }
+
+    #[test]
+    fn allowing_a_tool_on_a_site_for_the_session_leaves_it_asking_elsewhere() {
+        let mut a = Approvals::default();
+        let site = Reason::Site("bank.example".into());
+        let (mut p, _rx) = pending("browser_click", Instant::now() + APPROVAL_WAIT);
+        p.key = site.key("browser_click");
+        a.ask(p);
+        assert_eq!(a.decide(Decision::Session).len(), 1);
+        assert!(!a.must_ask("browser_click on bank.example"));
+        assert!(a.must_ask("browser_click on shop.example"));
+        assert!(a.must_ask("browser_click"));
+        let submit = Reason::Submit {
+            site: "bank.example".into(),
+            to: Some("https://bank.example/pay".into()),
+        };
+        assert_eq!(
+            submit.key("browser_click"),
+            "browser_click submitting forms on bank.example"
+        );
+        assert!(submit.note().contains("https://bank.example/pay"));
+        assert_eq!(Reason::Tool.note(), "");
     }
 
     #[test]
@@ -286,6 +382,30 @@ mod tests {
         assert_eq!(
             summarise(&BrowserCommand::Reload, "browser_reload"),
             "use browser_reload"
+        );
+    }
+
+    #[test]
+    fn a_summary_names_the_element_in_words() {
+        use ferrox_api::ElementTarget;
+        let click = BrowserCommand::Click {
+            target: ElementTarget::Selector("#go".into()),
+        };
+        assert_eq!(summarise(&click, "browser_click"), "click \"#go\"");
+        let enter = BrowserCommand::PressKey {
+            target: Some(ElementTarget::Ref("e4".into())),
+            key: "Enter".into(),
+        };
+        assert_eq!(summarise(&enter, "browser_press_key"), "press Enter on e4");
+        let typed = BrowserCommand::Type {
+            target: ElementTarget::Ref("e2".into()),
+            text: "hello".into(),
+            clear: false,
+            submit: true,
+        };
+        assert_eq!(
+            summarise(&typed, "browser_type"),
+            "type \"hello\" into e2 and submit it"
         );
     }
 }

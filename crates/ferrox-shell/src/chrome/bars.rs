@@ -34,8 +34,15 @@ pub(crate) fn draw_approval_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
                         .size(16.0)
                         .color(ui.visuals().warn_fg_color),
                 );
-                ui.label(egui::RichText::new(format!("The model wants to {}", p.summary)).strong())
-                    .on_hover_text(format!("{} on {} ({})", p.tool, p.site, p.tab_id));
+                // Room for the buttons and the countdown on the right; a long
+                // request is cut, and shown whole on hover.
+                let room = (ui.available_width() - 470.0).max(160.0);
+                let ask = format!("The model wants to {}", p.summary);
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(egui::Label::new(egui::RichText::new(&ask).strong()).truncate())
+                        .on_hover_text(format!("{ask}\n\n{} on {} ({})", p.tool, p.site, p.tab_id));
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Deny").clicked() {
                         decision = Some(approval::Decision::Deny);
@@ -44,7 +51,7 @@ pub(crate) fn draw_approval_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
                         .button("Allow for this session")
                         .on_hover_text(format!(
                             "Allow {} without asking until the browser closes",
-                            p.tool
+                            p.key
                         ))
                         .clicked()
                     {

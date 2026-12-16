@@ -19,6 +19,9 @@
 pub(crate) struct SitePolicy {
     allow: Option<Vec<String>>,
     deny: Vec<String>,
+    /// Sites where changing the page asks the user first
+    /// (`[mcp] confirm_sites`).
+    confirm: Vec<String>,
 }
 
 impl SitePolicy {
@@ -38,7 +41,18 @@ impl SitePolicy {
         Ok(Self {
             allow: cfg.allow_sites.as_deref().map(read).transpose()?,
             deny: read(&cfg.deny_sites)?,
+            confirm: read(&cfg.confirm_sites)?,
         })
+    }
+
+    /// The `confirm_sites` rule covering the page at `url`, if any: the model
+    /// changing that page asks the user first.
+    pub(crate) fn asks_on(&self, url: &str) -> Option<&str> {
+        let host = url_host(url.trim())?;
+        self.confirm
+            .iter()
+            .find(|s| covers(s, &host))
+            .map(String::as_str)
     }
 
     /// Whether any rule is set.
@@ -184,6 +198,25 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_confirm_site_covers_its_subdomains_and_nothing_else() {
+        let p = SitePolicy::from_config(&ferrox_config::McpConfig {
+            confirm_sites: vec!["bank.example".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(p.asks_on("https://bank.example/pay"), Some("bank.example"));
+        assert_eq!(p.asks_on("https://www.bank.example/"), Some("bank.example"));
+        assert_eq!(p.asks_on("https://notbank.example/"), None);
+        assert_eq!(p.asks_on("about:blank"), None);
+        assert!(!p.restricts(), "asking is not restricting");
+        let bad = SitePolicy::from_config(&ferrox_config::McpConfig {
+            confirm_sites: vec!["a bank".into()],
+            ..Default::default()
+        });
+        assert!(bad.unwrap_err().contains("a bank"));
     }
 
     #[test]

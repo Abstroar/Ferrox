@@ -412,6 +412,66 @@ fn wait_timeout_message(timeout: Duration, last_seen: Option<&str>) -> String {
 /// The body of the element-capture measuring script.
 const ELEMENT_JS: &str = include_str!("element.js");
 
+/// The body of the would-it-submit-a-form check (`[mcp] confirm_submits`).
+const SUBMIT_JS: &str = include_str!("submit.js");
+
+/// Whether `cmd` needs the page asked if it submits a form: a click, or
+/// Enter. `Type` with `submit` is known to without asking.
+fn submit_check_script(cmd: &BrowserCommand) -> Option<String> {
+    let (mode, target) = match cmd {
+        BrowserCommand::Click { target } => ("click", Some(target)),
+        BrowserCommand::PressKey { target, key } if key.trim().eq_ignore_ascii_case("enter") => {
+            ("enter", target.as_ref())
+        }
+        _ => return None,
+    };
+    let mut args = serde_json::json!({ "mode": mode });
+    match target {
+        Some(ElementTarget::Ref(r)) => args["ref"] = r.as_str().into(),
+        Some(ElementTarget::Selector(sel)) => args["selector"] = sel.as_str().into(),
+        None => {}
+    }
+    Some(page_script("args", &args.to_string(), SUBMIT_JS))
+}
+
+/// What `submit.js` answered: `Some(where)` if the action submits a form
+/// (`where` its action URL, when given), `None` if not. A result that cannot
+/// be read counts as submitting, so the user is asked rather than skipped.
+fn parse_submit_check(raw: &str) -> Option<Option<String>> {
+    let v: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return Some(None),
+    };
+    match v.get("submits").and_then(serde_json::Value::as_bool) {
+        Some(false) => None,
+        Some(true) => Some(v.get("to").and_then(|t| t.as_str()).map(str::to_owned)),
+        None => Some(None),
+    }
+}
+
+/// Whether `cmd` changes the page: what `[mcp] confirm_sites` asks about.
+/// Reading, scrolling and screenshots do not.
+fn changes_page(cmd: &BrowserCommand) -> bool {
+    matches!(
+        cmd,
+        BrowserCommand::Click { .. }
+            | BrowserCommand::Type { .. }
+            | BrowserCommand::Select { .. }
+            | BrowserCommand::PressKey { .. }
+            | BrowserCommand::ExecuteJs { .. }
+    )
+}
+
+/// A command held while `submit.js` says whether it submits a form.
+struct SubmitCheck {
+    cmd: BrowserCommand,
+    reply: oneshot::Sender<BrowserResponse>,
+    tool: &'static str,
+    /// The tab it was asked in: the answer is for that page only.
+    tab_id: String,
+    issued: Instant,
+}
+
 /// Measure, paint and capture, together. Each is quick; this only catches a
 /// callback that never comes.
 const ELEMENT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1903,6 +1963,11 @@ struct BrowserState {
     /// `PendingMap`: a full-page capture is several round trips rather than
     /// one, and only ever one at a time, so it is a single job with a stage
     /// rather than a table of requests.
+    /// Commands waiting on `submit.js` (`[mcp] confirm_submits`), by id.
+    submit_checks: std::collections::HashMap<u64, SubmitCheck>,
+    next_submit_check: u64,
+    submit_tx: mpsc::UnboundedSender<(u64, String)>,
+    submit_rx: mpsc::UnboundedReceiver<(u64, String)>,
     full_page_tx: mpsc::UnboundedSender<(u64, FullPageEvent)>,
     full_page_rx: mpsc::UnboundedReceiver<(u64, FullPageEvent)>,
     full_page: Option<FullPageJob>,
@@ -1980,6 +2045,7 @@ impl BrowserState {
         let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
         let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
+        let (submit_tx, submit_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (wait_tx, wait_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (element_tx, element_rx) = mpsc::unbounded_channel::<(u64, ElementShotEvent)>();
         let initial_tab = TabState::new(view, event_rx, "tab-0".to_string());
@@ -2032,6 +2098,10 @@ impl BrowserState {
             mcp_capture_tx: mcp_cap_tx,
             mcp_capture_rx: mcp_cap_rx,
             mcp_pending_capture: PendingCaptureMap::default(),
+            submit_checks: std::collections::HashMap::new(),
+            next_submit_check: 0,
+            submit_tx,
+            submit_rx,
             full_page_tx,
             full_page_rx,
             full_page: None,
@@ -2404,6 +2474,7 @@ impl BrowserState {
         !self.mcp_pending_js.is_empty()
             || !self.mcp_pending_capture.is_empty()
             || self.full_page.is_some()
+            || !self.submit_checks.is_empty()
             || !self.element_shots.is_empty()
             || !self.waits.is_empty()
             || self.approvals.front().is_some()
@@ -2482,6 +2553,7 @@ impl BrowserState {
         }
         self.events.poll(Instant::now());
         changed |= self.poll_approvals();
+        self.poll_submit_checks();
         self.suspend_hidden_tabs(Instant::now());
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
@@ -2853,19 +2925,140 @@ impl BrowserState {
             let _ = tx.send(BrowserResponse::Error(why));
         } else if let Err(why) = self.check_sites(&cmd) {
             let _ = tx.send(BrowserResponse::Error(why));
-        } else if self.tool_policy.confirms(tool) && self.approvals.must_ask(tool) {
-            self.ask_approval(cmd, tx, tool);
+        } else if let Some(reason) = self.must_confirm(&cmd, tool) {
+            self.ask_approval(cmd, tx, tool, reason);
+        } else if let Some(js) = self.submit_check_needed(&cmd) {
+            self.check_submit(cmd, tx, tool, &js);
         } else {
-            let step = marks_tab(&cmd).then(|| step_words(&cmd));
-            self.dispatch_command(cmd, tx);
-            // After, so a new tab is the one marked.
-            if let Some(step) = step {
-                let tab = self.tab_mut();
-                tab.model_at = Some(Instant::now());
-                tab.model_step = step;
-            }
+            self.run_marked(cmd, tx);
         }
         self.audit.poll(self.store.as_ref(), &mut self.storage);
+    }
+
+    /// Run a command the model sent, and mark the tab it worked in.
+    fn run_marked(&mut self, cmd: BrowserCommand, tx: oneshot::Sender<BrowserResponse>) {
+        let step = marks_tab(&cmd).then(|| step_words(&cmd));
+        self.dispatch_command(cmd, tx);
+        // After, so a new tab is the one marked.
+        if let Some(step) = step {
+            let tab = self.tab_mut();
+            tab.model_at = Some(Instant::now());
+            tab.model_step = step;
+        }
+    }
+
+    /// Why `cmd` must ask the user before it runs, if it must: its tool is
+    /// in `[mcp] confirm`, it changes a page on a `confirm_sites` site, or it
+    /// types and submits with `confirm_submits` on. Anything allowed for the
+    /// session is not asked again.
+    fn must_confirm(&self, cmd: &BrowserCommand, tool: &str) -> Option<approval::Reason> {
+        let url = self.tab().live_url();
+        let reasons = [
+            self.tool_policy
+                .confirms(tool)
+                .then_some(approval::Reason::Tool),
+            changes_page(cmd)
+                .then(|| self.tool_policy.sites.asks_on(&url))
+                .flatten()
+                .map(|site| approval::Reason::Site(site.to_string())),
+            (self.tool_policy.confirm_submits
+                && matches!(cmd, BrowserCommand::Type { submit: true, .. }))
+            .then(|| approval::Reason::Submit {
+                site: sites::url_host(&url).unwrap_or(url.clone()),
+                to: None,
+            }),
+        ];
+        reasons
+            .into_iter()
+            .flatten()
+            .find(|r| self.approvals.must_ask(&r.key(tool)))
+    }
+
+    /// The `submit.js` check `cmd` needs before it runs, if any.
+    fn submit_check_needed(&self, cmd: &BrowserCommand) -> Option<String> {
+        if !self.tool_policy.confirm_submits || self.tab().internal.is_some() {
+            return None;
+        }
+        submit_check_script(cmd)
+    }
+
+    /// Ask the page whether `cmd` submits a form, and hold it until it says.
+    fn check_submit(
+        &mut self,
+        cmd: BrowserCommand,
+        tx: oneshot::Sender<BrowserResponse>,
+        tool: &'static str,
+        js: &str,
+    ) {
+        let id = self.next_submit_check;
+        self.next_submit_check += 1;
+        let result_tx = self.submit_tx.clone();
+        let sent = self.tab().view.run_script_with_result(
+            js,
+            Box::new(move |raw| {
+                let _ = result_tx.send((id, raw));
+            }),
+        );
+        if let Err(e) = sent {
+            let _ = tx.send(BrowserResponse::Error(e));
+            return;
+        }
+        self.submit_checks.insert(
+            id,
+            SubmitCheck {
+                cmd,
+                reply: tx,
+                tool,
+                tab_id: self.tab().tab_id.clone(),
+                issued: Instant::now(),
+            },
+        );
+    }
+
+    /// Settle the submit checks the page has answered: ask the user about an
+    /// action that submits a form, run the rest. One the page never answers
+    /// is refused.
+    fn poll_submit_checks(&mut self) {
+        while let Ok((id, raw)) = self.submit_rx.try_recv() {
+            let Some(check) = self.submit_checks.remove(&id) else {
+                continue;
+            };
+            if self.tab().tab_id != check.tab_id {
+                let _ = check.reply.send(BrowserResponse::Error(
+                    "the active tab changed before the action ran; try again".to_string(),
+                ));
+                continue;
+            }
+            match parse_submit_check(&raw) {
+                Some(to) => {
+                    let url = self.tab().live_url();
+                    let reason = approval::Reason::Submit {
+                        site: sites::url_host(&url).unwrap_or(url),
+                        to,
+                    };
+                    if self.approvals.must_ask(&reason.key(check.tool)) {
+                        self.ask_approval(check.cmd, check.reply, check.tool, reason);
+                    } else {
+                        self.run_marked(check.cmd, check.reply);
+                    }
+                }
+                None => self.run_marked(check.cmd, check.reply),
+            }
+        }
+        let lost: Vec<u64> = self
+            .submit_checks
+            .iter()
+            .filter(|(_, c)| c.issued.elapsed() >= JS_CALLBACK_TIMEOUT)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lost {
+            if let Some(check) = self.submit_checks.remove(&id) {
+                let _ = check.reply.send(BrowserResponse::Error(
+                    "the page did not say whether this submits a form, so it was not run"
+                        .to_string(),
+                ));
+            }
+        }
     }
 
     /// Whether the profile's site rules let the model run `cmd`: where a
@@ -2907,12 +3100,14 @@ impl BrowserState {
         cmd: BrowserCommand,
         tx: oneshot::Sender<BrowserResponse>,
         tool: &'static str,
+        reason: approval::Reason,
     ) {
         let url = self.tab().live_url();
         let site = page_origin(&url).unwrap_or(url);
         let showing = self.approvals.front().is_some();
         self.approvals.ask(approval::Pending {
-            summary: approval::summarise(&cmd, tool),
+            summary: approval::summarise(&cmd, tool) + &reason.note(),
+            key: reason.key(tool),
             cmd,
             reply: tx,
             tool,
@@ -4424,6 +4619,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_click_or_enter_is_checked_for_a_form_submission() {
+        let click = BrowserCommand::Click {
+            target: ElementTarget::Ref("e3".into()),
+        };
+        let js = submit_check_script(&click).unwrap();
+        assert!(js.contains(r#""mode":"click""#) && js.contains(r#""ref":"e3""#));
+        let enter = BrowserCommand::PressKey {
+            target: None,
+            key: "Enter".into(),
+        };
+        assert!(submit_check_script(&enter)
+            .unwrap()
+            .contains(r#""mode":"enter""#));
+        let tab = BrowserCommand::PressKey {
+            target: None,
+            key: "Tab".into(),
+        };
+        assert!(submit_check_script(&tab).is_none());
+        assert!(submit_check_script(&BrowserCommand::GetUrl).is_none());
+    }
+
+    #[test]
+    fn a_submit_check_that_cannot_be_read_asks_rather_than_skips() {
+        assert_eq!(parse_submit_check(r#"{"submits":false}"#), None);
+        assert_eq!(
+            parse_submit_check(r#"{"submits":true,"to":"https://a.example/pay"}"#),
+            Some(Some("https://a.example/pay".into()))
+        );
+        assert_eq!(parse_submit_check("null"), Some(None));
+        assert_eq!(parse_submit_check("not json"), Some(None));
+    }
+
+    #[test]
+    fn reading_and_scrolling_do_not_change_the_page() {
+        assert!(changes_page(&BrowserCommand::Click {
+            target: ElementTarget::Ref("e1".into())
+        }));
+        assert!(changes_page(&BrowserCommand::ExecuteJs {
+            code: "1".into()
+        }));
+        assert!(!changes_page(&BrowserCommand::GetPageHtml));
+        assert!(!changes_page(&BrowserCommand::GetUrl));
+    }
+
+    #[test]
     fn a_permission_request_names_its_site_and_what_it_wants() {
         assert_eq!(
             permission_site("https://a.example:8080/x?y"),
@@ -4884,6 +5124,7 @@ mod tests {
             ("wait.js", WAIT_JS),
             ("element.js", ELEMENT_JS),
             ("content.js", CONTENT_JS),
+            ("submit.js", SUBMIT_JS),
         ] {
             let lines = code_lines(src);
             assert!(
@@ -4901,6 +5142,7 @@ mod tests {
             ("wait.js", WAIT_JS),
             ("element.js", ELEMENT_JS),
             ("content.js", CONTENT_JS),
+            ("submit.js", SUBMIT_JS),
         ] {
             let last = code_lines(src).last().copied().unwrap_or_default();
             assert!(

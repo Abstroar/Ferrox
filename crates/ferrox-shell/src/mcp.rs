@@ -34,8 +34,10 @@ pub(crate) struct ToolPolicy {
     allowed: Vec<String>,
     /// Tools the user is asked about before each use.
     confirm: Vec<String>,
-    /// Which sites the model may use.
+    /// Which sites the model may use, and on which it asks first.
     pub(crate) sites: crate::sites::SitePolicy,
+    /// Ask before an action that submits a form (`[mcp] confirm_submits`).
+    pub(crate) confirm_submits: bool,
     /// What is wrong with the settings, if anything. Then nothing is allowed.
     pub(crate) error: Option<String>,
 }
@@ -58,6 +60,7 @@ impl ToolPolicy {
                 allowed: Vec::new(),
                 confirm: Vec::new(),
                 sites: Default::default(),
+                confirm_submits: false,
                 error: Some(format!(
                     "config.toml [mcp] names unknown tools ({}), so no MCP tools are \
                      offered until it is fixed",
@@ -77,6 +80,7 @@ impl ToolPolicy {
                     allowed: Vec::new(),
                     confirm: Vec::new(),
                     sites: Default::default(),
+                    confirm_submits: false,
                     error: Some(format!(
                         "{e}, so no MCP tools are offered until it is fixed"
                     )),
@@ -87,6 +91,7 @@ impl ToolPolicy {
             allowed,
             confirm: cfg.confirm.clone(),
             sites,
+            confirm_submits: cfg.confirm_submits,
             error: None,
         }
     }

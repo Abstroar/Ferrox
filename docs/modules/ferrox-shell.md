@@ -25,7 +25,7 @@ That is the entire public API. It returns when the window closes.
 - Hosts the MCP server thread and applies its commands (`mcp.rs`)
 - Records every MCP command in the profile's audit log and shows it (`audit.rs`)
 - Keeps a numbered log of tab, load and download events for `browser_events` (`events.rs`)
-- Holds the tools `[mcp] confirm` names until the user allows them (`approval.rs`)
+- Holds what `[mcp] confirm`, `confirm_sites` and `confirm_submits` ask about until the user allows it (`approval.rs`)
 - Keeps the model to the sites `[mcp] allow_sites`/`deny_sites` allow (`sites.rs`)
 - With the `dev-tools` feature, offers MCP tools that see and drive the chrome
   itself (`devtools.rs`)
@@ -361,9 +361,16 @@ JS-injection completion path.
 
 `dispatch_audited` checks the tool policy, then the site rules
 (`check_sites`, which reads `ToolPolicy::sites`: a navigation by its target, a
-page tool by the active tab's `live_url`), then `ToolPolicy::confirms`: a tool
-the profile asks about, and that was not allowed for the session, goes to
-`ask_approval` instead of `dispatch_command`. `approval::Approvals` queues it
+page tool by the active tab's `live_url`), then `must_confirm`, which finds the first `approval::Reason` to ask: a tool
+in `[mcp] confirm`; a command that `changes_page` on a `confirm_sites` site
+(`SitePolicy::asks_on`); or `browser_type` with `submit` under
+`confirm_submits`. Anything not yet allowed for the session (`Reason::key`:
+the tool, or the tool on that site) goes to `ask_approval` instead of
+`dispatch_command`. Under `confirm_submits`, a click or Enter that passed is
+held first in `submit_checks` while `submit.js` asks the page whether it
+submits a form; `poll_submit_checks` then asks the user or runs it
+(`run_marked`), and refuses it if the page does not answer within
+`JS_CALLBACK_TIMEOUT` or the active tab changed. `approval::Approvals` queues it
 with a summary, the active tab's id and site, and a 60 s deadline. While the
 queue is non-empty, `draw_approval_bar` shows its oldest entry and
 the page loses the approval bar's height, so the pages are resized to make room.
@@ -542,6 +549,7 @@ script, one callback, one `PendingMap` entry.
 | `src/action.js` | `ACTION_JS` | The click/hover body — see [Element actions](#element-actions) |
 | `src/wait.js` | `WAIT_JS` | The `browser_wait_for` probe — see [Waiting](#waiting) |
 | `src/element.js` | `ELEMENT_JS` | Element capture's measuring step |
+| `src/submit.js` | `SUBMIT_JS` | Whether a click or Enter would submit a form (`[mcp] confirm_submits`) — see [Approvals](#approvals) |
 | `src/content.js` | `CONTENT_JS` | Readable page text, whole page or main content, for `browser_get_page_text` (`JsTransformer::Content`) and the AI sidebar — see [llm-integration.md](../llm-integration.md#page-text) |
 
 Each tool file is a function *body*. `page_script(param, arg, body)` wraps
