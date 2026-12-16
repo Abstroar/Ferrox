@@ -112,7 +112,8 @@ impl TextScope {
 /// caller cannot raise - see `ferrox-shell`'s `capture::fit`.
 ///
 /// `full_page` is the one field that makes a capture *more* expensive to
-/// produce - it resizes the live WebView - but not more expensive to look at:
+/// produce - it renders the document beyond the viewport - but not more
+/// expensive to look at:
 /// the same pixel budget applies afterwards, which is why a tall page comes
 /// back scaled well down. See [`CaptureScope`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1399,7 +1400,7 @@ mod tests {
         assert_eq!(o.max_width, None);
         assert!(
             !o.full_page,
-            "full_page has to be opt-in: it resizes the live WebView"
+            "full_page has to be opt-in: it is slower to produce"
         );
     }
 

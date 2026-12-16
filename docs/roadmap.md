@@ -39,8 +39,14 @@ would buy:
   through `wake_loop`. Idle wake-ups 63 → 14.5 a second. Cost seen: a
   viewport screenshot after idle took about 25 ms longer (333 against 308
   ms, three alternating runs each); navigate unchanged.
-- **Full-page screenshots without resizing the page.** `Page.captureScreenshot`
-  with `captureBeyondViewport` could replace the resize-and-wait state machine.
+- ~~**Full-page screenshots without resizing the page.**~~ **Done**
+  (2026-12-16), and it was a bug fix: the resize method came back black
+  below the first screenful (since viewport captures switched to
+  `fromSurface: false`), and stretched `100vh` sections to the whole
+  document. Now one `captureBeyondViewport` call; 1–2 s on a long page,
+  0.25 s for a page that fits. Chromium leaves the page without its
+  scrollbar after such a capture and ignores the DevTools calls to undo it;
+  a one-pixel resize of the view and back restores it.
 - **Repaint only what changed on screen.** The renderer knows its dirty
   tiles; presenting only those (`present_with_damage`) saves copying the rest.
 

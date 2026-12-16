@@ -130,6 +130,9 @@ pub(crate) trait PageView {
     fn focus(&self);
     /// Capture the viewport as PNG. `done` is called exactly once.
     fn capture_png(&self, done: CaptureDone);
+    /// Capture the top `width` × `height` CSS pixels of the document, beyond
+    /// the viewport, as PNG. `done` is called exactly once.
+    fn capture_page_png(&self, width: u32, height: u32, done: CaptureDone);
     /// Ask the engine to suspend a hidden page: its scripts stop and most of
     /// its memory is freed. The engine may refuse (a page playing sound, for
     /// one); nothing changes then.
@@ -784,7 +787,11 @@ impl PageView for WebView2View {
     }
 
     fn capture_png(&self, done: CaptureDone) {
-        crate::capture::capture_png(&self.webview, done);
+        crate::capture::capture_png(&self.webview, None, done);
+    }
+
+    fn capture_page_png(&self, width: u32, height: u32, done: CaptureDone) {
+        crate::capture::capture_png(&self.webview, Some((width, height)), done);
     }
 }
 

@@ -644,10 +644,10 @@ fn browser_catalogue() -> Value {
                                     down hard to stay affordable and small text \
                                     will not survive. To read what is further \
                                     down, use browser_get_page_text, or scroll \
-                                    and take an ordinary screenshot. Briefly \
-                                    resizes the real page, so it is slower and \
-                                    visible to the user; only one can run at a \
-                                    time. Very long documents are captured from \
+                                    and take an ordinary screenshot. Slower \
+                                    than a viewport shot (one to two seconds on \
+                                    a long page); only one can run at a time. \
+                                    Very long documents are captured from \
                                     the top and the reply says how much was left \
                                     off. Not with ref or selector."
                 },

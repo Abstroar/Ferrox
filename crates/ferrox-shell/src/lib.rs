@@ -657,63 +657,29 @@ impl PendingCaptureMap {
 
 // -- Full-page capture --------------------------------------------------------
 //
-// A capture photographs the viewport, so a full-page capture is made by
-// briefly *making the viewport the page*: resize the WebView to the document
-// height, capture, put it back. Unlike everything above it, that is not one
-// request and one callback - it is measure, resize, wait, capture, restore, with
-// two WebView2 round trips and a wait in the middle that no callback announces.
-// Hence a small state machine driven from `poll()` rather than a `PendingMap`.
-//
-// Why resize rather than scroll-and-stitch: see `docs/_internal/decisions.md`.
+// A full-page capture measures the document with a script, then captures
+// that region beyond the viewport in one DevTools call. Two callbacks, so a
+// small job advanced from `poll()` rather than a `PendingMap`. Nothing is
+// resized: an earlier version stretched the WebView to the document and came
+// back black below the first screenful (see `capture::capture_png`).
 
-/// Everything, request to answer. A page that never settles still has to give
-/// its WebView back, so this is a backstop on the whole job, not on one stage.
+/// Everything, request to answer: a backstop for a callback that never comes.
 const FULL_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long to wait for the page to confirm it re-laid-out at the new height
-/// before capturing anyway. A stale picture beats no picture.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Gap between settle probes. `poll()` runs flat out under `ControlFlow::Poll`,
-/// so without this the page would be handed thousands of scripts a second.
-const PROBE_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Breathing room between the page reporting the new height and the capture.
-/// `innerHeight` says the resize reached layout; it does not say the compositor
-/// has drawn the newly exposed part of the page yet.
+/// Breathing room after an element capture scrolls its element into view:
+/// the compositor has not drawn the newly exposed part of the page yet.
 const PAINT_GRACE: Duration = Duration::from_millis(150);
 
-/// Tolerance when comparing the page's reported viewport height against what the
-/// WebView was set to. Scrollbars and sub-pixel DPI rounding lose a pixel or
-/// two, and waiting for an exact match would time out on every page.
-const SETTLE_SLACK: u32 = 4;
-
-/// Document height and current scroll offset, in one round trip.
+/// The document's height and width, in one round trip.
 ///
 /// `documentElement` and `body` disagree depending on the page's doctype and
-/// CSS, so both are asked and the larger believed. The scroll offset is read
-/// here because the capture is about to destroy it - see
-/// [`FullPageJob::scroll_y`].
+/// CSS, so both heights are asked and the larger believed. The width is the
+/// layout viewport's, without its scrollbar: what the page lays out into.
 const MEASURE_JS: &str = "(function(){var d=document.documentElement,b=document.body;\
-return [Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0),window.scrollY||0];})()";
+return [Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0),d?d.clientWidth:window.innerWidth];})()";
 
-/// The page's own view of how tall its viewport is - which is what the WebView
-/// resize is trying to change, so it is the signal that the resize arrived -
-/// and how tall the document is *now*, which is not necessarily what
-/// `MEASURE_JS` said: see [`after_settle`].
-const PROBE_JS: &str = "(function(){var d=document.documentElement,b=document.body;\
-return [window.innerHeight,Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0)];})()";
-
-/// How many times a capture will chase a document that grows when the WebView
-/// does. Layouts sized in `vh` converge geometrically - a `25vh` margin closes
-/// three quarters of the remaining gap each round - so a handful of rounds
-/// reaches the settle slack; one built on `100vh` plus content never converges
-/// at all, and has to be stopped by something.
-const MAX_REGROWS: u32 = 4;
-
-/// A full-page capture in progress. At most one at a time: it resizes a real
-/// WebView, and two jobs racing to resize and restore the same one would leave
-/// the page whatever size the loser finished with.
+/// A full-page capture in progress. One at a time, which keeps the event
+/// plumbing simple; a second is refused and can ask again.
 struct FullPageJob {
     id: u64,
     /// Which tab, by id rather than index - a tab closed mid-capture must be
@@ -724,129 +690,32 @@ struct FullPageJob {
     /// What the finished image will claim to cover. Provisional until the
     /// measurement comes back and `capture::full_page_target` rules on it.
     scope: CaptureScope,
-    /// Where the page was scrolled to when the capture was asked for.
-    ///
-    /// The capture scrolls to the top - otherwise a truncated capture of a long
-    /// document would show the middle while its caption says "the top" - and a
-    /// model that had scrolled somewhere deliberately should not find itself
-    /// back at the top afterwards for having taken a photograph.
-    scroll_y: u32,
-    /// Resizes made after the first, because the document grew with the
-    /// viewport. Bounded by [`MAX_REGROWS`].
-    regrows: u32,
     stage: FullPageStage,
+    /// Whether the capture reaches beyond the viewport, which needs the
+    /// scrollbar put back afterwards. A page that fits is captured as the
+    /// viewport: the same picture, faster.
+    beyond: bool,
     issued_at: Instant,
 }
 
 enum FullPageStage {
     /// Waiting on `MEASURE_JS`.
     Measuring,
-    /// The WebView has been resized; asking the page whether it noticed yet.
-    Settling {
-        target_h: u32,
-        probe_inflight: bool,
-        next_probe: Instant,
-        deadline: Instant,
-    },
-    /// The page reported the new height. Letting it paint before capturing.
-    Painting { until: Instant },
     /// The capture is running.
     Capturing,
 }
 
 /// Stage results, delivered from WebView2 callbacks on the main thread. Tagged
-/// with the job id they belong to, so a probe that answers after its job ended
-/// is discarded instead of advancing whatever job came next.
+/// with the job id they belong to, so an answer that arrives after its job
+/// ended is discarded instead of advancing whatever job came next.
 enum FullPageEvent {
     Measured(String),
-    Probed(String),
     Captured(Result<Vec<u8>, String>),
 }
 
-/// What `poll()` should do with a job, given only where it is and what time it
-/// is. Pulled out of `poll()` so the timing rules can be tested without a
-/// WebView, which is the half of this machine most likely to be wrong.
-#[derive(Debug, PartialEq, Eq)]
-enum FullPageAction {
-    /// Still waiting on a callback or on the clock.
-    Wait,
-    /// Ask the page whether the resize has landed.
-    Probe,
-    /// Take the picture.
-    Capture,
-    /// Out of time - restore the WebView and answer with a failure.
-    GiveUp,
-}
-
-fn next_full_page_action(job: &FullPageJob, now: Instant) -> FullPageAction {
-    if now.duration_since(job.issued_at) >= FULL_PAGE_TIMEOUT {
-        return FullPageAction::GiveUp;
-    }
-    match &job.stage {
-        // Both are waiting on a WebView2 callback, which arrives on its own.
-        FullPageStage::Measuring | FullPageStage::Capturing => FullPageAction::Wait,
-
-        FullPageStage::Settling {
-            probe_inflight,
-            next_probe,
-            deadline,
-            ..
-        } => {
-            if now >= *deadline {
-                // The page never acknowledged the resize. Capturing anyway is
-                // the better failure: at worst the image is the old size, and
-                // `describe()` reports its real pixels rather than the request.
-                FullPageAction::Capture
-            } else if !*probe_inflight && now >= *next_probe {
-                FullPageAction::Probe
-            } else {
-                FullPageAction::Wait
-            }
-        }
-
-        FullPageStage::Painting { until } => {
-            if now >= *until {
-                FullPageAction::Capture
-            } else {
-                FullPageAction::Wait
-            }
-        }
-    }
-}
-
-/// Whether the page's reported viewport height means the resize reached it.
-fn resize_reached_the_page(reported: Option<u32>, target_h: u32) -> bool {
-    reported.is_some_and(|h| h + SETTLE_SLACK >= target_h)
-}
-
-/// What to do once the page confirms it is `target_h` tall.
-#[derive(Debug, PartialEq, Eq)]
-enum AfterSettle {
-    /// The document fits the WebView. Take the picture.
-    Capture,
-    /// The document grew when the WebView did. Resize to its new height.
-    Regrow,
-    /// It still does not fit and there is no more room or patience to make it:
-    /// take the picture, but do not let the caption call it the full page.
-    CaptureTruncated,
-}
-
-/// Decide whether the document still fits once the page has re-laid-out.
-///
-/// It may not. The height `MEASURE_JS` read was the document's height *at the
-/// old viewport*, and anything sized in `vh` - a hero section, a `15vh` top
-/// margin - grows when the viewport does. Stretching the WebView to the measured
-/// height makes the document taller than the measurement, so a capture at that
-/// height silently loses the bottom while its caption says "the full page".
-/// That was found end to end on example.com, whose margins are in `vh`.
-fn after_settle(document_h: u32, target_h: u32, regrows: u32) -> AfterSettle {
-    if document_h <= target_h + SETTLE_SLACK {
-        AfterSettle::Capture
-    } else if target_h < capture::MAX_FULL_PAGE_HEIGHT && regrows < MAX_REGROWS {
-        AfterSettle::Regrow
-    } else {
-        AfterSettle::CaptureTruncated
-    }
+/// Whether a job has run out of time.
+fn full_page_expired(job: &FullPageJob, now: Instant) -> bool {
+    now.duration_since(job.issued_at) >= FULL_PAGE_TIMEOUT
 }
 
 /// Read a CSS-pixel length out of a JS result.
@@ -864,8 +733,7 @@ fn parse_js_length(raw: &str) -> Option<u32> {
     Some(n.ceil().min(f64::from(u32::MAX)) as u32)
 }
 
-/// Read a pair of lengths: `MEASURE_JS`'s `[height, scrollY]`, or `PROBE_JS`'s
-/// `[innerHeight, height]`.
+/// Read a pair of lengths: `MEASURE_JS`'s `[height, width]`.
 ///
 /// A page that fails to produce the pair at all - `about:blank` before a
 /// document exists, a script blocked by CSP - yields `None`, which the caller
@@ -2514,20 +2382,6 @@ impl BrowserState {
         changed
     }
 
-    /// Place a tab's page view at its usual left and top, at a given size.
-    ///
-    /// Taking the size as a parameter is what lets a full-page capture reuse
-    /// this: the capture wants the same rectangle, temporarily grown to the
-    /// document's height. Everything else uses [`Self::apply_webview_bounds`].
-    fn set_webview_bounds(&self, tab_idx: usize, width: u32, height: u32) {
-        let at = self.page_bounds(tab_idx);
-        self.tabs[tab_idx].view.set_bounds(Bounds {
-            width,
-            height,
-            ..at
-        });
-    }
-
     /// Recompute and apply bounds to one tab's WebView.
     fn apply_webview_bounds(&self, tab_idx: usize) {
         self.tabs[tab_idx]
@@ -3388,25 +3242,15 @@ impl BrowserState {
     }
 
     // -- Full-page capture ----------------------------------------------------
-    //
-    // Five stages across as many frames. Everything below runs on the main
-    // thread; the only things that leave it are two scripts and a capture, each
-    // of which comes back through `full_page_tx` tagged with the job id.
 
     /// Begin a full-page capture of the active tab.
     fn capture_full_page(&mut self, options: CaptureOptions, tx: oneshot::Sender<BrowserResponse>) {
         if self.full_page.is_some() {
-            // Refusing beats queueing. The job resizes a live WebView, so two of
-            // them interleaved would fight over the page's size, and a caller
-            // told "busy" can simply ask again.
             let _ = tx.send(BrowserResponse::Error(
-                "a full-page capture is already running - it resizes the live page, so only \
-                 one can run at a time. Try again in a moment."
-                    .to_string(),
+                "a full-page capture is already running; try again in a moment".to_string(),
             ));
             return;
         }
-
         let id = self.next_full_page_id;
         self.next_full_page_id += 1;
         self.full_page = Some(FullPageJob {
@@ -3416,199 +3260,71 @@ impl BrowserState {
             reply: tx,
             // Corrected the moment the measurement lands; never read before then.
             scope: CaptureScope::FullPage,
-            scroll_y: 0,
-            regrows: 0,
             stage: FullPageStage::Measuring,
+            beyond: false,
             issued_at: Instant::now(),
         });
-
         if let Err(e) = self.full_page_eval(MEASURE_JS, FullPageEvent::Measured) {
             self.finish_full_page(Err(e));
         }
     }
 
-    /// Advance the job: route in whatever the WebView has answered, then act on
-    /// whatever the clock now allows.
+    /// Advance the job with whatever the WebView has answered, and end it if
+    /// it has run out of time.
     fn poll_full_page(&mut self) {
         while let Ok((id, event)) = self.full_page_rx.try_recv() {
             if self.full_page.as_ref().is_some_and(|job| job.id == id) {
-                self.advance_full_page(event);
+                match event {
+                    FullPageEvent::Measured(raw) => self.capture_measured_page(&raw),
+                    FullPageEvent::Captured(res) => self.finish_full_page(res),
+                }
             } else {
-                // A probe answering after its job timed out. The job it belonged
-                // to is gone; the one that may have replaced it must not be
-                // advanced by another job's answer.
                 tracing::debug!("full-page event for finished job {id} - dropped");
             }
         }
-
-        let Some(action) = self
+        if self
             .full_page
             .as_ref()
-            .map(|j| next_full_page_action(j, Instant::now()))
-        else {
-            return;
-        };
-        match action {
-            FullPageAction::Wait => {}
-            FullPageAction::Probe => self.probe_full_page(),
-            FullPageAction::Capture => self.start_full_page_capture(),
-            FullPageAction::GiveUp => self.finish_full_page(Err(
-                "the page did not finish rendering in time for a full-page capture".to_string(),
-            )),
+            .is_some_and(|j| full_page_expired(j, Instant::now()))
+        {
+            self.finish_full_page(Err(
+                "the page did not answer in time for a full-page capture".to_string(),
+            ));
         }
     }
 
-    fn advance_full_page(&mut self, event: FullPageEvent) {
-        match event {
-            FullPageEvent::Measured(raw) => self.resize_for_full_page(raw),
-            FullPageEvent::Probed(raw) => self.record_settle_probe(raw),
-            FullPageEvent::Captured(res) => self.finish_full_page(res),
-        }
-    }
-
-    /// The measurement came back: decide how tall to make the WebView, and make
-    /// it that tall.
-    fn resize_for_full_page(&mut self, raw: String) {
-        let Some((document_h, scroll_y)) = parse_length_pair(&raw) else {
+    /// The measurement came back: capture that much of the document.
+    fn capture_measured_page(&mut self, raw: &str) {
+        let Some((document_h, width)) = parse_length_pair(raw) else {
             return self.finish_full_page(Err(format!(
-                "could not measure the page height - the page answered {raw}"
+                "could not measure the page - the page answered {raw}"
             )));
         };
-        if let Some(job) = self.full_page.as_mut() {
-            job.scroll_y = scroll_y;
-        }
-        self.resize_to_document(document_h);
-    }
-
-    /// Make the WebView tall enough for a `document_h` document, within the
-    /// cap, and start waiting for the page to notice. Run once per measurement,
-    /// and again for each regrow.
-    fn resize_to_document(&mut self, document_h: u32) {
         let Some(idx) = self.full_page_tab() else {
             return self.finish_full_page(Err("the tab was closed mid-capture".to_string()));
         };
-
-        let Bounds {
-            width: w,
-            height: viewport_h,
-            ..
-        } = self.page_bounds(idx);
-        let (target_h, scope) = capture::full_page_target(document_h, viewport_h);
-
-        if let Some(job) = self.full_page.as_mut() {
-            job.scope = scope;
-        }
-
-        // A page that already fits needs no resize, so it skips straight to the
-        // capture - no visible reflow, and none of the settle round trips.
-        if target_h == viewport_h {
-            return self.start_full_page_capture();
-        }
-
-        tracing::debug!("full-page: document {document_h} px, capturing at {target_h} px");
-        self.set_webview_bounds(idx, w, target_h);
-
-        // To the top, so a truncated capture really is of the top. Harmless when
-        // the whole document fits, since then there is nowhere to scroll.
-        self.tabs[idx].view.run_script("window.scrollTo(0, 0)");
-
-        let now = Instant::now();
-        if let Some(job) = self.full_page.as_mut() {
-            job.stage = FullPageStage::Settling {
-                target_h,
-                probe_inflight: false,
-                next_probe: now,
-                deadline: now + SETTLE_TIMEOUT,
-            };
-        }
-    }
-
-    /// Ask the page whether the resize has reached it yet.
-    fn probe_full_page(&mut self) {
-        if let Some(FullPageStage::Settling { probe_inflight, .. }) =
-            self.full_page.as_mut().map(|j| &mut j.stage)
-        {
-            // Set before the script is issued: a probe that answers instantly
-            // must find the flag already true, or it would clear a flag that was
-            // never set and let `poll()` issue a second probe.
-            *probe_inflight = true;
-        }
-        if let Err(e) = self.full_page_eval(PROBE_JS, FullPageEvent::Probed) {
-            self.finish_full_page(Err(e));
-        }
-    }
-
-    /// A probe answered. Either the page has caught up, or it gets asked again.
-    fn record_settle_probe(&mut self, raw: String) {
-        let probe = parse_length_pair(&raw);
+        let viewport = self.page_bounds(idx);
+        let (height, scope) = capture::full_page_target(document_h, viewport.height);
+        let width = if width == 0 { viewport.width } else { width };
         let Some(job) = self.full_page.as_mut() else {
             return;
         };
-
-        // The job moved on - a deadline fired between the probe going out and
-        // coming back. Its answer is stale either way.
-        let FullPageStage::Settling {
-            target_h,
-            probe_inflight,
-            next_probe,
-            ..
-        } = &mut job.stage
-        else {
-            return;
-        };
-        *probe_inflight = false;
-        let target_h = *target_h;
-
-        let Some((reported, document_h)) =
-            probe.filter(|&(inner, _)| resize_reached_the_page(Some(inner), target_h))
-        else {
-            *next_probe = Instant::now() + PROBE_INTERVAL;
-            return;
-        };
-
-        tracing::debug!(
-            "full-page: page confirmed the resize ({reported} px, document {document_h} px) after {:?}",
-            job.issued_at.elapsed(),
-        );
-        match after_settle(document_h, target_h, job.regrows) {
-            AfterSettle::Capture => {}
-            AfterSettle::Regrow => {
-                job.regrows += 1;
-                return self.resize_to_document(document_h);
-            }
-            AfterSettle::CaptureTruncated => {
-                job.scope = CaptureScope::FullPageTruncated {
-                    document_height: document_h,
-                };
-            }
-        }
-        job.stage = FullPageStage::Painting {
-            until: Instant::now() + PAINT_GRACE,
-        };
-    }
-
-    fn start_full_page_capture(&mut self) {
-        let Some((id, tab_id)) = self.full_page.as_mut().map(|job| {
-            job.stage = FullPageStage::Capturing;
-            (job.id, job.tab_id.clone())
-        }) else {
-            return;
-        };
-        let Some(idx) = self.tab_index(&tab_id) else {
-            return self.finish_full_page(Err("the tab was closed mid-capture".to_string()));
-        };
-
-        let tx = self.full_page_tx.clone();
-        self.tabs[idx].view.capture_png(Box::new(move |result| {
+        job.scope = scope;
+        job.stage = FullPageStage::Capturing;
+        job.beyond = document_h > viewport.height;
+        let (id, tx) = (job.id, self.full_page_tx.clone());
+        let done: engine::CaptureDone = Box::new(move |result| {
             let _ = tx.send((id, FullPageEvent::Captured(result)));
-        }));
+        });
+        tracing::debug!("full-page: document {document_h} px, capturing {width}×{height}");
+        if job.beyond {
+            self.tabs[idx].view.capture_page_png(width, height, done);
+        } else {
+            self.tabs[idx].view.capture_png(done);
+        }
     }
 
-    /// End the job however it ended: put the page back, then answer.
-    ///
-    /// Every exit runs through here, including the failures, because the WebView
-    /// is left at the document's height until it does - a job that errored out
-    /// without restoring would leave the browser visibly broken.
+    /// End the job however it ended, and answer.
     fn finish_full_page(&mut self, result: Result<Vec<u8>, String>) {
         let Some(job) = self.full_page.take() else {
             return;
@@ -3618,22 +3334,18 @@ impl BrowserState {
             job.id,
             job.issued_at.elapsed()
         );
-
-        if let Some(idx) = self.tab_index(&job.tab_id) {
-            // Recomputed rather than remembered: the window can be resized or
-            // the sidebar toggled while the capture is in flight, and putting a
-            // stale rectangle back would leave the page the wrong size until
-            // something else happened to resize it.
-            self.apply_webview_bounds(idx);
-            // Unconditionally, including back to zero. Shrinking the WebView
-            // makes the page re-anchor its scroll to whatever was mid-view, so a
-            // capture that started at the top ends up halfway down the document
-            // unless it is put back explicitly.
-            self.tabs[idx]
-                .view
-                .run_script(&format!("window.scrollTo(0, {})", job.scroll_y));
+        // The capture leaves the page without its scrollbar (see
+        // `capture::capture_png`); a pixel's resize and back restores it.
+        if job.beyond {
+            if let Some(idx) = self.tab_index(&job.tab_id) {
+                let b = self.page_bounds(idx);
+                self.tabs[idx].view.set_bounds(Bounds {
+                    height: b.height.saturating_sub(1),
+                    ..b
+                });
+                self.apply_webview_bounds(idx);
+            }
         }
-
         let sized = result.and_then(|png| capture::fit(&png, &job.options, job.scope));
         let _ = job.reply.send(match sized {
             Ok(image) => BrowserResponse::Image(image),
@@ -5543,20 +5255,8 @@ mod tests {
     }
 
     // -- Full-page capture ----------------------------------------------------
-    //
-    // The stages themselves need a live WebView. What does not, and is where the
-    // bugs would be, is the timing: when a probe goes out, when the wait is over,
-    // when the job has run out of road. `next_full_page_action` is that logic,
-    // taking `now` as an argument precisely so it can be asked about a clock
-    // that is not the wall clock.
 
-    /// A job parked in `stage`, issued `age` ago. The reply channel is live but
-    /// never used — these tests are about which action comes out, not about what
-    /// is eventually sent.
-    fn job_at(
-        stage: FullPageStage,
-        age: Duration,
-    ) -> (FullPageJob, oneshot::Receiver<BrowserResponse>) {
+    fn job_issued(age: Duration) -> (FullPageJob, oneshot::Receiver<BrowserResponse>) {
         let (tx, rx) = oneshot::channel();
         let job = FullPageJob {
             id: 7,
@@ -5564,149 +5264,21 @@ mod tests {
             options: CaptureOptions::default(),
             reply: tx,
             scope: CaptureScope::FullPage,
-            scroll_y: 0,
-            regrows: 0,
-            stage,
+            stage: FullPageStage::Measuring,
+            beyond: false,
             issued_at: Instant::now() - age,
         };
         (job, rx)
     }
 
-    fn settling(probe_inflight: bool, next_probe: Instant, deadline: Instant) -> FullPageStage {
-        FullPageStage::Settling {
-            target_h: 3000,
-            probe_inflight,
-            next_probe,
-            deadline,
-        }
-    }
-
     #[test]
-    fn a_job_waiting_on_a_webview_callback_is_left_alone() {
+    fn a_full_page_job_waits_on_its_callbacks_until_the_timeout() {
+        let (young, _rx) = job_issued(Duration::from_secs(1));
+        let (old, _rx) = job_issued(FULL_PAGE_TIMEOUT);
+        // After both, so neither looks younger than it is.
         let now = Instant::now();
-        for stage in [FullPageStage::Measuring, FullPageStage::Capturing] {
-            let (job, _rx) = job_at(stage, Duration::ZERO);
-            assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
-        }
-    }
-
-    #[test]
-    fn a_settling_job_probes_once_the_interval_has_passed() {
-        let now = Instant::now();
-        let (job, _rx) = job_at(
-            settling(
-                false,
-                now - Duration::from_millis(1),
-                now + Duration::from_secs(1),
-            ),
-            Duration::ZERO,
-        );
-        assert_eq!(next_full_page_action(&job, now), FullPageAction::Probe);
-    }
-
-    /// `poll()` runs flat out, so without the interval every frame would fire
-    /// another script at the page.
-    #[test]
-    fn a_settling_job_does_not_probe_before_the_interval_is_up() {
-        let now = Instant::now();
-        let (job, _rx) = job_at(
-            settling(
-                false,
-                now + Duration::from_millis(20),
-                now + Duration::from_secs(1),
-            ),
-            Duration::ZERO,
-        );
-        assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
-    }
-
-    /// One probe at a time. Without this the page collects a queue of scripts
-    /// whose answers all arrive at once, each clearing a flag the next re-sets.
-    #[test]
-    fn a_settling_job_does_not_probe_while_a_probe_is_outstanding() {
-        let now = Instant::now();
-        let (job, _rx) = job_at(
-            settling(
-                true,
-                now - Duration::from_secs(1),
-                now + Duration::from_secs(1),
-            ),
-            Duration::ZERO,
-        );
-        assert_eq!(next_full_page_action(&job, now), FullPageAction::Wait);
-    }
-
-    /// A page that never acknowledges the resize still gets photographed: a
-    /// capture at the old size is worth more than an error, and `describe()`
-    /// reports the pixels that actually came back.
-    #[test]
-    fn a_page_that_never_settles_is_captured_anyway_once_the_deadline_passes() {
-        let now = Instant::now();
-        let (job, _rx) = job_at(
-            settling(true, now, now - Duration::from_millis(1)),
-            Duration::ZERO,
-        );
-        assert_eq!(next_full_page_action(&job, now), FullPageAction::Capture);
-    }
-
-    #[test]
-    fn painting_holds_until_the_grace_is_up_and_then_captures() {
-        let now = Instant::now();
-        let (waiting, _rx) = job_at(
-            FullPageStage::Painting {
-                until: now + Duration::from_millis(50),
-            },
-            Duration::ZERO,
-        );
-        assert_eq!(next_full_page_action(&waiting, now), FullPageAction::Wait);
-
-        let (ready, _rx2) = job_at(FullPageStage::Painting { until: now }, Duration::ZERO);
-        assert_eq!(next_full_page_action(&ready, now), FullPageAction::Capture);
-    }
-
-    /// The backstop. The WebView is sitting at the document's height until the
-    /// job ends, so a job that could hang forever would leave the browser that
-    /// way — every stage has to be reachable by the overall timeout.
-    #[test]
-    fn any_stage_gives_up_once_the_overall_timeout_passes() {
-        let now = Instant::now();
-        let overdue = FULL_PAGE_TIMEOUT + Duration::from_secs(1);
-        for stage in [
-            FullPageStage::Measuring,
-            FullPageStage::Capturing,
-            FullPageStage::Painting { until: now },
-            settling(false, now, now + Duration::from_secs(1)),
-        ] {
-            let (job, _rx) = job_at(stage, overdue);
-            assert_eq!(next_full_page_action(&job, now), FullPageAction::GiveUp);
-        }
-    }
-
-    // -- The settle signal -----------------------------------------------------
-
-    #[test]
-    fn the_page_reporting_the_new_height_counts_as_settled() {
-        assert!(resize_reached_the_page(Some(3000), 3000));
-    }
-
-    /// Scrollbars and DPI rounding cost a pixel or two. Demanding an exact match
-    /// would mean every page waited out the settle deadline instead.
-    #[test]
-    fn a_page_a_pixel_or_two_short_still_counts_as_settled() {
-        assert!(resize_reached_the_page(Some(2998), 3000));
-        assert!(
-            resize_reached_the_page(Some(3200), 3000),
-            "taller than asked is settled too"
-        );
-    }
-
-    #[test]
-    fn a_page_still_at_the_old_height_is_not_settled() {
-        assert!(!resize_reached_the_page(Some(704), 3000));
-        assert!(
-            !resize_reached_the_page(None, 3000),
-            "an unreadable answer is not a yes"
-        );
+        assert!(!full_page_expired(&young, now));
+        assert!(full_page_expired(&old, now));
     }
 
     // -- Parsing what the page says --------------------------------------------
@@ -5734,9 +5306,9 @@ mod tests {
     }
 
     #[test]
-    fn the_measurement_yields_height_and_scroll_position() {
-        assert_eq!(parse_length_pair("[4096,1200]"), Some((4096, 1200)));
-        assert_eq!(parse_length_pair("[1234.5,0]"), Some((1235, 0)));
+    fn the_measurement_yields_height_and_width() {
+        assert_eq!(parse_length_pair("[4096,1040]"), Some((4096, 1040)));
+        assert_eq!(parse_length_pair("[1234.5,1040]"), Some((1235, 1040)));
     }
 
     /// A page with no document yet, or a script the page refused to run. The
@@ -5756,96 +5328,11 @@ mod tests {
     fn the_measurement_script_is_a_single_expression() {
         assert!(MEASURE_JS.starts_with("(function()"), "got {MEASURE_JS}");
         assert!(MEASURE_JS.ends_with("})()"), "got {MEASURE_JS}");
-        assert!(MEASURE_JS.contains("scrollHeight") && MEASURE_JS.contains("scrollY"));
+        assert!(MEASURE_JS.contains("scrollHeight") && MEASURE_JS.contains("clientWidth"));
         assert!(
             !MEASURE_JS.contains('\n'),
             "a newline would break the line-continued literal"
         );
-    }
-
-    #[test]
-    fn the_probe_script_is_a_single_expression() {
-        assert!(PROBE_JS.starts_with("(function()"), "got {PROBE_JS}");
-        assert!(PROBE_JS.ends_with("})()"), "got {PROBE_JS}");
-        assert!(PROBE_JS.contains("innerHeight") && PROBE_JS.contains("scrollHeight"));
-        assert!(
-            !PROBE_JS.contains('\n'),
-            "a newline would break the line-continued literal"
-        );
-    }
-
-    // -- After the page settles ------------------------------------------------
-    //
-    // The document's height depends on the viewport's whenever the page uses
-    // `vh`, so the measurement taken before the resize can be wrong after it.
-
-    #[test]
-    fn a_document_that_fits_after_the_resize_is_captured() {
-        assert_eq!(after_settle(2748, 2748, 0), AfterSettle::Capture);
-        assert_eq!(
-            after_settle(2000, 2748, 0),
-            AfterSettle::Capture,
-            "shorter fits too"
-        );
-        assert_eq!(
-            after_settle(2750, 2748, 0),
-            AfterSettle::Capture,
-            "within the slack"
-        );
-    }
-
-    /// example.com, end to end: measured 2748 px at a 704 px viewport, then
-    /// 3259 px once the WebView was 2748 px tall, because its margins are in
-    /// `vh`. Capturing at 2748 cut the bottom off a "full page".
-    #[test]
-    fn a_document_that_grew_with_the_viewport_is_resized_again() {
-        assert_eq!(after_settle(3259, 2748, 0), AfterSettle::Regrow);
-        assert_eq!(
-            after_settle(3259, 2748, MAX_REGROWS - 1),
-            AfterSettle::Regrow
-        );
-    }
-
-    /// `min-height: calc(100vh + 1px)` grows exactly as fast as the WebView, so
-    /// chasing it would only end at the overall timeout.
-    #[test]
-    fn a_document_that_never_stops_growing_is_captured_and_called_truncated() {
-        assert_eq!(
-            after_settle(3259, 2748, MAX_REGROWS),
-            AfterSettle::CaptureTruncated
-        );
-    }
-
-    /// At the cap there is no taller WebView to resize to.
-    #[test]
-    fn a_document_that_grew_past_the_cap_is_not_chased() {
-        let cap = capture::MAX_FULL_PAGE_HEIGHT;
-        assert_eq!(
-            after_settle(cap + 500, cap, 0),
-            AfterSettle::CaptureTruncated
-        );
-    }
-
-    /// A pure `vh` margin converges geometrically, so the bound on regrows has
-    /// to be enough to reach the slack for the case that was actually seen.
-    #[test]
-    fn the_regrow_bound_is_enough_for_a_quarter_viewport_margin() {
-        // content + 0.25 * viewport: the shape of example.com's layout.
-        let content = 2572.0_f64;
-        let height_at = |viewport: u32| (content + 0.25 * f64::from(viewport)).ceil() as u32;
-
-        let mut target = height_at(704);
-        let mut regrows = 0;
-        loop {
-            match after_settle(height_at(target), target, regrows) {
-                AfterSettle::Capture => break,
-                AfterSettle::Regrow => {
-                    target = height_at(target);
-                    regrows += 1;
-                }
-                AfterSettle::CaptureTruncated => panic!("gave up at {target} px after {regrows}"),
-            }
-        }
     }
 
     // ── PendingCaptureMap ───────────────────────────────────────

@@ -22,12 +22,11 @@
 //! toolbar, tab strip, or sidebar. For a model driving the page that is the
 //! right frame.
 //!
-//! A full-page capture is the same call with a taller viewport: `BrowserState`
-//! resizes the WebView to the document height, waits for the page to confirm it
-//! re-laid-out, captures, and restores. That state machine lives in `lib.rs`
-//! because it is about the event loop; what lives here is the *policy* it obeys
-//! — [`full_page_target`] decides how tall is too tall, and `fit` prices the
-//! result. See `docs/_internal/decisions.md`.
+//! A full-page capture is the same call given a region: the document's width
+//! and height, captured beyond the viewport without resizing anything.
+//! `BrowserState` measures the document first (a script, so a small job in
+//! `lib.rs`); what lives here is the *policy* — [`full_page_target`] decides
+//! how tall is too tall, and `fit` prices the result.
 //!
 //! # Two halves
 //!
@@ -38,7 +37,8 @@
 
 use ferrox_api::{CaptureOptions, CaptureScope, CapturedImage, ImageFormat};
 
-/// Capture the WebView's viewport as PNG bytes.
+/// Capture the WebView's viewport as PNG bytes, or, given `region`, the top
+/// `width` × `height` CSS pixels of the document, beyond the viewport.
 ///
 /// `done` is called once, on the main thread, with either the encoded image or a
 /// human-readable reason it could not be produced. It is never called twice and
@@ -52,8 +52,24 @@ use ferrox_api::{CaptureOptions, CaptureScope, CapturedImage, ImageFormat};
 /// the compositor's next frame, which took anywhere from 50 ms to 1.6 s
 /// depending on whether the window was in front. Painting afresh takes about
 /// 270 ms every time. Measured with `tools/perf`; see `docs/performance.md`.
+///
+/// A `region` capture is `captureBeyondViewport` with a clip, read from the
+/// surface (`fromSurface: false` ignores the clip and returns the viewport).
+/// It takes 1–2 s, but it paints the whole region and lays the page out at
+/// its real viewport, so `vh` stays what the page shows. The resize this
+/// replaced came back black below the first screenful.
+///
+/// It leaves the page without its scrollbar, laid out the scrollbar's width
+/// wider. The DevTools calls that should undo that
+/// (`Emulation.setScrollbarsHidden`, `clearDeviceMetricsOverride`) succeed
+/// and change nothing; resizing the view does, so the caller nudges it
+/// (`BrowserState::finish_full_page`).
 #[cfg(windows)]
-pub fn capture_png(webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+pub fn capture_png(
+    webview: &wry::WebView,
+    region: Option<(u32, u32)>,
+    done: impl FnOnce(Result<Vec<u8>, String>) + 'static,
+) {
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
     use windows::core::{HSTRING, PCWSTR};
     use wry::WebViewExtWindows;
@@ -84,7 +100,12 @@ pub fn capture_png(webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, Str
         },
     ));
     let method = HSTRING::from("Page.captureScreenshot");
-    let params = HSTRING::from(r#"{"format":"png","fromSurface":false}"#);
+    let params = HSTRING::from(match region {
+        None => r#"{"format":"png","fromSurface":false}"#.to_string(),
+        Some((width, height)) => format!(
+            r#"{{"format":"png","captureBeyondViewport":true,"clip":{{"x":0,"y":0,"width":{width},"height":{height},"scale":1}}}}"#
+        ),
+    });
     if let Err(e) = unsafe {
         core.CallDevToolsProtocolMethod(PCWSTR(method.as_ptr()), PCWSTR(params.as_ptr()), &handler)
     } {
@@ -139,7 +160,11 @@ impl Answer {
 /// practice; it exists so the crate still type-checks off Windows rather than
 /// failing with a wall of missing-symbol errors.
 #[cfg(not(windows))]
-pub fn capture_png(_webview: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+pub fn capture_png(
+    _webview: &wry::WebView,
+    _region: Option<(u32, u32)>,
+    done: impl FnOnce(Result<Vec<u8>, String>) + 'static,
+) {
     done(Err("screenshots require WebView2 (Windows)".to_string()));
 }
 

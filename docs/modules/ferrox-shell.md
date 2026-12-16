@@ -47,7 +47,7 @@ the symbol.
 | Waiting | `WaitJob`, its probe script and timing, `browser_wait_for`'s replies |
 | Element capture | `ElementShotJob`, its measurement and stages |
 | `PendingMap<M>` | In-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap`. Also `POLL_INTERVAL`, the event loop's tick |
-| Full-page capture | `FullPageJob`, its stages and settle rules |
+| Full-page capture | `FullPageJob`: measure, then one capture beyond the viewport |
 | `TabGroup`, `GROUP_COLORS`, `StripMenu` | Tab grouping and the tab strip's right-click menu |
 | `PageEvent`, `AiStreamEvent`, `ChatEntry` | Callback → main-thread relays; the sidebar conversation; `ai_model`, `chat_history` |
 | `TabState` | Per-tab state, navigation, history recording, the AI request, `poll()` |
@@ -424,53 +424,47 @@ Two things about it are worth knowing before changing it:
 
 It captures the **viewport**, which is the WebView's bounds, which is the content
 area below ferrox's chrome. A capture therefore contains the page and nothing of
-ferrox. Full-page capture works by changing what the viewport is, and element
-capture by cropping one (both below).
+ferrox. Full-page capture asks for a region beyond the viewport, and element
+capture crops one (both below).
 
 ### Full-page capture
 
-A capture cannot see past the viewport, so `full_page` makes the viewport
-as tall as the document for the length of one capture. That is not one request
-and one callback, so it does not go through a `PendingMap`. It is a `FullPageJob`
-with a stage, advanced from `poll()` by `poll_full_page`:
+`full_page` measures the document with a script, then captures that region
+beyond the viewport in one call. Two callbacks, so it is a `FullPageJob`
+advanced from `poll()` by `poll_full_page`, not a `PendingMap`:
 
 ```
-Measuring   MEASURE_JS → [scrollHeight, scrollY]
+Measuring   MEASURE_JS → [scrollHeight, clientWidth]
               → capture::full_page_target picks a height (cap: 4096 px)
-              → set_webview_bounds, scrollTo(0, 0)
-Settling    PROBE_JS every 25 ms → [innerHeight, scrollHeight]
-              until innerHeight reaches the target (3 s, then capture anyway)
-              → after_settle: did the document grow with the viewport?
-                  yes → resize again (up to MAX_REGROWS = 4)
-Painting    150 ms for the compositor to draw what the resize exposed
-Capturing   capture_png → finish_full_page: restore bounds and scroll, fit, answer
+Capturing   fits the viewport → capture_png, as an ordinary shot
+            taller            → capture_page_png: Page.captureScreenshot with
+                                captureBeyondViewport and a clip, from the surface
+            → finish_full_page: nudge the view if it went beyond, fit, answer
 ```
 
-Things that are easy to get wrong here, and why the code looks the way it does:
+Things worth knowing before changing it:
 
-- **The measurement is wrong after the resize whenever the page uses `vh`.**
-  example.com measured 2748 px at a 704 px viewport and 3259 px at a 2748 px one,
-  because its margins are `vh`. So the probe re-reads `scrollHeight` once the page
-  has settled, and `after_settle` resizes again while the document
-  is still taller than the WebView. A `vh` margin converges geometrically
-  (2748 → 3259 → 3387 → 3419 → 3427); a `100vh`-plus-content layout never does,
-  so after four regrows the capture is taken and its scope is downgraded to
-  `FullPageTruncated` rather than called the full page.
-- **Every exit restores.** `finish_full_page` is the only way out — success,
-  error, tab closed, or the 20 s `FULL_PAGE_TIMEOUT` — and it recomputes the
-  bounds rather than remembering them, because the window may have been resized
-  mid-capture. It restores `scrollY` explicitly: shrinking the WebView re-anchors
-  the page's scroll position.
-- **Events are tagged with the job id.** A probe that answers after its job timed
-  out must not advance the next one.
-- **One job at a time.** A second request is refused, not queued — two jobs would
-  both be resizing the same WebView.
-- **The timing rules are a pure function**, `next_full_page_action(job, now)`,
-  so they are tested with a synthetic clock rather than a window.
-
-Measured end to end: ~0.3 s for a 3,400 px page in a release build, most of it the
-settle probes and the paint grace. Why resize rather than scroll-and-stitch is in
-`_internal/decisions.md`.
+- **It used to resize the WebView** to the document's height, wait for the
+  page to settle, capture and restore. Two things broke that: once viewport
+  captures moved to `fromSurface: false` (a fresh paint, much faster), the
+  resized area below the first screenful came back black; and content sized
+  in `vh` stretched with the viewport, so a `100vh` hero filled the picture.
+  The region capture has neither problem, and nothing visibly moves.
+- **It needs the surface.** With `fromSurface: false` Chromium ignores the
+  clip and returns the viewport. From the surface it takes 1–2 s on a long
+  page, against about 0.6 s for the old (broken) resize; a page that fits is
+  captured as the viewport and takes the usual 0.25 s.
+- **It leaves the page without its scrollbar.** Chromium hides scrollbars for
+  the capture and does not show them again; `Emulation.setScrollbarsHidden`
+  and `clearDeviceMetricsOverride` answer success and change nothing.
+  Resizing the view does, so `finish_full_page` sets it a pixel shorter and
+  back (`FullPageJob::beyond` says whether that is needed).
+- **The page is neither resized nor scrolled**, so nothing needs restoring
+  and the scroll position is untouched (checked: the viewport before and
+  after a full-page capture of a scrolled page are pixel-identical).
+- **Events are tagged with the job id**, so an answer after a timeout
+  (`FULL_PAGE_TIMEOUT`, 20 s) cannot advance the next job. One job at a time;
+  a second is refused.
 
 ### Sizing
 
@@ -511,8 +505,8 @@ completion handler, which runs inside a COM callback and is no place to be
 decoding and re-encoding an image.
 
 It is still main-thread work, and for a full-page capture it is not trivial: a
-Lanczos3 downscale of a 1280×3427 capture. In a release build that is a fraction
-of the 0.3 s total. Unoptimised it was ~4 s with the window frozen, so the root
+Lanczos3 downscale of a 1280×3427 capture. In a release build that is a
+small part of the total. Unoptimised it was ~4 s with the window frozen, so the root
 `Cargo.toml` builds `image` and its codecs at `opt-level = 3` even in dev.
 
 ### Element capture
@@ -826,8 +820,8 @@ policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `address_to_url`,
 `page_origin`, `build_visuals` (including the readability guard on
 `theme.text_color`), `JsTransformer`, both `PendingMap` aliases, `choose_startup`,
-the full-page job's timing (`next_full_page_action`), settle and regrow rules
-(`resize_reached_the_page`, `after_settle`) and script-result parsing, page-script assembly (bodies wrapped once, targets
+the full-page job's timeout (`full_page_expired`) and script-result parsing,
+page-script assembly (bodies wrapped once, targets
 JSON-encoded), `JsTransformer::Snapshot` and `::Action`, in `mcp.rs` the tool
 catalogue (including that no description has a broken line continuation),
 screenshot, snapshot and element-target argument parsing and content-block

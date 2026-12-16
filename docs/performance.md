@@ -152,16 +152,12 @@ large and animated itself, which it does not: the page is WebView2's.
 
 In order of what it would buy:
 
-- **Wake on every channel, not every 16 ms.** MCP commands wake the loop now,
-  but WebView callbacks, the AI stream, downloads and favicons are still
-  polled, so the loop wakes about 62 times a second while idle (about 0.5% of
-  a core). Giving each of those channels the same waker would let the poll go.
-- **Full-page screenshots without resizing the page.** `Page.captureScreenshot`
-  with `captureBeyondViewport` could replace the resize-and-wait state machine,
-  which takes several frames and makes the page re-lay itself out twice.
-- **Memory per tab** is WebView2's, one renderer process each. The lever ferrox
-  has is suspending background tabs (`ICoreWebView2_3::TrySuspend`), which
-  WebView2 offers for exactly this.
+- *Done:* the loop sleeps when nothing is in flight (idle wake-ups 63 →
+  14.5 a second); hidden tabs are suspended; full-page screenshots render
+  beyond the viewport instead of resizing the page. The last is slower (1–2 s
+  on a long page against about 0.6 s) but the resize had been returning
+  black below the first screenful since captures stopped reading the
+  composited surface.
 - **Repaint only the damaged region.** The renderer knows which tiles changed;
   presenting only those (`softbuffer`'s `present_with_damage`) would save the
   copy of the rest of the window.

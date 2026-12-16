@@ -341,11 +341,11 @@ the returned pixels, at the display's own scaling.
 
 ### Full-page capture
 
-`full_page: true` photographs the whole document by briefly *making the viewport
-the document*: measure `scrollHeight`, stretch the WebView to it, wait for the
-page to confirm the new size, capture, then put the WebView and the scroll
-position back. It is several WebView2 round trips rather than one, so it runs as
-a small state machine driven from `poll()` — see
+`full_page: true` photographs the whole document: a script measures its height
+and width, and one DevTools call (`Page.captureScreenshot` with
+`captureBeyondViewport` and a clip) renders that region, beyond the viewport,
+without resizing the page. A page that already fits is captured as the
+viewport. Two callbacks, so it runs as a small job driven from `poll()` — see
 [modules/ferrox-shell.md](modules/ferrox-shell.md#full-page-capture).
 
 What the model should know about the result:
@@ -353,16 +353,15 @@ What the model should know about the result:
 - **It is capped at 4096 px of document.** Anything taller comes back as the top
   4096 px, and the caption says so and gives the real document height. Past that
   point the image would arrive too narrow to read once the pixel budget scales it.
-- **It is visible to the page.** The page sees a resize event and a scroll to the
-  top and back. `position: fixed` headers appear once, at the top; content laid
-  out in `vh` is laid out against the stretched viewport, so a `100vh` hero is
-  document-tall in the picture. That is the trade for not stitching.
+- **The page keeps its layout.** It is not resized or scrolled, so content
+  sized in `vh` keeps the height the user sees. A long page takes one to two
+  seconds.
 - **It is not free.** A 3,400 px page arrives at about 590×1568 — the same ~1,150k
   pixel budget as any capture, so roughly the same token cost as a viewport shot,
   spread thinner. Small text will not survive; `browser_get_page_text` is the
   tool for reading.
 - **One at a time.** A second full-page request while one runs is refused rather
-  than queued, because both would be resizing the same WebView.
+  than queued; ask again.
 
 Encoding happens in `content_blocks`, at the boundary, so no part of the browser
 carries the ~33%-inflated base64 copy. `response_text` — the text-only path that
