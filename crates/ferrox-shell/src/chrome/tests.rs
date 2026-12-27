@@ -228,6 +228,28 @@ fn the_chrome_draws_nothing_where_the_page_is_and_fills_the_rest() {
     }
 }
 
+/// A frame that changes nothing costs no drawing, and one that changes the
+/// address does not repaint the whole window. That neither leaves anything
+/// unpainted is checked by `Browser` on every frame of every test.
+#[test]
+fn a_still_window_paints_nothing_and_a_small_change_a_small_part() {
+    let mut b = browser();
+    // Only a page can be bookmarked.
+    b.state.tab_mut().current_url = "https://example.com/".into();
+    b.settle();
+    assert_eq!(b.paint, paint::Paint::Nothing);
+    b.state.tab_mut().is_bookmarked = true;
+    b.frame(vec![]);
+    let paint::Paint::Parts(areas) = &b.paint else {
+        panic!("{:?}", b.paint);
+    };
+    let toolbar = b.state.layout.sizes.toolbar + 1;
+    assert!(
+        areas.iter().all(|a| a.y + a.height.get() <= toolbar),
+        "only the toolbar: {areas:?}"
+    );
+}
+
 /// Tabs in and out of a group, one the model works in, and every bar showing.
 /// Nothing in it depends on the time or the machine. The snapshots draw it.
 pub(super) fn everything_open(

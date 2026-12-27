@@ -98,7 +98,7 @@ theme, icons and system font. The full report is `tools/perf/baseline.json`.
 | Shell growth over 40 navigations | none |
 | Idle CPU, all processes, still page | 0.5% of one core |
 | Idle CPU, all processes, animated page | 3–4% of one core, with the screen off or the window hidden; see below |
-| Chrome repaint (p50 / p95) | 1.5 / 2.7 ms |
+| Chrome repaint (p50 / p95) | 1.5 / 2.7 ms (since then 1.05 / 2.0; see [below](#what-to-make-faster-next)) |
 | Repaints a second, at most | 60 |
 | Event-loop wake-ups a second, idle | 14.5 (63 before the loop slept between events) |
 | navigate, large page | 80 ms |
@@ -158,6 +158,10 @@ In order of what it would buy:
   on a long page against about 0.6 s) but the resize had been returning
   black below the first screenful since captures stopped reading the
   composited surface.
-- **Repaint only the damaged region.** The renderer knows which tiles changed;
-  presenting only those (`softbuffer`'s `present_with_damage`) would save the
-  copy of the rest of the window.
+- *Done:* only what changed is copied to the window, and a frame that looks
+  like the last is not drawn at all (`paint.rs`). Navigating and reading
+  pages, four alternating runs each: `frame.present` 0.46 → 0.10 ms, `frame`
+  1.55 → 1.18 ms on average.
+- **Draw less when little changed.** `frame.raster` is now most of a repaint
+  (0.75 ms): the whole buffer is cleared and blended again even for one
+  changed button, because the renderer blends onto what is there.

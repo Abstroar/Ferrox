@@ -137,6 +137,10 @@ struct Ui {
     /// Draws egui's output into the window buffer, re-rasterising only what
     /// changed since the last frame.
     pub(crate) renderer: egui_software_backend::EguiSoftwareRender,
+    /// The last frame painted, to paint only what the next one changes.
+    painted: paint::LastFrame,
+    /// The window was resized, moved, hidden or shown since: paint all of it.
+    spoilt: bool,
     /// When egui last asked to be repainted (a spinner, an animation, a
     /// tooltip delay); `None` when it has not.
     repaint_at: Option<Instant>,
@@ -212,6 +216,8 @@ impl Ui {
             renderer: egui_software_backend::EguiSoftwareRender::new(
                 egui_software_backend::ColorFieldOrder::Bgra,
             ),
+            painted: paint::LastFrame::default(),
+            spoilt: true,
             repaint_at: None,
             last_frame: Instant::now(),
             redraw_owed: false,
@@ -265,6 +271,8 @@ impl ApplicationHandler for App {
             picker,
             mcp,
             renderer,
+            painted,
+            spoilt,
             repaint_at,
             last_frame,
             redraw_owed,
@@ -276,6 +284,15 @@ impl ApplicationHandler for App {
             return;
         };
         let wev = &event;
+        *spoilt |= matches!(
+            wev,
+            WindowEvent::Resized(_)
+                | WindowEvent::Moved(_)
+                | WindowEvent::Focused(_)
+                | WindowEvent::Occluded(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::ThemeChanged(_)
+        );
         let resp = egui_state.on_window_event(window, wev);
         // egui-winit asks for a repaint on RedrawRequested itself; honouring
         // that would turn every frame into a request for the next one. Other
@@ -383,6 +400,7 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 let _frame = tracing::trace_span!("frame").entered();
                 *last_frame = Instant::now();
+                *spoilt |= paint::system_wants_paint(window);
                 // Only on a change: setting a window's title makes Windows
                 // repaint it, which arrives as another RedrawRequested, so
                 // setting it every frame kept the window painting forever.
@@ -450,38 +468,62 @@ impl ApplicationHandler for App {
                     }
                 }
 
-                // softbuffer — paints only the egui chrome; wry child window covers content
-                surface
-                    .resize(
-                        NonZeroU32::new(win_w).unwrap(),
-                        NonZeroU32::new(win_h).unwrap(),
-                    )
-                    .expect("resize softbuffer");
-
-                let raster_span = tracing::trace_span!("frame.raster").entered();
-                let mut buf = surface.buffer_mut().expect("softbuffer buffer");
-                buf.fill(0xFF_F8_F8_F8_u32);
-
                 let clipped = {
                     let _t = tracing::trace_span!("frame.tessellate").entered();
                     egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point)
                 };
-                // softbuffer's pixels are 0RGB `u32`s, which in memory on
-                // little-endian Windows are the bytes B, G, R, 0.
-                renderer.render(
-                    &mut egui_software_backend::BufferMutRef::new(
-                        bytemuck::cast_slice_mut(&mut buf),
-                        win_w as usize,
-                        win_h as usize,
-                    ),
-                    &clipped,
-                    &full_output.textures_delta,
-                    full_output.pixels_per_point,
-                );
-                drop(raster_span);
-                {
+                let textures = &full_output.textures_delta;
+                let scene = paint::Scene {
+                    size: (win_w, win_h),
+                    pixels_per_point: full_output.pixels_per_point,
+                    page: browser_state.as_ref().and_then(|st| st.page_on_screen()),
+                    tab: browser_state.as_ref().map(|st| st.tab().tab_id.clone()),
+                };
+                let paint = painted.next(clipped, textures, scene, std::mem::take(spoilt));
+                tracing::trace!(?paint, "paint");
+
+                // softbuffer — paints only the egui chrome; wry child window covers content
+                if paint != paint::Paint::Nothing {
+                    surface
+                        .resize(
+                            NonZeroU32::new(win_w).unwrap(),
+                            NonZeroU32::new(win_h).unwrap(),
+                        )
+                        .expect("resize softbuffer");
+
+                    let raster_span = tracing::trace_span!("frame.raster").entered();
+                    let mut buf = surface.buffer_mut().expect("softbuffer buffer");
+                    // All of it, whatever changed: the renderer blends onto
+                    // what is there, so old pixels must not be.
+                    buf.fill(0xFF_F8_F8_F8_u32);
+                    // softbuffer's pixels are 0RGB `u32`s, which in memory on
+                    // little-endian Windows are the bytes B, G, R, 0.
+                    renderer.render(
+                        &mut egui_software_backend::BufferMutRef::new(
+                            bytemuck::cast_slice_mut(&mut buf),
+                            win_w as usize,
+                            win_h as usize,
+                        ),
+                        painted.primitives(),
+                        textures,
+                        full_output.pixels_per_point,
+                    );
+                    drop(raster_span);
                     let _t = tracing::trace_span!("frame.present").entered();
-                    buf.present().expect("softbuffer present");
+                    match paint {
+                        paint::Paint::Parts(areas) => {
+                            let rect = |a: paint::Area| softbuffer::Rect {
+                                x: a.x,
+                                y: a.y,
+                                width: a.width,
+                                height: a.height,
+                            };
+                            let areas: Vec<_> = areas.into_iter().map(rect).collect();
+                            buf.present_with_damage(&areas)
+                        }
+                        _ => buf.present(),
+                    }
+                    .expect("softbuffer present");
                 }
                 #[cfg(feature = "dev-tools")]
                 if dev.frame_done(last_frame.elapsed()) {

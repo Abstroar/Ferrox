@@ -119,6 +119,11 @@ pub(crate) struct Browser {
     height: u32,
     renderer: egui_software_backend::EguiSoftwareRender,
     pixels: Vec<[u8; 4]>,
+    painted: paint::LastFrame,
+    /// What the window would show, painted only as `paint.rs` says.
+    screen: Vec<[u8; 4]>,
+    /// What the last frame painted.
+    pub(crate) paint: paint::Paint,
     /// The last frame's widgets.
     widgets: Vec<Widget>,
 }
@@ -168,6 +173,9 @@ impl Browser {
                 egui_software_backend::ColorFieldOrder::Rgba,
             ),
             pixels: vec![PAGE; (width * height) as usize],
+            painted: paint::LastFrame::default(),
+            screen: vec![PAGE; (width * height) as usize],
+            paint: paint::Paint::All,
             widgets: Vec::new(),
         };
         browser.settle();
@@ -184,7 +192,7 @@ impl Browser {
     }
 
     /// Draw one frame with this input.
-    fn frame(&mut self, events: Vec<egui::Event>) {
+    pub(crate) fn frame(&mut self, events: Vec<egui::Event>) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -199,6 +207,15 @@ impl Browser {
             self.widgets = tree.nodes.iter().filter_map(widget).collect();
         }
         let clipped = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let scene = paint::Scene {
+            size: (self.width, self.height),
+            pixels_per_point: output.pixels_per_point,
+            page: self.state.page_on_screen(),
+            tab: Some(self.state.tab().tab_id.clone()),
+        };
+        self.paint = self
+            .painted
+            .next(clipped, &output.textures_delta, scene, false);
         self.pixels.fill(PAGE);
         self.renderer.render(
             &mut egui_software_backend::BufferMutRef::new(
@@ -206,9 +223,33 @@ impl Browser {
                 self.width as usize,
                 self.height as usize,
             ),
-            &clipped,
+            self.painted.primitives(),
             &output.textures_delta,
             output.pixels_per_point,
+        );
+        self.update_screen();
+    }
+
+    /// Copy to the screen what `paint` says, as the window does, and check
+    /// that it then shows the whole frame: nothing that changed was left out.
+    fn update_screen(&mut self) {
+        match &self.paint {
+            paint::Paint::Nothing => {}
+            paint::Paint::All => self.screen.copy_from_slice(&self.pixels),
+            paint::Paint::Parts(areas) => {
+                for a in areas {
+                    for y in a.y..a.y + a.height.get() {
+                        let start = (y * self.width + a.x) as usize;
+                        let row = start..start + a.width.get() as usize;
+                        self.screen[row.clone()].copy_from_slice(&self.pixels[row]);
+                    }
+                }
+            }
+        }
+        assert!(
+            self.screen == self.pixels,
+            "{:?} left something that changed unpainted",
+            self.paint
         );
     }
 

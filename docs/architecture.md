@@ -220,5 +220,5 @@ Worth knowing before changing anything:
 - **What needs WebView2 or the event loop is not unit-tested.** The rest of
   `ferrox-shell` is reachable: `testing.rs` builds a real `BrowserState` on a
   stand-in window (`HostWindow`) and engine (`Engine`), so tests draw and
-  press the whole chrome. It has 204 tests. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
+  press the whole chrome. It has 209 tests. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
   `ferrox-config` (17), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (22).

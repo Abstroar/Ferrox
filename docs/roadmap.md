@@ -47,8 +47,12 @@ would buy:
   0.25 s for a page that fits. Chromium leaves the page without its
   scrollbar after such a capture and ignores the DevTools calls to undo it;
   a one-pixel resize of the view and back restores it.
-- **Repaint only what changed on screen.** The renderer knows its dirty
-  tiles; presenting only those (`present_with_damage`) saves copying the rest.
+- ~~**Repaint only what changed on screen.**~~ **Done** (2026-12-27): each
+  frame is compared with the last (`paint.rs`; the renderer keeps its dirty
+  tiles to itself). One that looks the same is neither drawn nor copied, and
+  otherwise only the areas that changed are copied. Four alternating runs
+  each: copying 0.46 → 0.10 ms, a whole repaint 1.55 → 1.18 ms, the shell's
+  memory unchanged at 16 MB.
 
 Run `python tools/perf/run.py --compare tools/perf/baseline.json` before and
 after each, and re-save the baseline when one lands.

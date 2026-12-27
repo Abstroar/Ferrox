@@ -50,6 +50,7 @@ each other through `use crate::*`: `lib.rs` imports what they share.
 | `picker.rs` | The profile picker, `choose_startup`, `resolve_startup_profile` |
 | `tabs.rs` | `TabState` (per-tab state, navigation, history recording, the AI request, its `poll()`), `PageEvent`, `LoadOutcome`, `PermissionAsk`, `InternalPage`, `TabGroup` and `StripMenu`, the model's tab marker (`marks_tab`, `step_words`), `new_view`; opening, closing, switching, suspending and grouping tabs |
 | `testing.rs` (tests only) | `Browser`: a real `BrowserState` on a stand-in window and engine, with the chrome drawn and pressed headlessly |
+| `paint.rs` | `LastFrame`: what of the window each frame repaints — see [Rendering the chrome](#rendering-the-chrome) |
 | `downloads.rs` | `Download`, `human_bytes`, the shelf |
 | `chat.rs` | `ChatEntry`, `AiStreamEvent`, `ai_model`, `chat_history`, asking the sidebar's model |
 | `persist.rs` | Saving and restoring the session; `StorageHealth`, `open_store_for_profile` |
@@ -660,6 +661,18 @@ the tiles that hold anything. A repaint takes about 1.3 ms; the cache costs
 about 4 MB, one copy of the window. Its version follows egui's, which is why
 egui is on 0.34.
 
+`paint.rs` decides what of a frame reaches the window. `LastFrame` compares
+egui's primitives with the last frame's: the same, and nothing is drawn or
+copied; different, and only the areas that differ are copied
+(`present_with_damage`). All of it is painted when the window's own pixels may
+be spoilt: Windows has an area waiting to be repainted (`system_wants_paint`),
+the window was resized, moved, focused or uncovered, a texture was replaced,
+or the page view moved or changed (`Scene`). **Anything new that draws over or
+under the chrome natively must be part of `Scene`**, or it can leave old pixels
+behind. `testing.rs` checks on every frame of every chrome test that painting
+this way shows the same as painting everything. `RUST_LOG=ferrox_shell::app=trace`
+logs what each frame painted.
+
 No GPU, by choice: measured on a window like ferrox's, OpenGL costs 90–100 MB
 and wgpu 265–290 MB against softbuffer's 7 MB
 ([performance.md](../performance.md)).
@@ -827,7 +840,7 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-204 tests, covering everything here but WebView2 and the event loop. The whole
+209 tests, covering everything here but WebView2 and the event loop. The whole
 chrome is drawn, pressed and pictured through `testing.rs` (see
 [development.md](../development.md#tests-that-use-the-chrome)). Also: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit

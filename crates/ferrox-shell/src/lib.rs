@@ -39,6 +39,7 @@ mod dispatch;
 mod downloads;
 mod gate;
 mod mcp;
+mod paint;
 mod pending;
 mod persist;
 mod picker;
@@ -445,6 +446,15 @@ impl BrowserState {
     /// otherwise only while it has a notice to give.
     fn status_wanted(&self) -> bool {
         self.profile.ui.status_bar || self.storage.error.is_some() || self.policy_notice.is_some()
+    }
+
+    /// Where the active tab's page view is, or `None` while a browser page
+    /// shows in its place: what `paint.rs` needs to know of it.
+    fn page_on_screen(&self) -> Option<Bounds> {
+        match self.tab().internal {
+            Some(_) => None,
+            None => Some(self.page_bounds(self.active_tab)),
+        }
     }
 
     /// The rectangle a tab's page view fills: the window, less the chrome
