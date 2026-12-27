@@ -1,4 +1,5 @@
-//! Screenshot tests for the chrome's own widgets: each is drawn in a headless
+//! Screenshot tests for the whole chrome (drawn by `testing.rs`) and for its
+//! own widgets: each widget is drawn in a headless
 //! egui context with the theme's style and fonts, rasterised on the CPU by the
 //! same backend the window uses, and compared with a PNG kept in
 //! `tests/snapshots/`. They catch a widget that changes look by accident.
@@ -11,9 +12,11 @@
 //! them: `UPDATE_SNAPSHOTS=1 cargo test -p ferrox-shell snapshot`. A failing
 //! test writes what it drew to `target/snapshots/` beside the expected one.
 
+use super::tests::everything_open;
 use super::theme::{icon_button, icon_toggle, row_button, segmented, tab_item, TabView, Theme};
 use egui_phosphor::regular as icon;
 use ferrox_config::ThemeConfig;
+use ferrox_store::{AuditEntry, AuditOutcome};
 use std::path::PathBuf;
 
 /// A channel may differ this much and still match.
@@ -223,4 +226,54 @@ fn snapshot_widgets_light() {
 fn snapshot_widgets_dark() {
     let img = render(&builtin("#1e1f22", "#e3e3e3"), 480, 300, widget_sheet);
     check("widgets-dark", &img);
+}
+
+/// The whole window with every bar open, tabs down the side.
+#[test]
+fn snapshot_chrome_side_light() {
+    let mut b = everything_open(|_| {});
+    b.settle();
+    check("chrome-side-light", &b.picture());
+}
+
+/// The same with the tabs along the top, on a dark theme, and the sidebar on
+/// the model's activity.
+#[test]
+fn snapshot_chrome_top_dark() {
+    let mut b = everything_open(|p| {
+        p.ui.tabs = ferrox_config::TabPlacement::Top;
+        p.theme = builtin("#1e1f22", "#e3e3e3");
+    });
+    b.state.tab_mut().sidebar_tab = crate::SidebarTab::Activity;
+    let day = 24 * 60 * 60 * 1000;
+    let entry = |id, tool: &str, args: &str, outcome, detail: Option<&str>| AuditEntry {
+        id,
+        // Half a day past, so the age shown does not change mid-test.
+        started_at_ms: super::sidebar::unix_now_ms() - 2 * day - day / 2,
+        tool: tool.into(),
+        args: args.into(),
+        outcome,
+        detail: detail.map(str::to_string),
+        duration_ms: Some(12),
+    };
+    b.state.audit.recent = [
+        entry(
+            2,
+            "browser_click",
+            "ref=e12",
+            AuditOutcome::Error,
+            Some("e12 is hidden"),
+        ),
+        entry(1, "browser_snapshot", "", AuditOutcome::Ok, None),
+    ]
+    .into();
+    b.settle();
+    check("chrome-top-dark", &b.picture());
+}
+
+/// At rest: one blank tab and nothing open, as at first launch.
+#[test]
+fn snapshot_chrome_at_rest() {
+    let b = crate::testing::Browser::new(1000, 640, |_| {});
+    check("chrome-at-rest", &b.picture());
 }

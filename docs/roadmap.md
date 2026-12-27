@@ -75,7 +75,7 @@ detail below.
 | Show the model's current step | Done |
 | Sidebar panes on the theme | Done |
 | Memory re-measured after the fonts | Done |
-| Screenshot tests of the widgets | Done; the whole chrome is blocked on `BrowserState` |
+| Screenshot tests of the widgets and the whole chrome | Done |
 
 - **One theme for the whole chrome** — `chrome/theme.rs`; `[theme]` and
   `[ui]` in `config.toml`.
@@ -144,11 +144,12 @@ detail below.
   widgets, light and dark (`chrome/snapshot.rs`; see
   [development.md](development.md#screenshot-tests)). They need no GPU and
   no new crate: the widgets are rasterised by the backend the window uses,
-  rather than by `egui_kittest`'s wgpu renderer. *Blocked for the whole
-  chrome:* every draw function takes `BrowserState`, which owns the winit
-  window and a WebView, and a test can make neither. Unblocking it means
-  drawing from a plain view of the state (a `ChromeView` the bars read)
-  instead — a refactor worth its own session.
+  rather than by `egui_kittest`'s wgpu renderer. The whole window has them
+  too (2026-12-27): the engine now holds the real window and `BrowserState`
+  only a small trait of it, so tests run the real browser state on stand-ins
+  and press its buttons (`testing.rs`). The first run found the permission
+  bar 2 px too tall, with its edge under the page, and the approval bar
+  drawing the site over the request in a narrow window; both fixed.
 
 **Principle: layout is configuration, not constants.** Build this section on
 a structure that will not need undoing:
@@ -286,11 +287,10 @@ and confirmation now sit inside it.
 
 Not urgent, but it compounds.
 
-- **Test the chrome.** The widgets have screenshot tests, and the
-  development tools press the chrome's buttons in a running window; what is
-  still checked only by hand is the bars' behaviour, since a test cannot
-  build the `BrowserState` they draw from (see *Keep the look from
-  slipping*).
+- ~~**Test the chrome.**~~ **Done** (2026-12-27): `chrome/tests.rs` presses
+  the bars' buttons and checks what the browser and the page were told. Not
+  covered yet: the sidebar's panes, the tab menus, the `ferrox://` pages and
+  the profile picker.
 - **The chrome for screen readers.** The development tools turn on egui's
   AccessKit tree in their builds only. Turning it on for every build, and
   connecting it to Windows UI Automation (`egui-winit`'s `accesskit`

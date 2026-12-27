@@ -8,6 +8,8 @@ mod sidebar;
 #[cfg(test)]
 mod snapshot;
 mod tabs;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod toolbar;
 

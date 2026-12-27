@@ -857,11 +857,10 @@ impl TabState {
 /// events arrive on, on the main thread.
 pub(crate) fn new_view(
     engine: &mut dyn Engine,
-    window: &winit::window::Window,
     bounds: Bounds,
 ) -> Result<(Box<dyn PageView>, mpsc::UnboundedReceiver<PageEvent>)> {
     let (event_tx, event_rx) = mpsc::unbounded_channel::<PageEvent>();
-    let view = engine.new_view(window, bounds, event_tx)?;
+    let view = engine.new_view(bounds, event_tx)?;
     Ok((view, event_rx))
 }
 
@@ -873,7 +872,7 @@ impl BrowserState {
     pub(crate) fn new_tab(&mut self, url: Option<String>) {
         // The new tab becomes the active one, and opens without its sidebar.
         let bounds = self.page_bounds_with(false);
-        let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bounds) {
+        let (view, event_rx) = match new_view(self.engine.as_mut(), bounds) {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::error!("new tab: WebView creation failed: {e:#}");

@@ -73,7 +73,7 @@ impl BrowserState {
         for (i, saved) in session.tabs.iter().enumerate() {
             if i > 0 {
                 let bounds = self.page_bounds_with(false);
-                let (view, event_rx) = match new_view(self.engine.as_mut(), &self.window, bounds) {
+                let (view, event_rx) = match new_view(self.engine.as_mut(), bounds) {
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::error!("session: a tab could not be reopened: {e:#}");

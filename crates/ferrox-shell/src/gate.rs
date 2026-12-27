@@ -281,8 +281,7 @@ impl BrowserState {
         });
         if !showing {
             self.resize_webviews();
-            self.window
-                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            self.window.request_attention();
         }
     }
 

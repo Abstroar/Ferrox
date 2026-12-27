@@ -28,52 +28,57 @@ pub(crate) fn draw_approval_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
                 .inner_margin(egui::Margin::symmetric(10, 0)),
         )
         .show_inside(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(
-                    egui::RichText::new(egui_phosphor::regular::WARNING)
-                        .size(16.0)
-                        .color(ui.visuals().warn_fg_color),
-                );
-                // Room for the buttons and the countdown on the right; a long
-                // request is cut, and shown whole on hover.
-                let room = (ui.available_width() - 470.0).max(160.0);
-                let ask = format!("The model wants to {}", p.summary);
-                ui.scope(|ui| {
-                    ui.set_max_width(room);
+            // From the right: the buttons, then where and how long, and the
+            // request in what is left, cut if need be and whole on hover.
+            let right_to_left = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(right_to_left, |ui| {
+                if ui.button("Deny").clicked() {
+                    decision = Some(approval::Decision::Deny);
+                }
+                if ui
+                    .button("Allow for this session")
+                    .on_hover_text(format!(
+                        "Allow {} without asking until the browser closes",
+                        p.key
+                    ))
+                    .clicked()
+                {
+                    decision = Some(approval::Decision::Session);
+                }
+                // The answer most often wanted, set apart from the others.
+                let allow =
+                    egui::Button::new(egui::RichText::new("Allow").color(egui::Color32::WHITE))
+                        .fill(theme.accent);
+                if ui.add(allow).clicked() {
+                    decision = Some(approval::Decision::Once);
+                }
+                let queued = if more > 0 {
+                    format!(" · {more} more waiting")
+                } else {
+                    String::new()
+                };
+                // In a narrow bar the site gives way to the request, which
+                // names it on hover: the two must never overlap.
+                let small = egui::TextStyle::Small.resolve(ui.style());
+                let mut note = format!("on {} · {left} s{queued}", p.site);
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(note.clone(), small, theme.weak)
+                    .size()
+                    .x;
+                if ui.available_width() - width < 200.0 {
+                    note = format!("{left} s{queued}");
+                }
+                ui.label(egui::RichText::new(note).small().color(theme.weak));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(egui_phosphor::regular::WARNING)
+                            .size(16.0)
+                            .color(ui.visuals().warn_fg_color),
+                    );
+                    let ask = format!("The model wants to {}", p.summary);
                     ui.add(egui::Label::new(egui::RichText::new(&ask).strong()).truncate())
                         .on_hover_text(format!("{ask}\n\n{} on {} ({})", p.tool, p.site, p.tab_id));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Deny").clicked() {
-                        decision = Some(approval::Decision::Deny);
-                    }
-                    if ui
-                        .button("Allow for this session")
-                        .on_hover_text(format!(
-                            "Allow {} without asking until the browser closes",
-                            p.key
-                        ))
-                        .clicked()
-                    {
-                        decision = Some(approval::Decision::Session);
-                    }
-                    // The answer most often wanted, set apart from the others.
-                    let allow =
-                        egui::Button::new(egui::RichText::new("Allow").color(egui::Color32::WHITE))
-                            .fill(state.theme.accent);
-                    if ui.add(allow).clicked() {
-                        decision = Some(approval::Decision::Once);
-                    }
-                    let queued = if more > 0 {
-                        format!(" · {more} more waiting")
-                    } else {
-                        String::new()
-                    };
-                    ui.label(
-                        egui::RichText::new(format!("on {} · {left} s{queued}", p.site))
-                            .small()
-                            .color(theme.weak),
-                    );
                 });
             });
         });
@@ -333,9 +338,10 @@ pub(crate) fn draw_permission_bar(ui: &mut egui::Ui, state: &mut BrowserState) {
         return;
     };
     let mut answer = None;
+    // No stroke: the panel draws its own line, and a stroke would make the
+    // bar taller than the layout says, under the page.
     let frame = egui::Frame::new()
         .fill(theme.surface)
-        .stroke(egui::Stroke::new(1.0, theme.border))
         .inner_margin(egui::Margin::symmetric(10, 0));
     panel.frame(frame).show_inside(ui, |ui| {
         ui.horizontal_centered(|ui| {

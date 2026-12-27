@@ -45,6 +45,8 @@ mod picker;
 mod scripts;
 mod shots;
 mod tabs;
+#[cfg(test)]
+mod testing;
 mod urls;
 mod waits;
 pub use app::run;
@@ -68,7 +70,7 @@ use urls::{address_to_url, page_origin, records_history};
 use waits::WaitJob;
 
 use anyhow::Result;
-use engine::{Bounds, DownloadEvent, DownloadOutcome, Engine, PageView};
+use engine::{Bounds, DownloadEvent, DownloadOutcome, Engine, HostWindow, PageView};
 use ferrox_api::{
     BrowserCommand, BrowserResponse, CaptureOptions, CaptureScope, CommandReceiver, DownloadResult,
     ElementTarget, EventKind, NavOutcome, TextScope, WaitCondition,
@@ -111,8 +113,9 @@ struct BrowserState {
     profile: ferrox_config::ProfileConfig,
     /// Makes this profile's page views; owns its cookies, storage and cache.
     engine: Box<dyn Engine>,
-    /// Kept so new_tab() can create WebView children.
-    window: Arc<winit::window::Window>,
+    /// The window's size, and its call for attention. The engine has the
+    /// window itself.
+    window: Arc<dyn HostWindow>,
     /// Where each part of the chrome goes; the page gets what is left.
     layout: Layout,
     /// The chrome's look this frame, from the profile's `[theme]`.
@@ -232,13 +235,45 @@ impl BrowserState {
         window: Arc<winit::window::Window>,
         mcp: bool,
     ) -> Result<Self> {
-        let rt = tokio::runtime::Runtime::new()?;
         let mut storage = StorageHealth::default();
         let store = storage.check(
             "open this profile's history and bookmarks; they will not be saved",
             open_store_for_profile(&profile.name),
         );
+        let data_dir = ferrox_config::profile_dir(&profile.name).ok();
+        let download_dir = Some(profile.downloads.dir.trim())
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from);
+        let (download_tx, download_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+        let engine = engine::WebView2::new(window.clone(), data_dir, download_dir, download_tx);
+        let state = Self::with_parts(
+            profile,
+            window,
+            Box::new(engine),
+            download_rx,
+            store,
+            storage,
+            mcp,
+        )?;
+        // The MCP thread reads it from here. One profile per process, set once.
+        let _ = mcp::TOOL_POLICY.set(state.tool_policy.clone());
+        Ok(state)
+    }
 
+    /// The browser on the window, engine and store it is given: what `new`
+    /// makes from the profile, and tests from stand-ins (`testing.rs`).
+    /// `download_rx` is where `engine` reports downloads; `storage` holds a
+    /// failure to open the store, if there was one.
+    fn with_parts(
+        profile: ferrox_config::ProfileConfig,
+        window: Arc<dyn HostWindow>,
+        mut engine: Box<dyn Engine>,
+        download_rx: mpsc::UnboundedReceiver<DownloadEvent>,
+        store: Option<ferrox_store::Store>,
+        mut storage: StorageHealth,
+        mcp: bool,
+    ) -> Result<Self> {
+        let rt = tokio::runtime::Runtime::new()?;
         let audit = audit::AuditLog::load(store.as_ref(), &mut storage);
         let keeps_session = profile.startup.restore_session && !mcp;
         if let Some(s) = &store {
@@ -264,22 +299,14 @@ impl BrowserState {
             }
         }
 
-        let data_dir = ferrox_config::profile_dir(&profile.name).ok();
-        let download_dir = Some(profile.downloads.dir.trim())
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from);
-        let (download_tx, download_rx) = mpsc::unbounded_channel::<DownloadEvent>();
-        let mut engine: Box<dyn Engine> =
-            Box::new(engine::WebView2::new(data_dir, download_dir, download_tx));
-
         let layout = Layout::from_ui(&profile.ui);
         let theme = Theme::from_config(&profile.theme);
-        let size = window.inner_size().to_logical::<u32>(window.scale_factor());
+        let (width, height) = window.logical_size();
         // The first tab, with nothing open beside or below it yet.
-        let bounds = layout.page_rect(size.width, size.height, |c| {
+        let bounds = layout.page_rect(width, height, |c| {
             matches!(c, Component::Toolbar | Component::Tabs | Component::Status)
         });
-        let (view, event_rx) = new_view(engine.as_mut(), &window, bounds)?;
+        let (view, event_rx) = new_view(engine.as_mut(), bounds)?;
         let (mcp_js_tx, mcp_js_rx) = mpsc::unbounded_channel::<(u64, String)>();
         let (mcp_cap_tx, mcp_cap_rx) = mpsc::unbounded_channel::<(u64, Result<Vec<u8>, String>)>();
         let (full_page_tx, full_page_rx) = mpsc::unbounded_channel::<(u64, FullPageEvent)>();
@@ -288,7 +315,7 @@ impl BrowserState {
         let (element_tx, element_rx) = mpsc::unbounded_channel::<(u64, ElementShotEvent)>();
         let initial_tab = TabState::new(view, event_rx, "tab-0".to_string());
 
-        let state = Self {
+        Ok(Self {
             rt,
             store,
             profile,
@@ -352,10 +379,7 @@ impl BrowserState {
             wait_rx,
             waits: Vec::new(),
             next_wait_id: 0,
-        };
-        // The MCP thread reads it from here. One profile per process, set once.
-        let _ = mcp::TOOL_POLICY.set(state.tool_policy.clone());
-        Ok(state)
+        })
     }
 
     fn tab(&self) -> &TabState {
@@ -439,11 +463,8 @@ impl BrowserState {
     }
 
     fn page_rect(&self, showing: impl Fn(Component) -> bool) -> Bounds {
-        let size = self
-            .window
-            .inner_size()
-            .to_logical::<u32>(self.window.scale_factor());
-        self.layout.page_rect(size.width, size.height, showing)
+        let (width, height) = self.window.logical_size();
+        self.layout.page_rect(width, height, showing)
     }
 
     /// Recompute and apply bounds to one tab's WebView.
@@ -657,9 +678,8 @@ impl BrowserState {
     }
 }
 
-// Most tests sit beside the code they test, in each module. Only the parts
-// that need neither a window nor a WebView can be tested; the rest holds a
-// `wry::WebView` and cannot run headless.
+// Most tests sit beside the code they test, in each module. What needs the
+// whole browser gets it from `testing.rs`, on a stand-in window and engine.
 #[cfg(test)]
 mod tests {
     /// Every symbol the chrome draws must be in egui's bundled fonts, or it

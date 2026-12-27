@@ -24,6 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
 use wry::{
@@ -42,18 +43,39 @@ pub(crate) struct Bounds {
     pub height: u32,
 }
 
+/// What the shell asks of the window it lives in, apart from drawing. The
+/// engine is what needs the real window, to put page views in; everything else
+/// needs only this, so a test can stand in for it.
+pub(crate) trait HostWindow {
+    /// Width and height of the contents, in logical pixels.
+    fn logical_size(&self) -> (u32, u32);
+    /// Tell the user the window wants them, if it is not in front.
+    fn request_attention(&self);
+}
+
+impl HostWindow for winit::window::Window {
+    fn logical_size(&self) -> (u32, u32) {
+        let size = self.inner_size().to_logical::<u32>(self.scale_factor());
+        (size.width, size.height)
+    }
+
+    fn request_attention(&self) {
+        self.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+    }
+}
+
 /// Called with a script's result, JSON-encoded as the engine returns it.
 /// `Fn + Send` because that is what `wry` takes; it is still called once.
 pub(crate) type ScriptDone = Box<dyn Fn(String) + Send + 'static>;
 /// Called with a PNG of the viewport, or why there is none.
 pub(crate) type CaptureDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + 'static>;
 
-/// Makes page views for one profile. Owns whatever the engine keeps per
-/// profile — for WebView2, the user-data directory with its cookies and cache.
+/// Makes page views for one profile, in the window it was made for. Owns
+/// whatever the engine keeps per profile — for WebView2, the user-data
+/// directory with its cookies and cache.
 pub(crate) trait Engine {
     fn new_view(
         &mut self,
-        window: &winit::window::Window,
         bounds: Bounds,
         events: UnboundedSender<PageEvent>,
     ) -> anyhow::Result<Box<dyn PageView>>;
@@ -148,6 +170,8 @@ pub(crate) trait PageView {
 
 /// WebView2 through `wry`, one user-data directory per profile.
 pub(crate) struct WebView2 {
+    /// Where the views go, as native child windows.
+    window: Arc<winit::window::Window>,
     context: wry::WebContext,
     downloads: Downloads,
 }
@@ -180,11 +204,13 @@ impl WebView2 {
     /// Downloads are saved in `download_dir` when given, and reported to
     /// `downloads`.
     pub(crate) fn new(
+        window: Arc<winit::window::Window>,
         data_dir: Option<PathBuf>,
         download_dir: Option<PathBuf>,
         downloads: UnboundedSender<DownloadEvent>,
     ) -> Self {
         Self {
+            window,
             context: wry::WebContext::new(data_dir),
             downloads: Downloads {
                 events: downloads,
@@ -208,7 +234,6 @@ fn rect(b: Bounds) -> Rect {
 impl Engine for WebView2 {
     fn new_view(
         &mut self,
-        window: &winit::window::Window,
         bounds: Bounds,
         events: UnboundedSender<PageEvent>,
     ) -> anyhow::Result<Box<dyn PageView>> {
@@ -221,7 +246,7 @@ impl Engine for WebView2 {
         let became_download = Rc::new(Cell::new(false));
         let cleared = became_download.clone();
 
-        let builder = WebViewBuilder::new_as_child(window)
+        let builder = WebViewBuilder::new_as_child(&*self.window)
             .with_bounds(rect(bounds))
             .with_url("about:blank")
             .with_web_context(&mut self.context)

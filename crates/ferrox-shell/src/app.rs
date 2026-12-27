@@ -588,3 +588,24 @@ impl ApplicationHandler for App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One thing per press, the find bar first; with nothing open the key is
+    /// the page's.
+    #[test]
+    fn escape_closes_one_thing_at_a_time() {
+        let mut b = crate::testing::Browser::new(1000, 640, |_| {});
+        b.state.tab_mut().find_bar_open = true;
+        b.state.group_input = Some("Wo".into());
+        assert!(handle_escape(Some(&mut b.state)));
+        assert!(!b.state.tab().find_bar_open);
+        assert!(b.state.group_input.is_some());
+        assert!(handle_escape(Some(&mut b.state)));
+        assert!(b.state.group_input.is_none());
+        assert!(!handle_escape(Some(&mut b.state)));
+        assert!(!handle_escape(None));
+    }
+}

@@ -49,6 +49,7 @@ each other through `use crate::*`: `lib.rs` imports what they share.
 | `app.rs` | `run`, `Startup`, `Ui` (with `Ui::renderer`: egui's output → the softbuffer), `App`, the winit `ApplicationHandler` — see "Event loop". `POLL_INTERVAL`, `IDLE_WAIT`, `wake_loop`, `handle_escape` |
 | `picker.rs` | The profile picker, `choose_startup`, `resolve_startup_profile` |
 | `tabs.rs` | `TabState` (per-tab state, navigation, history recording, the AI request, its `poll()`), `PageEvent`, `LoadOutcome`, `PermissionAsk`, `InternalPage`, `TabGroup` and `StripMenu`, the model's tab marker (`marks_tab`, `step_words`), `new_view`; opening, closing, switching, suspending and grouping tabs |
+| `testing.rs` (tests only) | `Browser`: a real `BrowserState` on a stand-in window and engine, with the chrome drawn and pressed headlessly |
 | `downloads.rs` | `Download`, `human_bytes`, the shelf |
 | `chat.rs` | `ChatEntry`, `AiStreamEvent`, `ai_model`, `chat_history`, asking the sidebar's model |
 | `persist.rs` | Saving and restoring the session; `StorageHealth`, `open_store_for_profile` |
@@ -686,7 +687,9 @@ thick each one is (`Sizes`). Two things read it:
 
 Every panel has an exact size, because the WebView is a native window above
 egui: a panel that grew past what `page_rect` allowed for would slide under
-the page. (The sidebar used to be resizable to 500 px while the page made room
+the page. A test checks every bar for it, pixel by pixel. A frame's stroke counts
+towards a panel's height, which once put the permission bar's edge under the
+page. (The sidebar used to be resizable to 500 px while the page made room
 for 300, so a wider sidebar went under the page; and the find bar was an egui
 `Area` over the page's corner, so Ctrl+F opened a bar no one could see. It is
 now a component under the toolbar, and the page moves down while it is
@@ -824,7 +827,9 @@ runs before egui sees the key. Quitting is the window close button or Alt+F4.
 
 ## Testing
 
-155 tests, covering everything here that runs without a window: the tool
+204 tests, covering everything here but WebView2 and the event loop. The whole
+chrome is drawn, pressed and pictured through `testing.rs` (see
+[development.md](../development.md#tests-that-use-the-chrome)). Also: the tool
 policy (allow, deny, unknown names, the filtered lists), the audit
 log (arguments, outcomes, a command finished or never answered), `address_to_url`,
 `page_origin`, `build_visuals` (including the readability guard on
@@ -848,13 +853,10 @@ decoding each returned block and reading its dimensions back out of the encoded
 image. That script is not in the repo; it needs a window and a network round
 trip, which is exactly what `cargo test --workspace` promises not to need.
 
-The rest of the crate still cannot be tested in place — it holds a
-`wry::WebView` and needs a window and an event loop. The way to keep growing
-coverage is to split the decision out of the event handler: `choose_startup` is
-the pure half of `resolve_startup_profile` and is tested, while
-`resolve_startup_profile` itself only adds the filesystem. `handle_escape` is the
-same shape but takes a `&mut BrowserState`, so it is centralised and readable but
-not yet reachable from a test.
+What is left untested is WebView2 and the event loop. Keep decisions out of the
+event handler: `choose_startup` is the pure half of `resolve_startup_profile`,
+which itself only adds the filesystem, and `handle_escape` takes a
+`&mut BrowserState`, which a test can make.
 
 ## Dependencies
 

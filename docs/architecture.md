@@ -217,7 +217,8 @@ Worth knowing before changing anything:
 - **The chrome is drawn on the CPU, on purpose.** `egui_software_backend`
   rasterises it into a softbuffer. A GPU renderer would cost 80–280 MB to
   draw a toolbar; see [performance.md](performance.md).
-- **Most of `ferrox-shell` cannot be tested in place.** It holds a `wry::WebView`
-  and needs a window and an event loop, so the 191 tests it does have cover only
-  what is reachable without one. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
+- **What needs WebView2 or the event loop is not unit-tested.** The rest of
+  `ferrox-shell` is reachable: `testing.rs` builds a real `BrowserState` on a
+  stand-in window (`HostWindow`) and engine (`Engine`), so tests draw and
+  press the whole chrome. It has 204 tests. Elsewhere: `ferrox-api` (40), `ferrox-ai` (28),
   `ferrox-config` (17), the `ferrox` binary (6), `ferrox-net` (4), `ferrox-store` (22).
