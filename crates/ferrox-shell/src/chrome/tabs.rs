@@ -342,7 +342,9 @@ fn apply_tab_actions(
         state.close_tab_at(i);
     }
     if let Some(menu) = menu {
+        // A name being typed is given up, and the tab it was for with it.
         state.group_input = None;
+        state.group_input_tab = None;
         state.strip_menu = Some(menu);
     }
 }

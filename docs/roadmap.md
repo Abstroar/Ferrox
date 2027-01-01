@@ -291,10 +291,11 @@ and confirmation now sit inside it.
 
 Not urgent, but it compounds.
 
-- ~~**Test the chrome.**~~ **Done** (2026-12-27): `chrome/tests.rs` presses
-  the bars' buttons and checks what the browser and the page were told. Not
-  covered yet: the sidebar's panes, the tab menus, the `ferrox://` pages and
-  the profile picker.
+- ~~**Test the chrome.**~~ **Done** (2027-01-01): tests in `chrome/` press the
+  bars' buttons, the tab menus, the sidebar's panes, the `ferrox://` pages and
+  the profile picker, and check what the browser, the store and the page were
+  told. What the window does with the picker's choice (`app.rs`) and the
+  keyboard shortcuts other than Escape are not covered.
 - **The chrome for screen readers.** The development tools turn on egui's
   AccessKit tree in their builds only. Turning it on for every build, and
   connecting it to Windows UI Automation (`egui-winit`'s `accesskit`

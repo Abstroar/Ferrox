@@ -97,7 +97,12 @@ impl BrowserState {
     /// on the model it started with.
     pub(crate) fn set_ai_model(&mut self, model: &str) {
         self.profile.ai.model = Some(model.to_string());
-        if let Err(e) = ferrox_config::save_profile(&self.profile) {
+        // An open settings form holds the whole profile: saving it must not
+        // bring the old model back.
+        if let Some(form) = &mut self.pages.settings {
+            form.ai.model = self.profile.ai.model.clone();
+        }
+        if let Err(e) = (self.save_profile)(&self.profile) {
             tracing::error!(
                 "could not save the model choice for '{}': {e:#}",
                 self.profile.name

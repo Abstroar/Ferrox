@@ -106,6 +106,9 @@ enum SidebarTab {
     Activity,
 }
 
+/// How a profile is written to disk.
+type SaveProfile = Box<dyn Fn(&ferrox_config::ProfileConfig) -> Result<()>>;
+
 // ── Browser state ─────────────────────────────────────────────────────────────
 
 struct BrowserState {
@@ -117,6 +120,9 @@ struct BrowserState {
     /// The window's size, and its call for attention. The engine has the
     /// window itself.
     window: Arc<dyn HostWindow>,
+    /// Writes a changed profile to its `config.toml`. Tests replace it, so
+    /// that none of them writes a real profile.
+    save_profile: SaveProfile,
     /// Where each part of the chrome goes; the page gets what is left.
     layout: Layout,
     /// The chrome's look this frame, from the profile's `[theme]`.
@@ -322,6 +328,7 @@ impl BrowserState {
             profile,
             engine,
             window,
+            save_profile: Box::new(ferrox_config::save_profile),
             layout,
             theme,
             page_shown: None,
@@ -641,7 +648,7 @@ impl BrowserState {
 
     /// Save the settings form and apply what can change while running.
     fn apply_settings(&mut self, new: ferrox_config::ProfileConfig) -> Result<(), String> {
-        ferrox_config::save_profile(&new).map_err(|e| format!("{e:#}"))?;
+        (self.save_profile)(&new).map_err(|e| format!("{e:#}"))?;
         let old = std::mem::replace(&mut self.profile, new);
         let p = &self.profile;
         self.keeps_session = p.startup.restore_session && !self.mcp;
@@ -661,6 +668,15 @@ impl BrowserState {
         Ok(())
     }
 
+    /// Every tab on `url` shows its star filled, or empty.
+    fn set_star(&mut self, url: &str, bookmarked: bool) {
+        for tab in &mut self.tabs {
+            if tab.current_url == url {
+                tab.is_bookmarked = bookmarked;
+            }
+        }
+    }
+
     fn toggle_bookmark(&mut self) {
         let url = self.tab().current_url.clone();
         let title = if self.tab().page_title.is_empty() {
@@ -678,11 +694,13 @@ impl BrowserState {
                     store.add_bookmark(&url, title.as_deref()),
                 );
             }
+            // A star that cannot be read is left as it was.
             let bookmarked = self
                 .storage
-                .check("read bookmarks", store.is_bookmarked(&url))
-                .unwrap_or(false);
-            self.tabs[self.active_tab].is_bookmarked = bookmarked;
+                .check("read bookmarks", store.is_bookmarked(&url));
+            if let Some(bookmarked) = bookmarked {
+                self.set_star(&url, bookmarked);
+            }
         }
         self.bookmarks_dirty = true;
     }

@@ -4,7 +4,13 @@
 
 mod bars;
 mod layout;
+#[cfg(test)]
+mod menu_tests;
+#[cfg(test)]
+mod page_tests;
 mod sidebar;
+#[cfg(test)]
+mod sidebar_tests;
 #[cfg(test)]
 mod snapshot;
 mod tabs;

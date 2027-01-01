@@ -552,14 +552,11 @@ fn bookmarks(ui: &mut egui::Ui, state: &mut BrowserState) {
         }
         BookmarkAction::Remove(url) => {
             if let Some(store) = &state.store {
-                state
+                let removed = state
                     .storage
                     .check("remove bookmark", store.remove_bookmark(&url));
-                // A tab on that page shows its star empty again.
-                for tab in &mut state.tabs {
-                    if tab.current_url == url {
-                        tab.is_bookmarked = false;
-                    }
+                if removed.is_some() {
+                    state.set_star(&url, false);
                 }
             }
             state.refresh_bookmarks();

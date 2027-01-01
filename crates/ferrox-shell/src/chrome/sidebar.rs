@@ -243,12 +243,12 @@ pub(crate) fn draw_bookmarks_pane(ui: &mut egui::Ui, state: &mut BrowserState) {
         }
         if let Some(url) = remove_url {
             if let Some(store) = &state.store {
-                state
+                let removed = state
                     .storage
                     .check("remove the bookmark", store.remove_bookmark(&url));
-            }
-            if state.tab().current_url == url {
-                state.tab_mut().is_bookmarked = false;
+                if removed.is_some() {
+                    state.set_star(&url, false);
+                }
             }
             state.bookmarks_dirty = true;
             state.refresh_bookmarks();

@@ -7,11 +7,12 @@
 //! test as it would fail the user. What reached the page is in [`View`].
 //!
 //! Nothing here touches the disk or the network: the browser is started as
-//! with `--mcp`, which never saves a session. A test must not press Save on
-//! the settings page, which writes the profile.
+//! with `--mcp`, which never saves a session, and what it would write to the
+//! profile's `config.toml` is kept in [`Saves`] instead.
 
 use crate::engine::{CaptureDone, ScriptDone};
 use crate::*;
+use ferrox_config::ProfileConfig;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -66,11 +67,20 @@ impl PageView for FakeView {
     }
 }
 
+/// The profiles the browser asked to have written.
+#[derive(Default)]
+pub(crate) struct Saves {
+    pub written: RefCell<Vec<ProfileConfig>>,
+    /// Set to make every write from now on fail with this.
+    pub fail: RefCell<Option<&'static str>>,
+}
+
 /// What the engine made and was asked, shared with the test.
 #[derive(Default)]
 struct EngineLog {
     views: RefCell<Vec<Rc<View>>>,
     cancelled: RefCell<Vec<u64>>,
+    download_dirs: RefCell<Vec<Option<PathBuf>>>,
 }
 
 struct FakeEngine(Rc<EngineLog>);
@@ -91,7 +101,9 @@ impl Engine for FakeEngine {
         self.0.cancelled.borrow_mut().push(id);
         true
     }
-    fn set_download_dir(&mut self, _: Option<PathBuf>) {}
+    fn set_download_dir(&mut self, dir: Option<PathBuf>) {
+        self.0.download_dirs.borrow_mut().push(dir);
+    }
 }
 
 struct FakeWindow {
@@ -113,6 +125,10 @@ pub(crate) const PAGE: [u8; 4] = [0xF8, 0xF8, 0xF8, 255];
 /// A browser under test.
 pub(crate) struct Browser {
     pub state: BrowserState,
+    pub saves: Rc<Saves>,
+    /// When set, the window shows the profile picker, as before a profile is
+    /// chosen, and not the chrome.
+    pub picker: Option<ProfilePickerState>,
     ctx: egui::Context,
     engine: Rc<EngineLog>,
     width: u32,
@@ -153,7 +169,7 @@ impl Browser {
         ctx.set_fonts(chrome::fonts(&profile.theme));
         let engine = Rc::new(EngineLog::default());
         let (_, download_rx) = mpsc::unbounded_channel();
-        let state = BrowserState::with_parts(
+        let mut state = BrowserState::with_parts(
             profile,
             Arc::new(FakeWindow { width, height }),
             Box::new(FakeEngine(engine.clone())),
@@ -163,8 +179,19 @@ impl Browser {
             true,
         )
         .unwrap();
+        let saves = Rc::new(Saves::default());
+        let to = saves.clone();
+        state.save_profile = Box::new(move |profile| {
+            if let Some(why) = *to.fail.borrow() {
+                anyhow::bail!(why);
+            }
+            to.written.borrow_mut().push(profile.clone());
+            Ok(())
+        });
         let mut browser = Self {
             state,
+            saves,
+            picker: None,
             ctx,
             engine,
             width,
@@ -191,6 +218,10 @@ impl Browser {
         self.engine.cancelled.borrow().clone()
     }
 
+    pub(crate) fn download_dirs(&self) -> Vec<Option<PathBuf>> {
+        self.engine.download_dirs.borrow().clone()
+    }
+
     /// Draw one frame with this input.
     pub(crate) fn frame(&mut self, events: Vec<egui::Event>) {
         let input = egui::RawInput {
@@ -202,7 +233,11 @@ impl Browser {
             ..Default::default()
         };
         let state = &mut self.state;
-        let output = self.ctx.run_ui(input, |ui| draw_chrome(ui, state));
+        let picker = &mut self.picker;
+        let output = self.ctx.run_ui(input, |ui| match picker {
+            Some(picker) => draw_profile_picker(ui, picker),
+            None => draw_chrome(ui, state),
+        });
         if let Some(tree) = &output.platform_output.accesskit_update {
             self.widgets = tree.nodes.iter().filter_map(widget).collect();
         }
@@ -265,6 +300,12 @@ impl Browser {
         self.widgets.iter().any(|w| w.name == name)
     }
 
+    /// Whether a widget with this name can be pressed: on the window and not
+    /// greyed out.
+    pub(crate) fn can_press(&self, name: &str) -> bool {
+        self.widgets.iter().any(|w| w.pressable && w.name == name)
+    }
+
     /// Where the first widget whose accessible name matches is.
     pub(crate) fn rect_where(&self, matches: impl Fn(&str) -> bool) -> egui::Rect {
         let found = self.widgets.iter().find(|w| matches(&w.name));
@@ -273,13 +314,40 @@ impl Browser {
 
     /// Press the one button or field with this accessible name.
     pub(crate) fn click(&mut self, name: &str) {
-        let found: Vec<egui::Pos2> = self
+        let pos = self.only(name).center();
+        self.press(pos, egui::PointerButton::Primary);
+    }
+
+    /// Right-click it, as for a menu, or middle-click it.
+    pub(crate) fn click_with(&mut self, name: &str, button: egui::PointerButton) {
+        let pos = self.only(name).center();
+        self.press(pos, button);
+    }
+
+    /// Press the button named `name` on the same row as the widget named
+    /// `row`, where every row of a list has one.
+    pub(crate) fn click_beside(&mut self, name: &str, row: &str) {
+        let y = self.only(row).center().y;
+        let off = |w: &&Widget| (w.rect.center().y - y).abs();
+        let pos = self
             .widgets
             .iter()
             .filter(|w| w.pressable && w.name == name)
-            .map(|w| w.rect.center())
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+            .expect("no such widget")
+            .rect
+            .center();
+        self.press(pos, egui::PointerButton::Primary);
+    }
+
+    fn only(&self, name: &str) -> egui::Rect {
+        let found: Vec<egui::Rect> = self
+            .widgets
+            .iter()
+            .filter(|w| w.pressable && w.name == name)
+            .map(|w| w.rect)
             .collect();
-        let [pos] = found[..] else {
+        let [rect] = found[..] else {
             let names: Vec<&str> = self
                 .widgets
                 .iter()
@@ -291,17 +359,33 @@ impl Browser {
                 found.len()
             );
         };
-        let button = |pressed| egui::Event::PointerButton {
+        rect
+    }
+
+    fn press(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+        let event = |pressed| egui::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button,
             pressed,
             modifiers: Default::default(),
         };
         self.frame(vec![egui::Event::PointerMoved(pos)]);
-        self.frame(vec![button(true)]);
-        self.frame(vec![button(false)]);
+        self.frame(vec![event(true)]);
+        self.frame(vec![event(false)]);
         self.frame(vec![egui::Event::PointerGone]);
         self.settle();
+    }
+
+    /// Replace what the focused field holds, then press Enter.
+    pub(crate) fn retype_and_enter(&mut self, text: &str) {
+        self.frame(vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        self.type_and_enter(text);
     }
 
     /// Type into the focused field, then press Enter.
@@ -331,7 +415,9 @@ impl Browser {
 fn widget((_, node): &(egui::accesskit::NodeId, egui::accesskit::Node)) -> Option<Widget> {
     use egui::accesskit::Action;
     let bounds = node.bounds()?;
-    let name = node.label().or(node.placeholder()).or(node.value())?;
+    // A field with no hint has an empty placeholder: it goes by what it holds.
+    let hint = node.placeholder().filter(|p| !p.is_empty());
+    let name = node.label().or(hint).or(node.value()).unwrap_or_default();
     Some(Widget {
         name: name.to_string(),
         rect: egui::Rect::from_min_max(

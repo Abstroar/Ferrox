@@ -195,7 +195,10 @@ impl BrowserState {
                             .storage
                             .check("save the bookmark", store.add_bookmark(&url, Some(&title)))
                         {
-                            Some(()) => BrowserResponse::Ok,
+                            Some(()) => {
+                                self.set_star(&url, true);
+                                BrowserResponse::Ok
+                            }
                             None => BrowserResponse::Error(
                                 self.storage.error.clone().unwrap_or_default(),
                             ),

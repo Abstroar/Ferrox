@@ -380,6 +380,7 @@ impl ApplicationHandler for App {
                                 }
                                 "g" | "G" if st.shift_held => {
                                     st.group_input = Some(String::new());
+                                    st.group_input_tab = None;
                                     window.request_redraw();
                                 }
                                 _ => {}
