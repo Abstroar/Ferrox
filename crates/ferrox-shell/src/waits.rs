@@ -1,5 +1,6 @@
 //! `browser_wait_for`: a job that probes the page until its condition holds.
 
+use crate::netidle::{Holding, NetState};
 use crate::*;
 
 // `browser_wait_for` cannot be one script: WebView2 does not await a promise,
@@ -19,6 +20,9 @@ const WAIT_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 /// the page navigated, and WebView2 never calls back for it — and another is
 /// sent in its place.
 const WAIT_PROBE_LOST: Duration = Duration::from_secs(2);
+
+/// Longest a settled page is held for the network, in all.
+const WAIT_NET_HOLD: Duration = Duration::from_secs(5);
 
 /// The probe for `condition`, its arguments a JSON literal like every page script's.
 fn wait_script(condition: &WaitCondition) -> String {
@@ -59,6 +63,21 @@ pub(crate) struct WaitJob {
     pub(crate) misses: u32,
     /// What the latest probe saw — the substance of a timeout's reply.
     last_seen: Option<String>,
+    /// Whether this waits only for the page to settle, and so for its
+    /// requests too.
+    settled: bool,
+    /// When requests first held the wait. Never reset: `WAIT_NET_HOLD` is
+    /// for the wait's whole life.
+    held_since: Option<Instant>,
+    /// Set while the latest answer was a settled page held for its requests.
+    held: Option<Held>,
+}
+
+struct Held {
+    /// What that probe saw.
+    seen: String,
+    /// The tab's document then: what settled is gone once another loads.
+    document: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +134,23 @@ fn parse_wait_probe(raw: &str) -> ProbeResult {
     }
 }
 
+/// What a settled reply says of the requests it did not wait out; empty when
+/// there are none.
+fn network_note(net: &NetState) -> String {
+    let mut out = String::new();
+    if let Some(Holding::Open(url)) = net.hold {
+        out.push_str(&format!("\nRequests were still going: {url}"));
+    }
+    if let Some(first) = net.ignored.first() {
+        let n = net.ignored.len();
+        let (s, were) = if n == 1 { ("", "was") } else { ("s", "were") };
+        out.push_str(&format!(
+            "\n{n} request{s} open over 5 s {were} ignored: {first}"
+        ));
+    }
+    out
+}
+
 /// The reply to a wait that succeeded.
 fn wait_met_message(
     seen: &str,
@@ -167,6 +203,9 @@ impl BrowserState {
             probe: WaitProbe::Due(now),
             misses: 0,
             last_seen: None,
+            settled: matches!(condition, WaitCondition::Settled { .. }),
+            held_since: None,
+            held: None,
         };
         self.next_wait_id += 1;
         self.waits.push(job);
@@ -180,10 +219,7 @@ impl BrowserState {
                 continue; // a late probe for a wait that already ended
             };
             match parse_wait_probe(&raw) {
-                ProbeResult::Met(seen) => {
-                    let job = self.waits.swap_remove(i);
-                    self.finish_wait(job, &seen);
-                }
+                ProbeResult::Met(seen) => self.met(i, seen),
                 ProbeResult::Failed(reason) => {
                     let job = self.waits.swap_remove(i);
                     let _ = job.reply.send(BrowserResponse::Error(reason));
@@ -192,6 +228,7 @@ impl BrowserState {
                     let job = &mut self.waits[i];
                     job.misses += 1;
                     job.last_seen = Some(seen);
+                    job.held = None;
                     job.probe = WaitProbe::Due(Instant::now() + WAIT_PROBE_INTERVAL);
                 }
             }
@@ -207,11 +244,29 @@ impl BrowserState {
                 ));
                 continue;
             };
+            // The gaps between a polling page's requests are shorter than the
+            // probe interval: probe again as soon as one opens.
+            let job = &mut self.waits[i];
+            if job.held.is_some()
+                && matches!(job.probe, WaitProbe::Due(_))
+                && self.tabs[idx].net.state(now).hold.is_none()
+            {
+                job.probe = WaitProbe::Due(now);
+            }
             let job = &self.waits[i];
             match next_wait_action(job.probe, job.deadline, now) {
                 WaitAction::Wait => {}
                 WaitAction::GiveUp => {
+                    let document = self.tabs[idx].documents;
                     let job = self.waits.swap_remove(i);
+                    // Settled but for the network is settled: holding must
+                    // not turn a success into a failure.
+                    if let Some(held) = job.held.as_ref().filter(|h| h.document == document) {
+                        let mut seen = held.seen.clone();
+                        seen.push_str(&network_note(&self.tabs[idx].net.state(now)));
+                        self.finish_wait(job, &seen);
+                        continue;
+                    }
                     let message = wait_timeout_message(
                         job.deadline.duration_since(job.started),
                         job.last_seen.as_deref(),
@@ -239,6 +294,31 @@ impl BrowserState {
         }
     }
 
+    /// The probe says the condition holds. A settled wait also holds for the
+    /// page's requests, for at most `WAIT_NET_HOLD`; any other ends here.
+    fn met(&mut self, i: usize, mut seen: String) {
+        let now = Instant::now();
+        let job = &mut self.waits[i];
+        let tab = self.tabs.iter().find(|t| t.tab_id == job.tab_id);
+        if let Some(tab) = tab.filter(|_| job.settled) {
+            let since = job.held_since.unwrap_or(now);
+            let net = tab.net.state(now);
+            if net.hold.is_some() && now.duration_since(since) < WAIT_NET_HOLD {
+                job.held_since = Some(since);
+                job.held = Some(Held {
+                    seen,
+                    document: tab.documents,
+                });
+                job.misses += 1;
+                job.probe = WaitProbe::Due(now + WAIT_PROBE_INTERVAL);
+                return;
+            }
+            seen.push_str(&network_note(&net));
+        }
+        let job = self.waits.swap_remove(i);
+        self.finish_wait(job, &seen);
+    }
+
     fn finish_wait(&self, job: WaitJob, seen: &str) {
         let now_url = self
             .tab_index(&job.tab_id)
@@ -252,6 +332,7 @@ impl BrowserState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netidle::{LONG_RUNNING, SETTLE};
 
     #[test]
     fn a_wait_probe_carries_its_condition_as_json() {
@@ -317,6 +398,249 @@ mod tests {
             next_wait_action(WaitProbe::InFlight(now), now, now),
             WaitAction::GiveUp
         );
+    }
+
+    use crate::netidle::NetEvent;
+    use crate::testing::Browser;
+    use crate::{LoadOutcome, PageEvent};
+
+    const MET: &str = r#"{"met":true,"observed":"The page has settled."}"#;
+    const NOT_YET: &str = r#"{"met":false,"observed":"The page is still changing."}"#;
+
+    /// A browser whose tab the model has used, with a wait under way.
+    fn waiting(condition: WaitCondition) -> (Browser, oneshot::Receiver<BrowserResponse>) {
+        let mut b = Browser::new(900, 600, |_| {});
+        b.state.tab_mut().watch_network();
+        let (tx, rx) = oneshot::channel();
+        b.state.start_wait(&condition, Duration::from_secs(20), tx);
+        b.state.poll_waits();
+        (b, rx)
+    }
+
+    fn settled() -> (Browser, oneshot::Receiver<BrowserResponse>) {
+        waiting(WaitCondition::Settled {
+            quiet: Duration::from_millis(500),
+        })
+    }
+
+    fn answer(b: &mut Browser, probe: &str) {
+        let id = b.state.waits[0].id;
+        b.state.wait_tx.send((id, probe.to_string())).unwrap();
+        b.state.poll_waits();
+    }
+
+    fn request(b: &mut Browser, id: &str, url: &str, age: Duration) {
+        let event = NetEvent::Sent {
+            id: id.into(),
+            url: url.into(),
+            kind: "Fetch".into(),
+        };
+        b.state.tab_mut().net.apply(event, Instant::now() - age);
+    }
+
+    fn finish(b: &mut Browser, id: &str, ago: Duration) {
+        let event = NetEvent::Done { id: id.into() };
+        b.state.tab_mut().net.apply(event, Instant::now() - ago);
+    }
+
+    fn text(rx: &mut oneshot::Receiver<BrowserResponse>) -> String {
+        match rx.try_recv() {
+            Ok(BrowserResponse::Text(t)) => t,
+            other => panic!("expected a success, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_settled_wait_holds_while_a_request_is_open_and_ends_once_it_is_done() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/d?token=s", Duration::ZERO);
+        answer(&mut b, MET);
+        assert!(rx.try_recv().is_err(), "held");
+        let job = &b.state.waits[0];
+        assert_eq!(job.misses, 1);
+        assert!(
+            matches!(job.probe, WaitProbe::Due(_)),
+            "the page is probed again"
+        );
+        finish(&mut b, "1", SETTLE);
+        answer(&mut b, MET);
+        assert!(text(&mut rx).starts_with("After "), "not `Already so`");
+    }
+
+    #[test]
+    fn a_request_that_just_ended_holds_a_settled_wait() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/", Duration::ZERO);
+        finish(&mut b, "1", Duration::ZERO);
+        answer(&mut b, MET);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_settled_wait_is_never_held_longer_than_five_seconds_in_all() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/d?token=s", Duration::ZERO);
+        answer(&mut b, MET);
+        // The page changing again does not start the five seconds over.
+        answer(&mut b, NOT_YET);
+        *b.state.waits[0].held_since.as_mut().unwrap() -= WAIT_NET_HOLD;
+        request(
+            &mut b,
+            "2",
+            "https://a.example/next?token=s",
+            Duration::ZERO,
+        );
+        answer(&mut b, MET);
+        let reply = text(&mut rx);
+        assert!(
+            reply.ends_with("Requests were still going: a.example/next"),
+            "{reply}"
+        );
+        assert!(!reply.contains("token"), "{reply}");
+    }
+
+    #[test]
+    fn a_request_open_over_five_seconds_does_not_hold_and_is_named() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/poll", LONG_RUNNING);
+        answer(&mut b, MET);
+        let reply = text(&mut rx);
+        assert!(reply.starts_with("Already so"), "{reply}");
+        assert!(
+            reply.ends_with("1 request open over 5 s was ignored: a.example/poll"),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn a_page_that_polls_does_not_hold_a_wait_once_its_request_is_done() {
+        let (mut b, mut rx) = settled();
+        // A short request every 300 ms: between two, nothing is open.
+        request(&mut b, "1", "https://a.example/poll", Duration::ZERO);
+        finish(&mut b, "1", SETTLE);
+        answer(&mut b, MET);
+        text(&mut rx);
+    }
+
+    #[test]
+    fn a_held_wait_probes_again_as_soon_as_the_requests_allow() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/poll", Duration::ZERO);
+        answer(&mut b, MET);
+        let sent = b.view(0).scripts.borrow().len();
+        finish(&mut b, "1", SETTLE);
+        // Well within the probe interval.
+        b.state.poll_waits();
+        assert_eq!(b.view(0).scripts.borrow().len(), sent + 1);
+        answer(&mut b, MET);
+        text(&mut rx);
+    }
+
+    #[test]
+    fn a_held_wait_succeeds_at_its_deadline() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/d", Duration::ZERO);
+        answer(&mut b, MET);
+        b.state.waits[0].deadline = Instant::now();
+        b.state.poll_waits();
+        let reply = text(&mut rx);
+        assert!(reply.contains("The page has settled."), "{reply}");
+        assert!(
+            reply.ends_with("Requests were still going: a.example/d"),
+            "{reply}"
+        );
+    }
+
+    fn page_event(b: &mut Browser, event: PageEvent) {
+        let sender = b.view(0).events.borrow().clone().unwrap();
+        assert!(sender.send(event).is_ok());
+        let state = &mut b.state;
+        state.tabs[0].poll(&state.rt, &state.store, None, "", &mut state.storage);
+    }
+
+    fn navigation(b: &mut Browser, outcome: LoadOutcome) {
+        let url = "https://a.example/next".to_string();
+        page_event(b, PageEvent::NavStarted(url.clone()));
+        page_event(b, PageEvent::NavFinished { url, outcome });
+    }
+
+    #[test]
+    fn a_wait_held_on_a_page_that_was_then_replaced_does_not_succeed() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/d", Duration::ZERO);
+        answer(&mut b, MET);
+        navigation(&mut b, LoadOutcome::Loaded);
+        b.state.waits[0].deadline = Instant::now();
+        b.state.poll_waits();
+        assert!(
+            matches!(rx.try_recv(), Ok(BrowserResponse::Error(_))),
+            "what settled was the old page"
+        );
+    }
+
+    #[test]
+    fn a_navigation_that_leaves_the_page_in_place_does_not_void_a_held_success() {
+        for outcome in [
+            LoadOutcome::Download,
+            LoadOutcome::Aborted,
+            LoadOutcome::Superseded,
+        ] {
+            let (mut b, mut rx) = settled();
+            request(&mut b, "1", "https://a.example/d", Duration::ZERO);
+            answer(&mut b, MET);
+            // A redirect hop starts again before anything ends.
+            page_event(&mut b, PageEvent::NavStarted("https://a.example/r".into()));
+            navigation(&mut b, outcome);
+            b.state.waits[0].deadline = Instant::now();
+            b.state.poll_waits();
+            text(&mut rx);
+        }
+    }
+
+    #[test]
+    fn a_new_page_does_not_start_the_five_seconds_over() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/d", Duration::ZERO);
+        answer(&mut b, MET);
+        *b.state.waits[0].held_since.as_mut().unwrap() -= WAIT_NET_HOLD;
+        navigation(&mut b, LoadOutcome::Loaded);
+        request(&mut b, "2", "https://a.example/e", Duration::ZERO);
+        answer(&mut b, MET);
+        text(&mut rx);
+    }
+
+    #[test]
+    fn a_wait_whose_page_changed_after_the_hold_fails_at_its_deadline() {
+        let (mut b, mut rx) = settled();
+        request(&mut b, "1", "https://a.example/d", Duration::ZERO);
+        answer(&mut b, MET);
+        answer(&mut b, NOT_YET);
+        b.state.waits[0].deadline = Instant::now();
+        b.state.poll_waits();
+        match rx.try_recv() {
+            Ok(BrowserResponse::Error(e)) => assert!(e.contains("still changing"), "{e}"),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn waits_for_an_element_or_text_do_not_wait_for_requests() {
+        for condition in [
+            WaitCondition::Text {
+                text: "x".into(),
+                visible: true,
+            },
+            WaitCondition::Element {
+                target: ElementTarget::Selector("p".into()),
+                visible: true,
+            },
+        ] {
+            let (mut b, mut rx) = waiting(condition);
+            request(&mut b, "1", "https://a.example/d", Duration::ZERO);
+            request(&mut b, "2", "https://a.example/old", LONG_RUNNING);
+            answer(&mut b, MET);
+            assert_eq!(text(&mut rx), "Already so: The page has settled.");
+        }
     }
 
     #[test]

@@ -176,6 +176,11 @@ pub(crate) trait PageView {
     /// Answer a `PageEvent::PermissionAsked`. An id already answered, or
     /// unknown, is ignored.
     fn answer_permission(&self, id: u64, allow: bool);
+    /// Report the page's requests as `PageEvent::Net` until
+    /// `unwatch_network`. Without it a wait does not see them.
+    fn watch_network(&self);
+    /// Stop reporting requests, and let the engine drop what it keeps for it.
+    fn unwatch_network(&self);
 }
 
 // ── WebView2 ──────────────────────────────────────────────────────────────────
@@ -305,6 +310,8 @@ impl Engine for WebView2 {
         #[cfg(windows)]
         let events_for_permissions = events.clone();
         #[cfg(windows)]
+        let events_for_network = events.clone();
+        #[cfg(windows)]
         if let Err(e) = watch_url_and_history(&webview, events) {
             tracing::warn!("WebView2 URL/history events unavailable: {e}");
         }
@@ -326,6 +333,10 @@ impl Engine for WebView2 {
             webview,
             #[cfg(windows)]
             permissions,
+            #[cfg(windows)]
+            network_events: events_for_network,
+            #[cfg(windows)]
+            network_subscribed: Cell::new(false),
         }))
     }
 
@@ -617,6 +628,79 @@ struct WebView2View {
     /// Permission requests the user has not answered yet.
     #[cfg(windows)]
     permissions: PendingPermissions,
+    /// Where `watch_network` sends requests: the view's own event channel, so
+    /// they stay in order with its navigations.
+    #[cfg(windows)]
+    network_events: UnboundedSender<PageEvent>,
+    /// Whether the handlers are in place; they stay when reporting stops.
+    #[cfg(windows)]
+    network_subscribed: Cell<bool>,
+}
+
+/// Pass the DevTools protocol's request events to `tx`. Nothing arrives until
+/// `Network.enable`.
+#[cfg(windows)]
+fn subscribe_network(
+    webview: &wry::WebView,
+    tx: UnboundedSender<PageEvent>,
+) -> windows::core::Result<()> {
+    use webview2_com::{take_pwstr, DevToolsProtocolEventReceivedEventHandler};
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::System::WinRT::EventRegistrationToken;
+    use wry::WebViewExtWindows;
+
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    for method in [
+        "Network.requestWillBeSent",
+        "Network.loadingFinished",
+        "Network.loadingFailed",
+    ] {
+        let name = HSTRING::from(method);
+        let tx = tx.clone();
+        let mut token = EventRegistrationToken::default();
+        unsafe {
+            core.GetDevToolsProtocolEventReceiver(PCWSTR(name.as_ptr()))?
+                .add_DevToolsProtocolEventReceived(
+                    &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut json = PWSTR::null();
+                        args.ParameterObjectAsJson(&mut json)?;
+                        if let Some(event) = crate::netidle::parse_cdp(method, &take_pwstr(json)) {
+                            let _ = tx.send(PageEvent::Net(event));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+        }
+    }
+    Ok(())
+}
+
+/// A DevTools protocol call whose reply is not needed.
+#[cfg(windows)]
+fn devtools_call(webview: &wry::WebView, method: &str, params: &str) {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::{HSTRING, PCWSTR};
+    use wry::WebViewExtWindows;
+
+    let name = method.to_string();
+    let handler =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |outcome, _| {
+            if let Err(e) = outcome {
+                tracing::debug!("{name} failed: {e}");
+            }
+            Ok(())
+        }));
+    let (wide, params) = (HSTRING::from(method), HSTRING::from(params));
+    let sent = unsafe { webview.controller().CoreWebView2() }.and_then(|core| unsafe {
+        core.CallDevToolsProtocolMethod(PCWSTR(wide.as_ptr()), PCWSTR(params.as_ptr()), &handler)
+    });
+    if let Err(e) = sent {
+        tracing::debug!("{method} was not sent: {e}");
+    }
 }
 
 /// A page's permission requests, held open with a deferral until the user
@@ -808,6 +892,29 @@ impl PageView for WebView2View {
         }
         #[cfg(not(windows))]
         let _ = (id, allow);
+    }
+
+    fn watch_network(&self) {
+        #[cfg(windows)]
+        {
+            if !self.network_subscribed.get() {
+                match subscribe_network(&self.webview, self.network_events.clone()) {
+                    Ok(()) => self.network_subscribed.set(true),
+                    Err(e) => tracing::debug!("cannot watch a page's requests: {e}"),
+                }
+            }
+            // No bodies are kept: only that a request began and ended.
+            devtools_call(
+                &self.webview,
+                "Network.enable",
+                r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#,
+            );
+        }
+    }
+
+    fn unwatch_network(&self) {
+        #[cfg(windows)]
+        devtools_call(&self.webview, "Network.disable", "{}");
     }
 
     fn resume(&self) {

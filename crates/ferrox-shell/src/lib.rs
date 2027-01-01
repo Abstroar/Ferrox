@@ -39,6 +39,7 @@ mod dispatch;
 mod downloads;
 mod gate;
 mod mcp;
+mod netidle;
 mod paint;
 mod pending;
 mod persist;

@@ -201,8 +201,10 @@ pushing is the next section.
 **Browser events are done**: tabs, loads and downloads are logged, read and
 waited for with `browser_events`, and pushed to subscribed clients as
 `browser://events` updates — see
-[llm-integration.md](llm-integration.md#events). Still open: **network idle**
-as an event, and DOM changes beyond what `browser_wait_for` covers.
+[llm-integration.md](llm-integration.md#events). Network idle is part of
+`browser_wait_for` rather than an event: a model is not shown pushes, and a
+wait costs the same call. Still open: DOM changes beyond what
+`browser_wait_for` covers.
 
 ### Better page context
 

@@ -1,6 +1,8 @@
 //! Tabs: per-tab state, groups, the events a page view sends, and opening,
 //! closing, switching and suspending tabs.
 
+use crate::netidle::{NetEvent, NetTracker};
+use crate::urls::same_address;
 use crate::*;
 
 pub(crate) struct TabGroup {
@@ -215,7 +217,24 @@ pub(crate) enum PageEvent {
         kind: i32,
         uri: String,
     },
+    /// A request began or ended, while the view is watching.
+    Net(NetEvent),
 }
+
+/// A navigation that may not load a new document.
+enum SameDocMove {
+    /// To this address, which has a `#fragment`.
+    Fragment(String),
+    /// Back or forward, which `pushState` entries make same-document.
+    /// `changed`: when the history moved. If the address stayed the same that
+    /// is the only sign of it.
+    History { changed: Option<Instant> },
+}
+
+/// How long after the history moves a back or forward that started no new
+/// document is taken to be over. `NavStarted` for one that does comes first or
+/// within this.
+const HISTORY_MOVE_GRACE: Duration = Duration::from_millis(500);
 
 /// A permission a page asked for, waiting in the permission bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +312,15 @@ pub(crate) struct TabState {
     pub(crate) model_step: String,
 
     pub(crate) nav_loading: bool,
+    /// Whether a new document is on its way: between `NavStarted` and its end.
+    loading_document: bool,
+    /// A move asked for that may stay in the same document, and so end with
+    /// `UrlChanged` alone.
+    same_doc_move: Option<SameDocMove>,
+    /// Documents loaded, so a wait can tell when the page was replaced.
+    pub(crate) documents: u64,
+    /// The page's open requests, once the model has used the tab.
+    pub(crate) net: NetTracker,
     /// A restored tab's URL, loaded the first time the tab is shown — so a
     /// session of thirty tabs does not load thirty pages at launch.
     pub(crate) pending_url: Option<String>,
@@ -390,6 +418,10 @@ impl TabState {
             model_at: None,
             model_step: String::new(),
             nav_loading: false,
+            loading_document: false,
+            same_doc_move: None,
+            documents: 0,
+            net: NetTracker::default(),
             pending_url: None,
             can_go: None,
             nav_title: None,
@@ -452,7 +484,19 @@ impl TabState {
         self.leave_internal();
         self.pending_url = None;
         self.url_input = url.clone();
-        self.nav_loading = true;
+        // Going to the `#fragment` already showing moves nothing, and WebView2
+        // reports nothing at all: there is no load to wait for. A page that
+        // failed to load is not showing, and is loaded again.
+        let there = !self.loading_document
+            && self.load_error.is_none()
+            && self.aborted.is_none()
+            && url.contains('#')
+            && self.view.url().is_some_and(|now| same_address(&now, &url));
+        self.nav_loading = !there;
+        // Only an address with a fragment can stay in the same document.
+        self.same_doc_move = url
+            .contains('#')
+            .then(|| SameDocMove::Fragment(url.clone()));
         self.view.load_url(&url);
     }
 
@@ -462,6 +506,7 @@ impl TabState {
             return;
         }
         self.nav_loading = true;
+        self.same_doc_move = Some(SameDocMove::History { changed: None });
         self.view.go_back();
     }
 
@@ -478,11 +523,13 @@ impl TabState {
 
     pub(crate) fn go_forward(&mut self) {
         self.nav_loading = true;
+        self.same_doc_move = Some(SameDocMove::History { changed: None });
         self.view.go_forward();
     }
 
     pub(crate) fn reload(&mut self) {
         self.nav_loading = true;
+        self.same_doc_move = None;
         self.view.reload();
     }
 
@@ -494,6 +541,38 @@ impl TabState {
 
     pub(crate) fn can_go_forward(&self) -> bool {
         self.can_go.is_none_or(|(_, forward)| forward)
+    }
+
+    /// Track the page's requests from now on, if not already.
+    pub(crate) fn watch_network(&mut self) {
+        if self.net.watch() {
+            self.view.watch_network();
+        }
+    }
+
+    /// The URL moved within the document. If that is the move that was asked
+    /// for, it is over: WebView2 sends no `NavStarted` or `NavFinished` for it.
+    fn finish_same_document_move(&mut self, url: &str) {
+        let arrived = match &self.same_doc_move {
+            // WebView2 reports the address percent-encoded.
+            Some(SameDocMove::Fragment(target)) => same_address(url, target),
+            Some(SameDocMove::History { .. }) => true,
+            None => false,
+        };
+        if arrived {
+            self.end_same_document_move();
+        }
+    }
+
+    fn end_same_document_move(&mut self) {
+        self.same_doc_move = None;
+        // A document still loading ends the loading state itself.
+        if !self.loading_document {
+            self.nav_loading = false;
+        }
+        for w in std::mem::take(&mut self.nav_waiters) {
+            let _ = w.reply.send(BrowserResponse::Ok);
+        }
     }
 
     /// Stage 1 of an AI query: ask the page for its text via JS. The callback
@@ -570,8 +649,10 @@ impl TabState {
 
         // Page lifecycle events from the engine
         while let Ok(evt) = self.event_rx.try_recv() {
-            changed = true;
+            // Requests show nowhere in the chrome: no repaint for them.
+            changed |= !matches!(evt, PageEvent::Net(_));
             match evt {
+                PageEvent::Net(event) => self.net.apply(event, Instant::now()),
                 PageEvent::TitleChanged(title) => {
                     self.page_title = title.clone();
                     if self.visit_recorded {
@@ -592,6 +673,9 @@ impl TabState {
                         self.view.answer_permission(ask.id, false);
                     }
                     self.nav_loading = true;
+                    self.loading_document = true;
+                    self.same_doc_move = None;
+                    self.net.leaving();
                     self.load_error = None;
                     self.aborted = None;
                     for w in &mut self.nav_waiters {
@@ -607,6 +691,11 @@ impl TabState {
                 }
                 PageEvent::HistoryChanged { back, forward } => {
                     self.can_go = Some((back, forward));
+                    if let Some(SameDocMove::History { changed }) = &mut self.same_doc_move {
+                        if !self.loading_document {
+                            changed.get_or_insert_with(Instant::now);
+                        }
+                    }
                 }
                 PageEvent::PermissionAsked { id, kind, uri } => {
                     tracing::debug!(kind, %uri, "the page asks for a permission");
@@ -617,10 +706,16 @@ impl TabState {
                     });
                 }
                 PageEvent::UrlChanged { url, same_document } => {
+                    if !same_document {
+                        self.net.left();
+                    }
                     // WebView2 reports no source for some pages (`data:`);
                     // the URL the navigation started with stands.
                     if url.is_empty() {
                         continue;
+                    }
+                    if same_document {
+                        self.finish_same_document_move(&url);
                     }
                     let moved = url != self.current_url;
                     self.current_url = url.clone();
@@ -652,6 +747,11 @@ impl TabState {
                         continue;
                     }
                     self.nav_loading = false;
+                    self.loading_document = false;
+                    // Not for a download or an abort, which leave the page.
+                    if matches!(outcome, LoadOutcome::Loaded | LoadOutcome::Failed(_)) {
+                        self.documents += 1;
+                    }
                     let url = if url.is_empty() {
                         self.url_input.clone()
                     } else {
@@ -749,6 +849,15 @@ impl TabState {
                         }
                     }
                 }
+            }
+        }
+
+        // A back or forward that kept the address and started no document.
+        // `nav_loading` keeps the loop ticking until then.
+        if let Some(SameDocMove::History { changed: Some(at) }) = self.same_doc_move {
+            if !self.loading_document && at.elapsed() >= HISTORY_MOVE_GRACE {
+                changed = true;
+                self.end_same_document_move();
             }
         }
 
@@ -1043,6 +1152,10 @@ impl BrowserState {
             }
             let since = *tab.hidden_since.get_or_insert(now);
             if should_suspend(now.duration_since(since), after, busy[i], tab.suspended) {
+                // With the Network domain on, suspending frees far less.
+                if tab.net.unwatch() {
+                    tab.view.unwatch_network();
+                }
                 tab.view.suspend();
                 tab.suspended = true;
             }
@@ -1124,6 +1237,287 @@ mod tests {
         assert_eq!(permission_words(7), "download several files");
         assert_eq!(permission_words(2), "use your camera");
         assert_eq!(permission_words(99), "use a feature ferrox does not know");
+    }
+
+    use crate::netidle::NetEvent;
+    use crate::testing::Browser;
+
+    /// Send one page event to the first tab, and say whether `poll` reports a
+    /// change to repaint.
+    fn page_event(b: &mut Browser, event: PageEvent) -> bool {
+        let sender = b.view(0).events.borrow().clone().unwrap();
+        assert!(sender.send(event).is_ok());
+        let state = &mut b.state;
+        state.tabs[0].poll(&state.rt, &state.store, None, "", &mut state.storage)
+    }
+
+    fn run(b: &mut Browser, cmd: BrowserCommand) -> oneshot::Receiver<BrowserResponse> {
+        let (tx, rx) = oneshot::channel();
+        b.state.dispatch_command(cmd, tx);
+        rx
+    }
+
+    fn asked(b: &Browser, tab: usize) -> Vec<&'static str> {
+        b.view(tab).asked.borrow().clone()
+    }
+
+    fn click() -> BrowserCommand {
+        BrowserCommand::Click {
+            target: ferrox_api::ElementTarget::Ref("e1".into()),
+        }
+    }
+
+    #[test]
+    fn a_tab_is_watched_from_the_first_command_the_model_runs_in_it() {
+        let mut b = Browser::new(900, 600, |_| {});
+        run(&mut b, BrowserCommand::ListTabs);
+        assert!(asked(&b, 0).is_empty(), "listing tabs is not using one");
+        run(&mut b, click());
+        run(&mut b, click());
+        assert_eq!(asked(&b, 0), ["watch"]);
+        run(&mut b, BrowserCommand::NewTab { url: None });
+        assert_eq!(asked(&b, 1), ["watch"]);
+    }
+
+    #[test]
+    fn suspending_a_tab_stops_watching_first_and_the_next_command_watches_again() {
+        let mut b = Browser::new(900, 600, |_| {});
+        run(&mut b, click());
+        run(&mut b, BrowserCommand::NewTab { url: None });
+        let now = Instant::now();
+        b.state.suspend_hidden_tabs(now);
+        b.state.suspend_hidden_tabs(now + Duration::from_secs(3600));
+        assert_eq!(asked(&b, 0), ["watch", "unwatch", "suspend"]);
+        b.state.switch_tab(0);
+        run(&mut b, click());
+        assert_eq!(asked(&b, 0).last(), Some(&"watch"));
+    }
+
+    #[test]
+    fn a_request_is_no_reason_to_repaint_or_to_keep_the_loop_ticking() {
+        let mut b = Browser::new(900, 600, |_| {});
+        b.state.tab_mut().watch_network();
+        let ticking = b.state.needs_ticks();
+        let sent = NetEvent::Sent {
+            id: "1".into(),
+            url: "https://a.example/".into(),
+            kind: "Fetch".into(),
+        };
+        assert!(!page_event(&mut b, PageEvent::Net(sent)));
+        assert!(b.state.tab().net.state(Instant::now()).hold.is_some());
+        assert_eq!(b.state.needs_ticks(), ticking);
+        assert!(page_event(&mut b, PageEvent::TitleChanged("t".into())));
+    }
+
+    fn moved(url: &str) -> PageEvent {
+        PageEvent::UrlChanged {
+            url: url.into(),
+            same_document: true,
+        }
+    }
+
+    #[test]
+    fn going_back_within_a_document_ends_the_loading_state() {
+        let mut b = Browser::new(900, 600, |_| {});
+        b.state.go_back();
+        assert!(b.state.tab().nav_loading);
+        page_event(&mut b, moved("https://a.example/one"));
+        assert!(!b.state.tab().nav_loading);
+    }
+
+    #[test]
+    fn a_navigation_to_a_fragment_is_answered_when_the_address_gets_there() {
+        let mut b = Browser::new(900, 600, |_| {});
+        let url = "https://a.example/#a b".to_string();
+        let mut rx = run(&mut b, BrowserCommand::Navigate { url });
+        page_event(&mut b, moved("https://a.example/#other"));
+        assert!(rx.try_recv().is_err(), "the old page moving is not arrival");
+        page_event(&mut b, moved("https://a.example/#a%20b"));
+        assert!(matches!(rx.try_recv(), Ok(BrowserResponse::Ok)));
+        assert!(!b.state.tab().nav_loading);
+    }
+
+    #[test]
+    fn a_navigation_to_the_fragment_already_showing_is_answered_at_once() {
+        let mut b = Browser::new(900, 600, |_| {});
+        let url = "https://a.example/#h".to_string();
+        b.state.tab_mut().view.load_url(&url);
+        let mut rx = run(&mut b, BrowserCommand::Navigate { url });
+        assert!(matches!(rx.try_recv(), Ok(BrowserResponse::Ok)));
+        assert!(!b.state.tab().nav_loading);
+    }
+
+    #[test]
+    fn a_change_of_address_within_the_old_page_does_not_end_a_real_navigation() {
+        let mut b = Browser::new(900, 600, |_| {});
+        let url = "https://b.example/".to_string();
+        let mut rx = run(&mut b, BrowserCommand::Navigate { url: url.clone() });
+        page_event(&mut b, moved("https://a.example/pushed"));
+        assert!(b.state.tab().nav_loading);
+        page_event(&mut b, PageEvent::NavStarted(url));
+        // Nor once the new document is on its way, whatever was asked.
+        b.state.go_back();
+        page_event(&mut b, PageEvent::NavStarted("https://c.example/".into()));
+        page_event(&mut b, moved("https://c.example/#x"));
+        assert!(b.state.tab().nav_loading);
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn started(url: &str) -> PageEvent {
+        PageEvent::NavStarted(url.into())
+    }
+
+    fn committed() -> PageEvent {
+        PageEvent::UrlChanged {
+            url: "https://b.example/".into(),
+            same_document: false,
+        }
+    }
+
+    /// A watched tab with one request open.
+    fn fetching() -> Browser {
+        let mut b = Browser::new(900, 600, |_| {});
+        b.state.tab_mut().watch_network();
+        let sent = NetEvent::Sent {
+            id: "1".into(),
+            url: "https://a.example/d".into(),
+            kind: "Fetch".into(),
+        };
+        page_event(&mut b, PageEvent::Net(sent));
+        b
+    }
+
+    fn held(b: &Browser) -> bool {
+        b.state.tab().net.state(Instant::now()).hold.is_some()
+    }
+
+    #[test]
+    fn a_new_document_forgets_the_requests_of_the_page_it_replaces() {
+        let mut b = fetching();
+        page_event(&mut b, started("https://b.example/"));
+        assert!(held(&b), "the old page is still there");
+        page_event(&mut b, committed());
+        assert!(!held(&b));
+    }
+
+    #[test]
+    fn the_old_page_moving_within_itself_does_not_forget_its_requests() {
+        let mut b = fetching();
+        page_event(&mut b, started("https://b.example/"));
+        page_event(&mut b, moved("https://a.example/pushed"));
+        assert!(held(&b));
+    }
+
+    #[test]
+    fn going_back_while_a_document_loads_does_not_end_the_loading_state() {
+        let mut b = Browser::new(900, 600, |_| {});
+        page_event(&mut b, started("https://a.example/"));
+        b.state.go_back();
+        page_event(&mut b, moved("https://a.example/one"));
+        assert!(b.state.tab().nav_loading);
+    }
+
+    #[test]
+    fn a_navigation_to_the_address_showing_waits_while_a_document_loads() {
+        let mut b = Browser::new(900, 600, |_| {});
+        let url = "https://a.example/#h".to_string();
+        b.state.tab_mut().view.load_url(&url);
+        page_event(&mut b, started("https://c.example/"));
+        let mut rx = run(&mut b, BrowserCommand::Navigate { url });
+        assert!(rx.try_recv().is_err());
+        assert!(b.state.tab().nav_loading);
+    }
+
+    #[test]
+    fn a_page_that_failed_to_load_is_loaded_again_and_waited_for() {
+        let url = "https://a.example/x#/route".to_string();
+        for outcome in [
+            LoadOutcome::Failed("no server".into()),
+            LoadOutcome::Aborted,
+        ] {
+            let mut b = Browser::new(900, 600, |_| {});
+            b.state.tab_mut().view.load_url(&url);
+            page_event(
+                &mut b,
+                PageEvent::NavFinished {
+                    url: url.clone(),
+                    outcome,
+                },
+            );
+            let mut rx = run(&mut b, BrowserCommand::Navigate { url: url.clone() });
+            assert!(rx.try_recv().is_err(), "no answer before the load ends");
+            assert!(b.state.tab().nav_loading);
+        }
+    }
+
+    #[test]
+    fn a_fragment_on_another_page_does_not_answer_a_navigation() {
+        let mut b = Browser::new(900, 600, |_| {});
+        let url = "https://A.example#h".to_string();
+        let mut rx = run(&mut b, BrowserCommand::Navigate { url });
+        page_event(&mut b, moved("https://a.example/other#h"));
+        assert!(rx.try_recv().is_err());
+        page_event(&mut b, moved("https://a.example/#h"));
+        assert!(matches!(rx.try_recv(), Ok(BrowserResponse::Ok)));
+    }
+
+    fn history_changed() -> PageEvent {
+        PageEvent::HistoryChanged {
+            back: false,
+            forward: true,
+        }
+    }
+
+    /// As if the history had moved `HISTORY_MOVE_GRACE` ago.
+    fn let_the_grace_pass(b: &mut Browser) {
+        if let Some(SameDocMove::History { changed: Some(at) }) =
+            &mut b.state.tab_mut().same_doc_move
+        {
+            *at -= HISTORY_MOVE_GRACE;
+        }
+        page_event(b, PageEvent::TitleChanged("t".into()));
+    }
+
+    #[test]
+    fn going_back_to_the_same_address_ends_the_loading_state_after_a_moment() {
+        let mut b = Browser::new(900, 600, |_| {});
+        b.state.go_back();
+        page_event(&mut b, history_changed());
+        assert!(
+            b.state.tab().nav_loading,
+            "a new document may yet be starting"
+        );
+        let_the_grace_pass(&mut b);
+        assert!(!b.state.tab().nav_loading);
+    }
+
+    #[test]
+    fn going_back_to_another_document_stays_loading_until_it_has_loaded() {
+        // Whichever of the two WebView2 reports first.
+        for history_first in [true, false] {
+            let mut b = Browser::new(900, 600, |_| {});
+            b.state.go_back();
+            let mut events = [history_changed(), started("https://a.example/")];
+            if !history_first {
+                events.reverse();
+            }
+            for event in events {
+                page_event(&mut b, event);
+            }
+            let_the_grace_pass(&mut b);
+            assert!(b.state.tab().nav_loading, "history first: {history_first}");
+        }
+    }
+
+    #[test]
+    fn a_click_approved_by_the_user_is_watched_before_it_runs() {
+        let mut b = Browser::new(900, 600, |p| p.mcp.confirm = vec!["browser_click".into()]);
+        let (tx, _rx) = oneshot::channel();
+        b.state.dispatch_audited(click(), tx);
+        assert!(asked(&b, 0).is_empty(), "nothing runs before the answer");
+        b.state.decide_approval(crate::approval::Decision::Once);
+        assert_eq!(asked(&b, 0), ["watch"]);
+        assert_eq!(b.view(0).scripts.borrow().len(), 1);
     }
 
     #[test]

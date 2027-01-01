@@ -1,5 +1,6 @@
 //! Running a command on the active tab, once `gate.rs` has let it through.
 
+use crate::tabs::marks_tab;
 use crate::*;
 
 /// Whether a command reads or acts on the active tab's web page — which, on
@@ -43,16 +44,25 @@ impl BrowserState {
                 return;
             }
         }
+        // Before it runs, so the requests it starts are seen. Here, so that a
+        // command held for approval is covered too. A new tab has no page yet.
+        if marks_tab(&cmd) && !matches!(cmd, BrowserCommand::NewTab { .. }) {
+            self.tab_mut().watch_network();
+        }
         match cmd {
             BrowserCommand::Navigate { url } => {
                 // Answered when the load ends: an error if it failed, so the
                 // model is told rather than having to read an error page.
                 self.navigate_push(url);
-                self.tab_mut().nav_waiters.push(NavWaiter {
-                    reply: tx,
-                    started: false,
-                    deadline: Instant::now() + NAVIGATE_WAIT,
-                });
+                if self.tab().nav_loading {
+                    self.tab_mut().nav_waiters.push(NavWaiter {
+                        reply: tx,
+                        started: false,
+                        deadline: Instant::now() + NAVIGATE_WAIT,
+                    });
+                } else {
+                    let _ = tx.send(BrowserResponse::Ok);
+                }
             }
             BrowserCommand::GetUrl => {
                 let _ = tx.send(BrowserResponse::Url(self.tab().live_url()));
@@ -76,6 +86,8 @@ impl BrowserState {
             }
             BrowserCommand::NewTab { url } => {
                 self.new_tab(url);
+                // The load is under way, but its requests are still to come.
+                self.tab_mut().watch_network();
                 let _ = tx.send(BrowserResponse::TabId(self.tab().tab_id.clone()));
             }
             BrowserCommand::CloseTab { tab_id } => {

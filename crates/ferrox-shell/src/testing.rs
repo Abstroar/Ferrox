@@ -25,6 +25,10 @@ pub(crate) struct View {
     pub answers: RefCell<Vec<(u64, bool)>>,
     pub bounds: Cell<Option<Bounds>>,
     pub visible: Cell<bool>,
+    /// Network watching and suspension, in the order asked.
+    pub asked: RefCell<Vec<&'static str>>,
+    /// Where the page's events are sent.
+    pub events: RefCell<Option<mpsc::UnboundedSender<PageEvent>>>,
 }
 
 struct FakeView(Rc<View>);
@@ -60,7 +64,15 @@ impl PageView for FakeView {
     fn capture_page_png(&self, _: u32, _: u32, done: CaptureDone) {
         done(Err("no captures in tests".into()));
     }
-    fn suspend(&self) {}
+    fn suspend(&self) {
+        self.0.asked.borrow_mut().push("suspend");
+    }
+    fn watch_network(&self) {
+        self.0.asked.borrow_mut().push("watch");
+    }
+    fn unwatch_network(&self) {
+        self.0.asked.borrow_mut().push("unwatch");
+    }
     fn resume(&self) {}
     fn answer_permission(&self, id: u64, allow: bool) {
         self.0.answers.borrow_mut().push((id, allow));
@@ -89,9 +101,10 @@ impl Engine for FakeEngine {
     fn new_view(
         &mut self,
         bounds: Bounds,
-        _events: mpsc::UnboundedSender<PageEvent>,
+        events: mpsc::UnboundedSender<PageEvent>,
     ) -> Result<Box<dyn PageView>> {
         let view = Rc::new(View::default());
+        view.events.replace(Some(events));
         view.bounds.set(Some(bounds));
         view.visible.set(true);
         self.0.views.borrow_mut().push(view.clone());

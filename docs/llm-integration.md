@@ -569,7 +569,7 @@ the key did, including when the page cancelled it.
 |---|---|---|
 | `ref` or `selector` | an element is visible (any match, for a selector) | none is — hidden or removed |
 | `text` | it is in the page's rendered text, ignoring case and whitespace runs | it is not |
-| neither | the document has loaded and the DOM has not changed for `quiet_ms` (default 500) | — |
+| neither | the document has loaded, the DOM has not changed for `quiet_ms` (default 500), and its requests are done (below) | — |
 
 `timeout_ms` defaults to 10 s and is clamped to 100 ms–30 s. Success is
 `After 1.2 s: [e3] button "Next" is visible.`, or `Already so: …` when it held
@@ -589,6 +589,24 @@ it started in, and ends with an error if that tab is closed.
 Settling is measured by a `MutationObserver` the first probe installs in each
 document. Attribute changes count, so a page with a running animation or a
 ticking clock never settles; wait for an element or text there instead.
+
+**Requests.** A wait with no target also waits for what the page is fetching,
+so the click that loads data is followed by a wait that returns once the data
+is there. A settled page is held while a request less than 5 s old is open, or
+one ended under 150 ms ago, and never for more than 5 s in all, whatever the
+page does meanwhile. A wait that reaches its deadline while held succeeds; if
+the page has been seen changing again since, or another page has loaded, it
+times out as usual. The reply adds `1 request open over 5 s was
+ignored: host/path` or `Requests were still going: host/path` when that
+happens; the query string is never shown. Long polls and streams are therefore
+waited for at most 5 s, and a page that polls in short requests is hardly held.
+
+Requests are seen from the first command the model runs in a tab, so one
+already under way then is missed. Suspending a hidden tab stops the watching
+until the next command in it, with the same effect. Service workers, dedicated workers and
+cross-site iframes are not seen. EventSource, WebSocket, beacon, media and
+prefetch requests do not count. Waits for an element or text are not affected:
+they remain the better choice when the model knows what it expects.
 
 ## Events
 

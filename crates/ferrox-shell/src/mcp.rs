@@ -797,8 +797,9 @@ fn browser_catalogue() -> Value {
            selector, to wait for that element to become visible (or with state \
            gone, to be hidden or removed, as a spinner or a dialog is); text, to \
            wait for it to appear in the page (or with state gone, to leave it), \
-           ignoring case; or neither, to wait for the page to finish loading \
-           and stop changing for quiet_ms. Keeps waiting across a navigation, \
+           ignoring case; or neither, to wait for the page to finish loading, \
+           stop changing for quiet_ms and finish its requests (held at most 5 s \
+           for them, and the reply says if some were still going). Keeps waiting across a navigation, \
            so it can wait for the page a form submits to. Replies with what it \
            saw and how long it took, and whether the tab navigated meanwhile. \
            Times out with an error that says what the page showed instead.",

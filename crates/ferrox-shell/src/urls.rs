@@ -93,9 +93,61 @@ fn encode_query(q: &str) -> String {
     out
 }
 
+/// Whether two addresses are the same one, however each is written: the host's
+/// case, a missing `/` path, `%xx` escapes in the fragment.
+pub(crate) fn same_address(a: &str, b: &str) -> bool {
+    let parts = |s: &str| {
+        let mut url = url::Url::parse(s).ok()?;
+        let fragment = url.fragment().map(percent_decoded);
+        url.set_fragment(None);
+        Some((url, fragment))
+    };
+    match (parts(a), parts(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// `s` with its `%xx` escapes undone.
+fn percent_decoded(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let escaped = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escaped.unwrap_or(b[i]));
+        i += if escaped.is_some() { 3 } else { 1 };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_is_the_same_however_it_is_written_but_not_on_another_page() {
+        for (a, b) in [
+            ("http://LOCALHOST:8/p#h", "http://localhost:8/p#h"),
+            ("http://127.0.0.1:8#h", "http://127.0.0.1:8/#h"),
+            (
+                "https://a.example/#a b é",
+                "https://a.example/#a%20b%20%C3%A9",
+            ),
+        ] {
+            assert!(same_address(a, b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("https://a.example/x#h", "https://a.example/y#h"),
+            ("https://a.example/#h", "https://a.example/#i"),
+            ("https://a.example/", "https://a.example/#"),
+            ("https://a.example/?q=1#h", "https://a.example/?q=2#h"),
+        ] {
+            assert!(!same_address(a, b), "{a} {b}");
+        }
+    }
 
     #[test]
     fn blank_and_inline_pages_are_not_history() {

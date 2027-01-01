@@ -60,6 +60,7 @@ each other through `use crate::*`: `lib.rs` imports what they share.
 | `scripts.rs` | `JsTransformer` (raw JS result → the right `BrowserResponse`), `page_script` and the `content`/`snapshot`/`action` script builders, `PageText` |
 | `pending.rs` | `PendingMap<M>`: in-flight WebView2 callbacks, keyed by id; aliased as `PendingJsMap` and `PendingCaptureMap` |
 | `waits.rs` | `WaitJob`, its probe script and timing, `browser_wait_for`'s replies |
+| `netidle.rs` | `NetTracker`: a tab's open requests, and whether they hold a settled wait; `parse_cdp`. Pure, no browser or clock |
 | `shots.rs` | `capture_viewport`; `FullPageJob` (measure, then one capture beyond the viewport) and `ElementShotJob` (measure, paint, capture, crop) |
 | `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` (from `[ui]`) and `page_rect`. `theme.rs`: `Theme` (`[theme]` → colours and egui's style), `fonts`, and the shared widgets `icon_button`, `icon_toggle` and `tab_item`. `mod.rs`: `draw_chrome`. `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, permission bar, shelf, find bar, status bar) |
 
@@ -150,7 +151,8 @@ switching flips `set_visible` on both (`switch_tab`).
 
 A tab out of sight for `[tabs] suspend_after_minutes` (default 10) is
 suspended: `suspend_hidden_tabs`, called from `poll`, asks WebView2 to
-suspend it (`PageView::suspend`, `ICoreWebView2_3::TrySuspend`), which stops
+suspend it (`PageView::suspend`, `ICoreWebView2_3::TrySuspend`), after
+turning request reporting off (see [Waiting](#waiting)), which stops
 its scripts and frees most of its renderer's memory. WebView2 may decline,
 for a page playing sound for one; it logs that at debug level. A tab that is
 loading, answering the sidebar, or that a `browser_wait_for`, element or
@@ -185,6 +187,23 @@ WebView2 calls (`GoBack`, `GoForward`, `Reload` on `ICoreWebView2`, which
 `wry` 0.40 does not wrap), so a page's CSP or a replaced `history` object
 cannot defeat them; the page's own `history.back()` is only the fallback when
 there is no WebView2 core.
+
+**Moves within a document** (`#hash`, `pushState` entries) raise no
+`NavigationStarting` or `NavigationCompleted`. So `navigate` to a `#fragment`,
+`go_back` and `go_forward` note the move asked for (`SameDocMove`), and
+`end_same_document_move` ends it: it clears `nav_loading` (unless a document is
+loading) and answers the `nav_waiters`. Its signs:
+
+- `SourceChanged` with `IsNewDocument` false. For a fragment move the whole
+  address must match (`urls::same_address`, which compares parsed URLs), so the
+  old page changing its own address does not answer a navigation.
+- For back and forward, `HistoryChanged` when no document is loading, followed
+  by `HISTORY_MOVE_GRACE` (500 ms) without `NavigationStarting`. This covers an
+  entry with the same address, which raises no `SourceChanged`.
+
+Going to the fragment already showing raises nothing at all, so `navigate` does
+not mark the tab loading and MCP `browser_navigate` is answered at once. A page
+that failed to load is not "showing": it is loaded again and waited for.
 
 **How a load ends.** `engine::watch_completion` subscribes to WebView2's
 `NavigationCompleted` (wry's page-load handler drops the success flag) and
@@ -634,6 +653,32 @@ Answers come back on `wait_tx` tagged with the job id; `parse_wait_probe` reads
 them as `Met`, `NotYet` (including `null`, from a probe cut off by a
 navigation) or `Failed`. Any number of jobs may run, though the MCP server's
 one-request-at-a-time loop means only one ever does today.
+
+**Requests.** A wait with no target also holds for the page's requests
+(`WaitJob::settled`, `BrowserState::met`). `dispatch_command` calls
+`TabState::watch_network` before any command that marks the tab (`marks_tab`),
+so approved commands are covered too; `new_tab` is watched just after the load
+starts. `PageView::watch_network` subscribes once per view to
+`Network.requestWillBeSent`, `loadingFinished` and `loadingFailed` and sends
+`Network.enable` with every buffer zero; the events arrive as `PageEvent::Net`
+on the view's own channel, go into `TabState::net` (`netidle.rs`), and cause no
+repaint and no extra ticks. `suspend_hidden_tabs` sends `Network.disable`
+before suspending, because with the domain on `TrySuspend` frees much less; the
+next command enables it again.
+
+Once a probe finds the page settled, the wait is held while a counted request
+younger than 5 s is open or one ended under 150 ms ago, for at most 5 s in the
+wait's whole life (`WAIT_NET_HOLD`, from `WaitJob::held_since`), probing on, and again at once when the requests allow, as
+the gaps on a polling page are shorter than the probe interval. A new document
+forgets the requests that were open when its navigation began: a move to
+another site ends them without reporting it. Not counted: `Document`, `EventSource`,
+`WebSocket`, `Ping`, `Media`, `Prefetch`, CSP reports and `data:`/`blob:`
+URLs. At its deadline a wait succeeds if the latest answer was held; a later
+"still changing", or a new document committed since (`TabState::documents`,
+counted at `NavFinished` loaded or failed, not for a download or a redirect
+hop), means it times out. Requests by service workers, dedicated
+workers and cross-site iframes are not seen. The reply names a request's host
+and path only, never its query string.
 
 `wait.js` probes once and returns: element visibility through the ref registry
 or `queryDeep` (moved to `page.js` for this), case-insensitive text in
