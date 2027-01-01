@@ -277,13 +277,13 @@ and confirmation now sit inside it.
   (wallets, rewards, shopping, news, assistants). It matters to ferrox in two
   ways. WebView2 is Edge's runtime, so it may bring Edge's background
   services: SmartScreen checks, diagnostic data, the component updater. And
-  any engine change (above) could bring more. Before deciding, measure what
-  ferrox runs and sends when idle: the processes and their memory, every
-  network connection an idle profile opens and where it goes, and the size on
-  disk. Then turn off whatever ferrox does not need through browser
-  arguments and WebView2 settings, and record what each one saved. The
-  measure is the same as for the engine question: what is running that nobody
-  asked for.
+  any engine change (above) could bring more. **Measured 2027-01-01**
+  ([performance.md](performance.md#what-ferrox-runs-and-sends-when-idle)):
+  WebView2's extras cost network requests and about 25 MB of disk a profile,
+  not memory, and no switch tried saved memory. Still to decide: whether to turn
+  off Edge's remote configuration, and whether component updates and
+  SmartScreen should be settings; each gives up some protection. Still to
+  explain: one connection to Microsoft 365 that the net log does not show.
 
 ---
 

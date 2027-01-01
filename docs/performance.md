@@ -116,6 +116,40 @@ after the other, with the screen in the same state, and alternate builds
 when a difference matters — a single run against the baseline once made
 WebView2's status bubble look like a 40% cost; alternating runs showed none.
 
+## What ferrox runs and sends when idle
+
+```bash
+python tools/perf/idle.py                # two 60 s runs, new profile each
+python tools/perf/idle.py --idle 900 --runs 1       # do late services start?
+python tools/perf/idle.py --label x --browser-args=--some-switch
+```
+
+It leaves ferrox alone on a local page and reports its processes, the requests
+in Chromium's net log, and the size of the profile. Measured 2027-01-01 on
+WebView2 159:
+
+- **Memory:** seven processes, about 83 MB. No switch tried removed a process
+  or saved memory that could be told from noise.
+- **Network:** ferrox itself opened no connection. A new profile fetches
+  Edge's remote configuration at start (`config.edge.skype.com`). After a
+  minute WebView2 checks for component updates (`edge.microsoft.com`) and
+  downloads them from `msedge.b.tlu.dl.delivery.mp.microsoft.com`, some itself
+  and some through Windows' BITS service, which the net log does not show.
+- **Disk:** a new profile grows from 5 to 30 MB in 15 minutes, nearly all of
+  it components (filter lists, speech and hyphenation data, certificate
+  revocations).
+- `--disable-background-networking` stops the first request and
+  `--disable-component-update` the rest (none left in the net log).
+  **Neither is used:** the first loses
+  Microsoft's remote fixes, the second certificate revocation updates.
+- **Unexplained:** in some runs the browser process opened one connection to a
+  Microsoft 365 address that the net log does not show, with or without those
+  switches.
+
+The browser arguments are ferrox's own, `BROWSER_ARGS` in `engine.rs`.
+SmartScreen is on: it asks Microsoft about each address visited, which is not
+idle traffic and so not counted here.
+
 ## What profiling found, and what changed
 
 - **Screenshots took 1.0–1.6 s**, nearly all of it inside WebView2's

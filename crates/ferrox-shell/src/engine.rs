@@ -34,6 +34,18 @@ use wry::{
 
 use crate::PageEvent;
 
+/// The arguments WebView2's browser process starts with, in place of wry's.
+///
+/// wry 0.40 leaves out a space in its own, which joins the autoplay flag onto
+/// `msSmartScreenProtection`. So SmartScreen, which it means to turn off,
+/// stays on, and autoplay without a click, which it means to allow, stays
+/// blocked. Both are right for ferrox, so they are kept here on purpose, and
+/// a wry upgrade that adds the space changes neither. The two features turned
+/// off are Edge's pop-up menus over selected text. wry ignores
+/// `with_proxy_config` when it is given arguments.
+#[cfg(windows)]
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI";
+
 /// Where a view sits in the window, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bounds {
@@ -271,6 +283,11 @@ impl Engine for WebView2 {
                     });
                 }
             })
+        };
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            builder.with_additional_browser_args(BROWSER_ARGS)
         };
         let webview = builder
             .build()
@@ -823,6 +840,21 @@ impl PageView for WebView2View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn browser_arguments_are_separate_flags_and_leave_protections_on() {
+        for arg in BROWSER_ARGS.split(' ') {
+            assert_eq!(arg.rfind("--"), Some(0), "one flag, not two joined: {arg}");
+        }
+        for unwanted in [
+            "msSmartScreenProtection",
+            "--disable-component-update",
+            "--autoplay-policy",
+        ] {
+            assert!(!BROWSER_ARGS.contains(unwanted), "{unwanted}");
+        }
+    }
 
     #[test]
     fn a_download_never_takes_an_existing_name() {

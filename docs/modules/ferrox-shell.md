@@ -71,7 +71,11 @@ each other through `use crate::*`: `lib.rs` imports what they share.
 the rectangle the layout leaves for the page and hands the engine the tab's `PageEvent` sender. The traits'
 contract — main thread only, callbacks later and on that thread, page events to
 the channel — is written at the top of `engine.rs`. `WebView2` implements it
-with `wry` 0.40, and calls into `capture.rs` for screenshots.
+with `wry` 0.40, and calls into `capture.rs` for screenshots. It passes its own
+browser arguments (`BROWSER_ARGS`) in place of wry's: SmartScreen stays on,
+autoplay without a click stays blocked, and `with_proxy_config` would have no
+effect. WebView2 refuses to open a profile already open with other arguments,
+so a build that changes them cannot share one with a running older build.
 
 `capture.rs` is separate rather than part of `shots.rs` because it is the
 only Windows-COM code in the workspace, and it should stay easy to find and easy
