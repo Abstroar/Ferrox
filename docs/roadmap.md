@@ -208,10 +208,11 @@ wait costs the same call. Still open: DOM changes beyond what
 
 ### Better page context
 
-- **PDF text.** The sidebar cannot read a PDF open in WebView2's viewer; it
-  now tells the model so instead of sending nothing. Real support means
-  fetching the file and extracting its text natively. The old `ferrox-pdf`
-  crate was deleted unused (2026-12-15); start that work from a fresh crate.
+- **PDF text, what is left.** Tools and the sidebar read a PDF's text
+  ([llm-integration.md](llm-integration.md#pdfs)). Not yet: web PDFs for a
+  model in profiles with site rules, POST results and one-time links (all three
+  need the response caught as it arrives, the DevTools `Fetch` domain), PDFs
+  in frames, `blob:` PDFs, and OCR for scans.
 
 ---
 

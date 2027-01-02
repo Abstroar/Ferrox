@@ -11,15 +11,22 @@ use crate::*;
 /// characters; `Exec` keeps the JSON shape, since the model asked for a value;
 /// `Snapshot` and `Action` are parsed into the typed structures `snapshot.js`
 /// and `action.js` promise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JsTransformer {
     Html,
     Exec,
     Snapshot,
     Action,
     /// `content.js`'s `{ title, url, scope, text }`, rendered for the model,
-    /// with the scope that was asked for.
-    Content(TextScope),
+    /// with the scope that was asked for. The rest is for a PDF: which page
+    /// of it to start from, and the document asked about — the tab, and its
+    /// navigation count.
+    Content {
+        scope: TextScope,
+        from_page: u32,
+        tab_id: String,
+        nav: u64,
+    },
 }
 
 impl JsTransformer {
@@ -40,8 +47,8 @@ impl JsTransformer {
                     raw.chars().take(200).collect::<String>(),
                 )),
             },
-            Self::Content(asked) => match serde_json::from_str::<PageText>(&raw) {
-                Ok(page) => BrowserResponse::Text(page.render(asked)),
+            Self::Content { scope, .. } => match serde_json::from_str::<PageText>(&raw) {
+                Ok(page) => BrowserResponse::Text(page.render(scope)),
                 Err(e) => BrowserResponse::Error(format!(
                     "the page did not return its text ({e}); it answered: {}",
                     raw.chars().take(200).collect::<String>(),
@@ -115,6 +122,9 @@ pub(crate) struct PageText {
     pub(crate) scope: String,
     #[serde(default)]
     pub(crate) text: String,
+    /// `document.contentType`. Only a hint: a page can redefine it.
+    #[serde(default, rename = "contentType")]
+    pub(crate) content_type: String,
 }
 
 impl PageText {
@@ -147,6 +157,19 @@ impl PageText {
             title: self.title,
             url: self.url,
             text: self.text,
+        }
+    }
+}
+
+/// For a question whose page text was put together here, not by the script.
+impl From<ferrox_ai::PageContext> for PageText {
+    fn from(page: ferrox_ai::PageContext) -> Self {
+        Self {
+            scope: if page.main_only { "main" } else { "page" }.into(),
+            title: page.title,
+            url: page.url,
+            text: page.text,
+            content_type: String::new(),
         }
     }
 }
@@ -198,6 +221,15 @@ mod tests {
     use super::*;
     use crate::{gate::SUBMIT_JS, shots::ELEMENT_JS, waits::WAIT_JS};
 
+    fn content(scope: TextScope) -> JsTransformer {
+        JsTransformer::Content {
+            scope,
+            from_page: 1,
+            tab_id: "tab-0".into(),
+            nav: 0,
+        }
+    }
+
     /// What `content.js` returns, as WebView2 hands it back: JSON.
     fn page_text_raw(scope: &str, text: &str) -> String {
         serde_json::json!({ "title": "T", "url": "https://x.test/", "scope": scope, "text": text })
@@ -206,7 +238,7 @@ mod tests {
 
     #[test]
     fn page_text_for_the_whole_page_is_the_text_alone() {
-        match JsTransformer::Content(TextScope::Page).apply(page_text_raw("page", "# A\n\nb")) {
+        match content(TextScope::Page).apply(page_text_raw("page", "# A\n\nb")) {
             BrowserResponse::Text(t) => assert_eq!(t, "# A\n\nb"),
             other => panic!("expected Text, got {other:?}"),
         }
@@ -214,7 +246,7 @@ mod tests {
 
     #[test]
     fn page_text_for_the_main_content_says_what_it_left_out() {
-        match JsTransformer::Content(TextScope::Main).apply(page_text_raw("main", "body")) {
+        match content(TextScope::Main).apply(page_text_raw("main", "body")) {
             BrowserResponse::Text(t) => {
                 assert!(t.starts_with("[Main content only"), "got {t:?}");
                 assert!(t.ends_with("\n\nbody"));
@@ -227,7 +259,7 @@ mod tests {
     /// body; the model must not be told it got the main content.
     #[test]
     fn page_text_says_when_no_main_content_stood_out() {
-        match JsTransformer::Content(TextScope::Main).apply(page_text_raw("page", "body")) {
+        match content(TextScope::Main).apply(page_text_raw("page", "body")) {
             BrowserResponse::Text(t) => {
                 assert!(t.starts_with("[No element stood out"), "got {t:?}")
             }
@@ -237,7 +269,7 @@ mod tests {
 
     #[test]
     fn page_text_that_failed_in_the_page_is_an_error() {
-        match JsTransformer::Content(TextScope::Page).apply("null".to_string()) {
+        match content(TextScope::Page).apply("null".to_string()) {
             BrowserResponse::Error(e) => assert!(e.contains("null"), "got {e}"),
             other => panic!("expected Error, got {other:?}"),
         }

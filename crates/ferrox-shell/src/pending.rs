@@ -101,10 +101,30 @@ pub(crate) type PendingJsMap = PendingMap<JsTransformer>;
 impl PendingJsMap {
     /// Route a script result to the request that issued it, decoded according to
     /// the transformer that request registered.
-    pub(crate) fn complete(&mut self, id: u64, raw: String) {
-        if let Some((transformer, reply)) = self.take(id) {
-            let _ = reply.send(transformer.apply(raw));
+    ///
+    /// A page that says it is a PDF is not answered here: its tab, its
+    /// navigation count and the asker are returned, for `read_pdf`.
+    pub(crate) fn complete(&mut self, id: u64, raw: String) -> Option<(String, u64, pdf::Asker)> {
+        let (transformer, reply) = self.take(id)?;
+        if let JsTransformer::Content {
+            scope,
+            from_page,
+            tab_id,
+            nav,
+        } = &transformer
+        {
+            let page = serde_json::from_str::<PageText>(&raw).ok();
+            if let Some(page) = page.filter(|p| p.content_type == pdf::PDF_MIME) {
+                let from = pdf::Who::Tool {
+                    reply,
+                    scope: *scope,
+                    from_page: *from_page,
+                };
+                return Some((tab_id.clone(), *nav, pdf::Asker { page, from }));
+            }
         }
+        let _ = reply.send(transformer.apply(raw));
+        None
     }
 }
 

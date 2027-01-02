@@ -39,6 +39,7 @@ planned. Every claim in these files was checked against the source.
 | [ferrox-store](modules/ferrox-store.md) | Per-profile SQLite: history, bookmarks, settings | Working; failures are surfaced |
 | [ferrox-config](modules/ferrox-config.md) | Profile directories, TOML config, sessions | Working; every setting is applied |
 | [ferrox-net](modules/ferrox-net.md) | HTTP for non-page requests (favicons) | Working, small — the page-fetching layer is gone |
+| [ferrox-pdf](modules/ferrox-pdf.md) | A PDF's text, read by a worker program | Working |
 
 ## A note on honesty
 

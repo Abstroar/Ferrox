@@ -30,6 +30,7 @@ That is the entire public API. It returns when the window closes.
 - Keeps the model to the sites `[mcp] allow_sites`/`deny_sites` allow (`sites.rs`)
 - With the `dev-tools` feature, offers MCP tools that see and drive the chrome
   itself (`devtools.rs`)
+- Reads the text of a PDF in a tab, through the PDF worker (`pdf.rs`)
 - Captures the page through WebView2's own API, and sizes the result to fit a
   pixel budget (`capture.rs`)
 
@@ -62,6 +63,8 @@ each other through `use crate::*`: `lib.rs` imports what they share.
 | `waits.rs` | `WaitJob`, its probe script and timing, `browser_wait_for`'s replies |
 | `netidle.rs` | `NetTracker`: a tab's open requests, and whether they hold a settled wait; `parse_cdp`. Pure, no browser or clock |
 | `shots.rs` | `capture_viewport`; `FullPageJob` (measure, then one capture beyond the viewport) and `ElementShotJob` (measure, paint, capture, crop) |
+| `pdf.rs` | `PdfJob` state machine, its askers and the per-tab cache — see [PDF text](#pdf-text) |
+| `cdp.rs` | One DevTools protocol call on a page, behind `PageView::devtools` |
 | `chrome/` (its own module) | The UI. `layout.rs`: `Component`, `Slot`, `Sizes`, `Layout` (from `[ui]`) and `page_rect`. `theme.rs`: `Theme` (`[theme]` → colours and egui's style), `fonts`, and the shared widgets `icon_button`, `icon_toggle` and `tab_item`. `mod.rs`: `draw_chrome`. `toolbar.rs`, `tabs.rs`, `sidebar.rs` (AI, Bookmarks and Activity panes), `bars.rs` (approval bar, permission bar, shelf, find bar, status bar) |
 
 ## Page engine
@@ -700,6 +703,47 @@ known-issues C10.
 
 Measured: 75–110 ms per action including the MCP round trip.
 
+## PDF text
+
+A PDF tab's document is a wrapper round WebView2's viewer with no text in it.
+`content.js` reports `document.contentType`, so ordinary pages pay nothing; a
+result saying `application/pdf` is not answered by `PendingJsMap::complete` but
+handed to `read_pdf` (`pdf.rs`) with the tab's id and its navigation count,
+recorded at dispatch. The sidebar's question takes the same road through
+`TabState::pdf_asks`.
+
+The job, advanced by `poll_pdf`:
+
+1. `Page.getFrameTree`. A page can redefine `contentType`, so the job goes on
+   only if the engine's `mimeType` is `application/pdf`; otherwise the asker
+   gets the ordinary page text. The URL read is the frame's.
+2. The bytes. `http(s)`: `Network.loadNetworkResource` with credentials, then
+   `IO.read` 1 MiB at a time and `IO.close` however the job ends (one
+   whole-file DevTools reply stalls the window for hundreds of milliseconds).
+   This may be a second request to the server, and the text says so. `file:`:
+   read from disk in `spawn_blocking`. `blob:` and `data:` are refused.
+3. `ferrox_pdf::extract` in `spawn_blocking`, with the worker beside
+   `ferrox.exe`. A missing worker is an error to whoever asked and nothing else.
+
+A job is for one tab and navigation count. Further askers join it; a
+navigation, reload or closed tab ends it; it has 45 s. However it ends,
+dropping the job stops its worker. Closing ferrox relies on that: the runtime
+waits for blocking tasks, so `rt` is the last field of `BrowserState`, dropped
+after the jobs. The text is kept on the
+tab (`TabState::pdf`) until the next navigation, so later pages and questions
+fetch nothing. A tab with a job is not suspended, and the loop ticks while one
+runs.
+
+**Site rules.** A redirect of that second request is followed by WebView2 with
+the profile's cookies and reported nowhere — no `Network` event, no
+`WebResourceResponseReceived` (checked 2027-01-01) — so the URL actually read
+cannot be known. In a profile with `allow_sites` or `deny_sites`, a model is
+therefore not given an http(s) PDF (`pdf_site_check`). `file:` PDFs are read,
+subject to the rules as ever; the sidebar is the user and is not limited.
+
+Not read: a POST result or one-time URL the server will not send again (the
+error names the HTTP status), a PDF in a frame, `blob:` PDFs.
+
 ## Rendering the chrome
 
 egui's output is rasterised on the CPU by `egui_software_backend`
@@ -926,7 +970,7 @@ which itself only adds the filesystem, and `handle_escape` takes a
 `image 0.25` (ico+png for favicons, plus jpeg for cheap captures — and its
 resize/encode path is what `capture::fit` is built on), `base64 0.22` (the MCP
 image block),
-plus every other ferrox crate.
+`url 2` (a `file:` URL as a path), plus every other ferrox crate.
 
 Windows-only, under `[target.'cfg(windows)'.dependencies]`: `webview2-com 0.30`
 and `windows 0.56`, for `capture.rs`. The `dev-tools` feature adds `windows`

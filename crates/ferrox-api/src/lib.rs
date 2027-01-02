@@ -733,6 +733,9 @@ pub enum BrowserCommand {
     GetUrl,
     GetPageText {
         scope: TextScope,
+        /// For a PDF, the page to start from; 1 when not given. A web page
+        /// has no pages and ignores it.
+        from_page: Option<u32>,
     },
     GetPageHtml,
     ListTabs,

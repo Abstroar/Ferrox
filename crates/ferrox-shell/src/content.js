@@ -173,7 +173,8 @@ function serialise(root, dropChrome) {
 }
 
 var body = document.body;
-var result = { title: document.title || "", url: location.href, scope: "page", text: "" };
+var result = { title: document.title || "", url: location.href, scope: "page", text: "",
+  contentType: document.contentType || "" };
 if (body) {
   var root = null;
   if (args.scope === "main") root = mainRoot(body, textLen(body));

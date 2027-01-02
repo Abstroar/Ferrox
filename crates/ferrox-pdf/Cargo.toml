@@ -1,0 +1,23 @@
+[package]
+name    = "ferrox-pdf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# The PDF library, pinned: it is pre-1.0 and reads hostile input. Only
+# `worker.rs` names it. `legacy-crypto` is what reads files encrypted the old
+# ways (RC4, AES-128), which are still common.
+pdf_oxide  = { version = "=0.3.82", default-features = false, features = ["legacy-crypto"] }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }
+
+# The worker caps its own memory with a job object.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.56", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

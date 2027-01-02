@@ -35,6 +35,8 @@ ferrox-store  = { path = "../ferrox-store" }
 ferrox-config = { path = "../ferrox-config" }
 ferrox-api    = { path = "../ferrox-api" }
 ferrox-net    = { path = "../ferrox-net" }
+ferrox-pdf    = { path = "../ferrox-pdf" }
+# file: URLs of PDFs, as paths. Already in the tree through reqwest.
 
 # image: decodes fetched favicons (ico/png) into RGBA pixels for the tab strip,
 # and resizes/re-encodes screenshots to fit the capture budget. `jpeg` is there

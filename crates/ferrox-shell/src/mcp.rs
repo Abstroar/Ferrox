@@ -512,10 +512,14 @@ fn browser_catalogue() -> Value {
              items with -, blank lines between blocks. scope \"page\" (default) is \
              everything rendered; \"main\" is only the main content, as a reader mode \
              picks it, with navigation, headers, footers, sidebars and forms left out \
-             - much shorter on most article and documentation pages.",
+             - much shorter on most article and documentation pages. A PDF gives its text a \
+             page at a time with page markers, ignoring scope; a long one says which \
+             from_page to call with for more.",
             json!({ "type": "object", "properties": {
                 "scope": { "type": "string", "enum": ["page", "main"],
-                           "description": "\"page\" (default) or \"main\"" }
+                           "description": "\"page\" (default) or \"main\"" },
+                "from_page": { "type": "integer", "minimum": 1,
+                               "description": "For a PDF, the page to start from (default 1)" }
             } })
         ),
         t(
@@ -992,6 +996,15 @@ fn parse_command(name: &str, args: &Value) -> Result<BrowserCommand, (i64, Strin
                         format!("unknown scope: {s} (expected \"page\" or \"main\")"),
                     )
                 })?,
+            },
+            from_page: match &args["from_page"] {
+                Value::Null => None,
+                v => Some(
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| *n >= 1)
+                        .ok_or_else(|| (-32602i64, "from_page must be 1 or more".to_string()))?,
+                ),
             },
         },
         "browser_get_page_html" => BrowserCommand::GetPageHtml,
@@ -1481,6 +1494,7 @@ async fn resources_read(params: &Value, sender: &CommandSender) -> Result<Value,
                 sender,
                 BrowserCommand::GetPageText {
                     scope: TextScope::Page,
+                    from_page: None,
                 },
             )
             .await?;
@@ -1685,11 +1699,11 @@ mod tests {
     #[test]
     fn page_text_scope_defaults_to_the_whole_page_and_rejects_unknown_values() {
         match parse_command("browser_get_page_text", &json!({})) {
-            Ok(BrowserCommand::GetPageText { scope }) => assert_eq!(scope, TextScope::Page),
+            Ok(BrowserCommand::GetPageText { scope, .. }) => assert_eq!(scope, TextScope::Page),
             other => panic!("unexpected: {other:?}"),
         }
         match parse_command("browser_get_page_text", &json!({ "scope": "main" })) {
-            Ok(BrowserCommand::GetPageText { scope }) => assert_eq!(scope, TextScope::Main),
+            Ok(BrowserCommand::GetPageText { scope, .. }) => assert_eq!(scope, TextScope::Main),
             other => panic!("unexpected: {other:?}"),
         }
         let err = parse_command("browser_get_page_text", &json!({ "scope": "article" }))

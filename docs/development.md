@@ -15,13 +15,13 @@ No system SQLite is needed — `rusqlite`'s `bundled` feature compiles it in.
 ## Commands
 
 ```bash
-cargo build                        # debug build
+cargo build                        # debug build: ferrox and ferrox-pdf-worker
 cargo run                          # run, profile picker or single profile
 cargo run -- --profile work        # a named profile
 cargo run -- --mcp                 # browser + MCP server on stdio
 
-cargo test --workspace             # 403 tests, all offline
-cargo test --workspace --features dev-tools   # 408, with the development tools
+cargo test --workspace             # 439 tests, all offline
+cargo test --workspace --features dev-tools   # 439, with the development tools
 cargo test --workspace -- --ignored   # + 2 network tests (needs ANTHROPIC_API_KEY)
 
 cargo check --workspace --all-targets
@@ -80,8 +80,9 @@ These are the rules the code actually follows. Where it does not, it is noted.
   called. Worth cleaning up.
 - **One TLS stack.** `native-tls`, so ferrox trusts the OS certificate store.
   `ferrox-ai` used to build a `rustls` client; both crates now use the same one.
-- **Unit tests live beside the code** in `#[cfg(test)] mod tests`. No
-  `tests/` directory yet.
+- **Unit tests live beside the code** in `#[cfg(test)] mod tests`. The one
+  integration test, `tests/pdf_worker.rs`, is there because it runs the built
+  worker binary.
 - **Never touch a `wry::WebView` off the main thread.** The hard one. WebView2
   requires it. Work goes out to tokio and comes back over a channel that `poll()`
   drains each frame.
@@ -105,17 +106,19 @@ path (`inject_js`, completing from `poll()`), not a direct return.
 
 ## Testing reality
 
-403 offline tests, unevenly distributed (408 with `--features dev-tools`):
+439 offline tests, unevenly distributed (444 with `--features dev-tools`):
 
 | Crate | Tests | |
 |---|---:|---|
-| `ferrox-shell` | 281 (+5 with `dev-tools`) | screenshots of the chrome and its widgets, pressing the chrome's buttons, menus, sidebar panes and browser pages, the page's room beside the bars, what each frame repaints, the chrome layout and page rectangle, the theme's colours and ranges, the development tools' element lookup, approval-bar refusal and settings, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, open requests and settled waits, same-document moves, capture decoding and sizing, the full-page timeout, page-script assembly and parsing, MCP catalogue, argument parsing and encoding |
+| `ferrox-shell` | 297 (+5 with `dev-tools`) | screenshots of the chrome and its widgets, pressing the chrome's buttons, menus, sidebar panes and browser pages, the page's room beside the bars, what each frame repaints, the chrome layout and page rectangle, the theme's colours and ranges, the development tools' element lookup, approval-bar refusal and settings, MCP framing, resource subscriptions, the event log, approvals, site rules, browser-page addresses, relative times, tool policy, audit logging, page-text rendering, sidebar conversation, storage health, URL helpers, theme, callback routing, open requests and settled waits, same-document moves, capture decoding and sizing, the full-page timeout, page-script assembly and parsing, MCP catalogue, argument parsing and encoding, the PDF job on a stand-in page |
 | `ferrox-api` | 40 | Command bus and its waker, event marks, event serialisation and filters |
 | `ferrox-ai` | 28 | Token estimate and truncation, prompt and history building, stop reasons, SSE parser |
 | `ferrox-config` | 22 | Defaults and parsing; session save, backup fallback and legacy import against a temp dir |
 | `ferrox-net` | 4 | Client options; one `#[ignore]`d network test |
+| `ferrox-pdf` | 11 | Reply paging, a hung, missing, cancelled or endlessly writing worker, partial results, the memory limit |
 | `ferrox-store` | 22 | Round trips, search, settings, schema migrations, audit log, sealing the API key with DPAPI (on Windows) |
 | `ferrox` (binary) | 6 | Command-line parsing, installed server arguments |
+| `ferrox` (`tests/pdf_worker.rs`) | 9 | The real PDF worker on generated and hostile files; about 20 s, mostly waiting for deadlines |
 
 What cannot be tested offline is WebView2 itself (`engine.rs`, the capture
 calls) and the winit event loop. Keep decisions out of both, as `choose_startup`
@@ -205,6 +208,7 @@ No build without the feature contains them. See
 ferrox/
 ├── Cargo.toml            workspace + binary
 ├── src/main.rs           entry point
+├── src/pdf_worker.rs     the PDF worker binary
 ├── crates/               the seven library crates
 ├── docs/                 published documentation (this directory)
 │   ├── modules/          one document per crate

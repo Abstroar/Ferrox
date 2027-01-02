@@ -207,7 +207,7 @@ requires (`handle_message`). The server sends one kind of its own,
 |---|---|---|
 | `browser_navigate` | `url` | OK once the page has loaded (or after 30 s if it is still loading); an error naming the reason — DNS, unreachable, offline, certificate — if it failed. A `javascript:` URL is refused, here and in `browser_new_tab`: it would run a script without `browser_execute_js`'s checks |
 | `browser_get_url` | — | Current URL |
-| `browser_get_page_text` | `scope?` (`page` / `main`) | Readable text: `#` headings, `- ` list items, blank lines between blocks. `main` keeps only the main content — see [Page text](#page-text) |
+| `browser_get_page_text` | `scope?` (`page` / `main`), `from_page?` | Readable text: `#` headings, `- ` list items, blank lines between blocks. `main` keeps only the main content; a PDF gives its text by page — see [Page text](#page-text) |
 | `browser_get_page_html` | — | `documentElement.outerHTML` |
 | `browser_list_tabs` | — | JSON array of `{id, url, title, active}` |
 | `browser_new_tab` | `url?` | The new tab's id (no `url` opens the profile homepage) |
@@ -679,6 +679,32 @@ told it has an article's text when it does not.
 Measured on 2026-12-15: a Rust book chapter goes from 30k to 26k characters
 with the table of contents gone; on Wikipedia `<main>` is already the article,
 so `main` saves little; Hacker News and example.com fall back to the page.
+
+### PDFs
+
+When the tab shows a PDF, `browser_get_page_text`, `browser://current-page`
+and the sidebar give its text; `scope` is ignored. A reply is whole pages up
+to about 10,000 estimated tokens:
+
+```
+[Read by asking the server for the document again; it may differ from what is on screen.]
+[PDF, 60 pages]
+--- page 1 ---
+...
+[Pages 1-19 of 60.]
+[Call browser_get_page_text with from_page=20 for more.]
+```
+
+The first line is on every web PDF: WebView2 may answer from its cache or ask
+the server, and does not say which. A `file:` PDF is read from disk and has no
+such line. The sidebar sees the start of a long document only.
+
+What cannot be read is said in words: password protected, scanned (use
+`browser_screenshot`; there is no OCR), over 32 MiB, or a server that will not
+send the file again (a POST result, a one-time link). **In a profile with
+`allow_sites` or `deny_sites`, web PDFs are not given to a model at all**, as a
+redirect of the second request cannot be seen; `file:` PDFs still are. How it
+works: [ferrox-shell](modules/ferrox-shell.md#pdf-text).
 
 ## Browser → model: the AI sidebar
 

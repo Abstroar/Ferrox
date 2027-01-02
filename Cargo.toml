@@ -6,6 +6,7 @@ members = [
     "crates/ferrox-config",
     "crates/ferrox-shell",
     "crates/ferrox-api",
+    "crates/ferrox-pdf",
 ]
 resolver = "2"
 
@@ -23,13 +24,21 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 name    = "ferrox"
 version = "0.1.0"
 edition = "2021"
+# The other binary is a helper ferrox starts itself.
+default-run = "ferrox"
 
 [[bin]]
 name = "ferrox"
 path = "src/main.rs"
 
+# Reads PDFs, in a process of its own; shipped beside ferrox.exe.
+[[bin]]
+name = "ferrox-pdf-worker"
+path = "src/pdf_worker.rs"
+
 [dependencies]
 ferrox-shell = { path = "crates/ferrox-shell" }
+ferrox-pdf   = { path = "crates/ferrox-pdf" }
 tokio        = { workspace = true }
 anyhow       = { workspace = true }
 serde_json   = { workspace = true }
@@ -38,6 +47,10 @@ tracing-subscriber = { workspace = true }
 # Chrome-format trace files for profiling, only in a `--features profiling`
 # build: see docs/performance.md.
 tracing-chrome = { version = "0.7", optional = true }
+
+# The PDF worker's tests compress a file that inflates to a gigabyte.
+[dev-dependencies]
+flate2 = "1"
 
 [features]
 profiling = ["dep:tracing-chrome"]

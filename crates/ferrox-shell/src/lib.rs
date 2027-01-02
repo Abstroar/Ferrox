@@ -24,6 +24,7 @@
 mod approval;
 mod audit;
 mod capture;
+mod cdp;
 mod chrome;
 #[cfg(feature = "dev-tools")]
 mod devtools;
@@ -41,6 +42,7 @@ mod gate;
 mod mcp;
 mod netidle;
 mod paint;
+mod pdf;
 mod pending;
 mod persist;
 mod picker;
@@ -113,7 +115,6 @@ type SaveProfile = Box<dyn Fn(&ferrox_config::ProfileConfig) -> Result<()>>;
 // ── Browser state ─────────────────────────────────────────────────────────────
 
 struct BrowserState {
-    rt: tokio::runtime::Runtime,
     store: Option<ferrox_store::Store>,
     profile: ferrox_config::ProfileConfig,
     /// Makes this profile's page views; owns its cookies, storage and cache.
@@ -233,6 +234,13 @@ struct BrowserState {
     wait_rx: mpsc::UnboundedReceiver<(u64, String)>,
     waits: Vec<WaitJob>,
     next_wait_id: u64,
+
+    /// PDF pages being read as text.
+    pdfs: pdf::Pdfs,
+
+    /// Last, so dropped last: dropping it waits for its blocking tasks, and
+    /// dropping `pdfs` is what stops a PDF worker one of them waits for.
+    rt: tokio::runtime::Runtime,
 }
 
 impl BrowserState {
@@ -388,6 +396,7 @@ impl BrowserState {
             wait_rx,
             waits: Vec::new(),
             next_wait_id: 0,
+            pdfs: pdf::Pdfs::default(),
         })
     }
 
@@ -510,6 +519,7 @@ impl BrowserState {
             || !self.submit_checks.is_empty()
             || !self.element_shots.is_empty()
             || !self.waits.is_empty()
+            || self.pdfs.busy()
             || self.approvals.front().is_some()
             || self.events.has_waiters()
             || self.audit.is_waiting()
@@ -549,7 +559,9 @@ impl BrowserState {
         // Complete pending MCP JS-injection commands as their callbacks arrive,
         // matched by request id rather than by arrival order.
         while let Ok((id, raw)) = self.mcp_js_result_rx.try_recv() {
-            self.mcp_pending_js.complete(id, raw);
+            if let Some((tab_id, nav, asker)) = self.mcp_pending_js.complete(id, raw) {
+                self.read_pdf(&tab_id, nav, asker);
+            }
         }
         self.mcp_pending_js.expire(JS_CALLBACK_TIMEOUT);
 
@@ -563,6 +575,7 @@ impl BrowserState {
         self.poll_full_page();
         self.poll_waits();
         self.poll_element_shots();
+        self.poll_pdf();
         // Last, so an answer produced above is logged and passed on this tick.
         changed |= self.audit.poll(self.store.as_ref(), &mut self.storage);
         if Instant::now() >= self.next_session_check {

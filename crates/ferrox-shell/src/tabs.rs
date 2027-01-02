@@ -285,8 +285,8 @@ pub(crate) struct TabState {
     // AI pipeline — two stages:
     //   Stage 1: ask_ai() calls evaluate_script_with_callback(innerText), result → page_text_rx
     //   Stage 2: poll() spawns a tokio task; reply → ai_reply_rx
-    page_text_tx: mpsc::UnboundedSender<(ferrox_ai::PageContext, String)>, // (page, question)
-    page_text_rx: mpsc::UnboundedReceiver<(ferrox_ai::PageContext, String)>,
+    page_text_tx: mpsc::UnboundedSender<PageQuestion>,
+    page_text_rx: mpsc::UnboundedReceiver<PageQuestion>,
     ai_reply_tx: mpsc::UnboundedSender<AiStreamEvent>,
     ai_reply_rx: mpsc::UnboundedReceiver<AiStreamEvent>,
 
@@ -372,7 +372,19 @@ pub(crate) struct TabState {
     /// Whether the engine was asked to suspend the page. It may have
     /// declined; resuming is harmless either way.
     pub(crate) suspended: bool,
+
+    /// How many navigations the tab has started: what tells a PDF read for
+    /// this document from one for the document before.
+    pub(crate) nav_count: u64,
+    /// The PDF text read from this document, if it is one.
+    pub(crate) pdf: Option<pdf::Read>,
+    /// Sidebar questions about a PDF, for `poll_pdf` to take.
+    pub(crate) pdf_asks: Vec<(u64, PageText, String)>,
 }
+
+/// A sidebar question with the page it is about, and, when the page says it
+/// is a PDF whose text is still to be read, the navigation count then.
+type PageQuestion = (PageText, String, Option<u64>);
 
 /// Whether to suspend a tab now: it has been hidden for at least `after`
 /// (`None`: never suspend), it is not suspended already, and nothing is
@@ -447,6 +459,9 @@ impl TabState {
             permissions: Vec::new(),
             hidden_since: None,
             suspended: false,
+            nav_count: 0,
+            pdf: None,
+            pdf_asks: Vec::new(),
         }
     }
 
@@ -587,17 +602,29 @@ impl TabState {
         });
         let tx = self.page_text_tx.clone();
         let q = question.clone();
+        let nav = self.nav_count;
         let _ = self.view.run_script_with_result(
             &content_script(TextScope::Main),
             Box::new(move |result| {
                 // A page whose script failed still gets its question answered,
                 // just without the page.
-                let page = serde_json::from_str::<PageText>(&result)
-                    .map(PageText::into_context)
-                    .unwrap_or_default();
-                let _ = tx.send((page, q.clone()));
+                let page = serde_json::from_str::<PageText>(&result).unwrap_or_default();
+                let pdf = (page.content_type == pdf::PDF_MIME).then_some(nav);
+                let _ = tx.send((page, q.clone(), pdf));
             }),
         );
+    }
+
+    /// Ask Claude `question` about `page`, on the next `poll`.
+    pub(crate) fn ask_with(&self, page: ferrox_ai::PageContext, question: String) {
+        let page = PageText::from(page);
+        let _ = self.page_text_tx.send((page, question, None));
+    }
+
+    /// The next sidebar question waiting for `poll`, taken, for tests.
+    #[cfg(test)]
+    pub(crate) fn take_question(&mut self) -> Option<(PageText, String)> {
+        self.page_text_rx.try_recv().ok().map(|(p, q, _)| (p, q))
     }
 
     /// Decide an aborted navigation: it became a download, so the tab simply
@@ -676,6 +703,8 @@ impl TabState {
                     self.loading_document = true;
                     self.same_doc_move = None;
                     self.net.leaving();
+                    self.nav_count += 1;
+                    self.pdf = None;
                     self.load_error = None;
                     self.aborted = None;
                     for w in &mut self.nav_waiters {
@@ -894,8 +923,13 @@ impl TabState {
         }
 
         // Stage-1 AI: page text arrived → spawn a streaming Claude task
-        while let Ok((page, question)) = self.page_text_rx.try_recv() {
+        while let Ok((page, question, pdf)) = self.page_text_rx.try_recv() {
             changed = true;
+            if let Some(nav) = pdf {
+                self.pdf_asks.push((nav, page, question));
+                continue;
+            }
+            let page = page.into_context();
             let reply_tx = self.ai_reply_tx.clone();
             let stored_key = store
                 .as_ref()
@@ -1134,6 +1168,7 @@ impl BrowserState {
             .map(|j| j.tab_id.as_str())
             .chain(self.element_shots.iter().map(|j| j.tab_id.as_str()))
             .chain(self.full_page.as_ref().map(|j| j.tab_id.as_str()))
+            .chain(self.pdfs.tabs())
             .collect();
         let busy: Vec<bool> = self
             .tabs

@@ -219,8 +219,14 @@ impl BrowserState {
                 };
                 let _ = tx.send(reply);
             }
-            BrowserCommand::GetPageText { scope } => {
-                self.inject_js(&content_script(scope), JsTransformer::Content(scope), tx);
+            BrowserCommand::GetPageText { scope, from_page } => {
+                let transformer = JsTransformer::Content {
+                    scope,
+                    from_page: from_page.unwrap_or(1),
+                    tab_id: self.tab().tab_id.clone(),
+                    nav: self.tab().nav_count,
+                };
+                self.inject_js(&content_script(scope), transformer, tx);
             }
             BrowserCommand::GetPageHtml => {
                 self.inject_js(

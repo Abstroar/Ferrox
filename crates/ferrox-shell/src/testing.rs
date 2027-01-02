@@ -10,7 +10,7 @@
 //! with `--mcp`, which never saves a session, and what it would write to the
 //! profile's `config.toml` is kept in [`Saves`] instead.
 
-use crate::engine::{CaptureDone, ScriptDone};
+use crate::engine::{CaptureDone, DevtoolsDone, ScriptDone};
 use crate::*;
 use ferrox_config::ProfileConfig;
 use std::cell::{Cell, RefCell};
@@ -27,7 +27,12 @@ pub(crate) struct View {
     pub visible: Cell<bool>,
     /// Network watching and suspension, in the order asked.
     pub asked: RefCell<Vec<&'static str>>,
-    /// Where the page's events are sent.
+    /// DevTools calls, method and parameters, and the replies not yet given.
+    pub devtools: RefCell<Vec<(String, String)>>,
+    pub devtools_done: RefCell<Vec<DevtoolsDone>>,
+    /// Script callbacks not yet called.
+    pub script_done: RefCell<Vec<ScriptDone>>,
+    /// Where this view's page events go.
     pub events: RefCell<Option<mpsc::UnboundedSender<PageEvent>>>,
 }
 
@@ -43,9 +48,11 @@ impl PageView for FakeView {
     fn run_script(&self, js: &str) {
         self.0.scripts.borrow_mut().push(js.to_string());
     }
-    /// The script never answers, as when a page is stuck.
-    fn run_script_with_result(&self, js: &str, _done: ScriptDone) -> Result<(), String> {
+    /// The script never answers unless the test calls it, as when a page is
+    /// stuck.
+    fn run_script_with_result(&self, js: &str, done: ScriptDone) -> Result<(), String> {
         self.0.scripts.borrow_mut().push(js.to_string());
+        self.0.script_done.borrow_mut().push(done);
         Ok(())
     }
     fn go_back(&self) {}
@@ -76,6 +83,13 @@ impl PageView for FakeView {
     fn resume(&self) {}
     fn answer_permission(&self, id: u64, allow: bool) {
         self.0.answers.borrow_mut().push((id, allow));
+    }
+    fn devtools(&self, method: &str, params: &str, done: DevtoolsDone) {
+        self.0
+            .devtools
+            .borrow_mut()
+            .push((method.to_string(), params.to_string()));
+        self.0.devtools_done.borrow_mut().push(done);
     }
 }
 

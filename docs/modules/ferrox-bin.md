@@ -5,6 +5,10 @@
 `src/main.rs`, 84 lines. It does as little as possible — parse arguments, set up
 `tracing`, and hand off to `ferrox_shell::run()`.
 
+The package builds a second binary, `ferrox-pdf-worker`
+(`src/pdf_worker.rs`, [ferrox-pdf](ferrox-pdf.md)); `cargo build` makes both
+and `cargo run` runs ferrox.
+
 ## Startup
 
 ```rust

@@ -29,8 +29,15 @@ ferrox (bin)                     src/main.rs — CLI, logging, MCP installer
     ├── ferrox-ai                Claude Messages API  (leaf)
     ├── ferrox-config            profiles, TOML, sessions
     ├── ferrox-store             per-profile SQLite   (leaf)
-    └── ferrox-net               HTTP for favicons    (leaf)
+    ├── ferrox-net               HTTP for favicons    (leaf)
+    └── ferrox-pdf               PDF text             (leaf)
+
+ferrox-pdf-worker (bin)          src/pdf_worker.rs — reads one PDF, no browser code
+└── ferrox-pdf
 ```
+
+`ferrox-pdf-worker.exe` ships beside `ferrox.exe`, which starts it to read a
+PDF in a process of its own ([modules/ferrox-pdf.md](modules/ferrox-pdf.md)).
 
 `ferrox-ai` builds its own `reqwest` client rather than going through
 `ferrox-net`; both use `native-tls`, so one binary links one TLS stack.
@@ -82,7 +89,7 @@ codebase.
 | Thread | Runs | Owns |
 |---|---|---|
 | **Main** | winit event loop | Every `wry::WebView`, all egui state, `BrowserState` |
-| **tokio runtime** | multi-threaded, owned by `BrowserState` | Claude requests, favicon fetches |
+| **tokio runtime** | multi-threaded, owned by `BrowserState` | Claude requests, favicon fetches; PDF reading (`spawn_blocking`) |
 | **`ferrox-mcp`** | single-threaded tokio, spawned only with `--mcp` | stdin/stdout JSON-RPC framing |
 
 **A `wry::WebView` may only be touched from the main thread.** This is a

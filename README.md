@@ -45,7 +45,7 @@ and current Windows 10).
 
 ```bash
 git clone <repo> && cd ferrox
-cargo build --release
+cargo build --release            # ferrox.exe and ferrox-pdf-worker.exe, kept together
 
 cargo run                        # profile picker, or your only profile
 cargo run -- --profile work      # a named profile

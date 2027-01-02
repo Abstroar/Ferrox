@@ -82,6 +82,9 @@ pub(crate) type ScriptDone = Box<dyn Fn(String) + Send + 'static>;
 /// Called with a PNG of the viewport, or why there is none.
 pub(crate) type CaptureDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + 'static>;
 
+/// Called with a DevTools call's JSON reply, or why there is none.
+pub(crate) type DevtoolsDone = Box<dyn FnOnce(Result<String, String>) + 'static>;
+
 /// Makes page views for one profile, in the window it was made for. Owns
 /// whatever the engine keeps per profile — for WebView2, the user-data
 /// directory with its cookies and cache.
@@ -181,6 +184,9 @@ pub(crate) trait PageView {
     fn watch_network(&self);
     /// Stop reporting requests, and let the engine drop what it keeps for it.
     fn unwatch_network(&self);
+    /// Call a DevTools protocol method with `params`, a JSON object. `done`
+    /// is called once, later.
+    fn devtools(&self, method: &str, params: &str, done: DevtoolsDone);
 }
 
 // ── WebView2 ──────────────────────────────────────────────────────────────────
@@ -682,25 +688,16 @@ fn subscribe_network(
 /// A DevTools protocol call whose reply is not needed.
 #[cfg(windows)]
 fn devtools_call(webview: &wry::WebView, method: &str, params: &str) {
-    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
-    use windows::core::{HSTRING, PCWSTR};
-    use wry::WebViewExtWindows;
-
-    let name = method.to_string();
-    let handler =
-        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |outcome, _| {
-            if let Err(e) = outcome {
-                tracing::debug!("{name} failed: {e}");
+    crate::cdp::call(
+        webview,
+        method,
+        params,
+        Box::new(|reply| {
+            if let Err(e) = reply {
+                tracing::debug!("{e}");
             }
-            Ok(())
-        }));
-    let (wide, params) = (HSTRING::from(method), HSTRING::from(params));
-    let sent = unsafe { webview.controller().CoreWebView2() }.and_then(|core| unsafe {
-        core.CallDevToolsProtocolMethod(PCWSTR(wide.as_ptr()), PCWSTR(params.as_ptr()), &handler)
-    });
-    if let Err(e) = sent {
-        tracing::debug!("{method} was not sent: {e}");
-    }
+        }),
+    );
 }
 
 /// A page's permission requests, held open with a deferral until the user
@@ -933,6 +930,10 @@ impl PageView for WebView2View {
 
     fn focus(&self) {
         let _ = self.webview.focus();
+    }
+
+    fn devtools(&self, method: &str, params: &str, done: DevtoolsDone) {
+        crate::cdp::call(&self.webview, method, params, done);
     }
 
     fn capture_png(&self, done: CaptureDone) {
